@@ -178,6 +178,11 @@ def main():
         # Read-only shell is not blocked; a redirect is a write.
         check(not fb._shell_has_side_effects("git status --short"),
               "a read-only shell command is not a build mutation")
+        check(not fb._shell_has_side_effects(
+                  "cd /var/folders/dd/x && ls -l a.txt b.txt 2>&1"),
+              "a temp path containing dd is not a disk write")
+        check(fb._shell_has_side_effects("dd if=/dev/zero of=/tmp/x bs=1m count=1"),
+              "...while the dd verb itself still is")
         check(fb._shell_has_side_effects("echo hi > out.txt"),
               "a redirect is a build mutation")
         check(not fb._shell_has_side_effects("python -m pytest -q"),

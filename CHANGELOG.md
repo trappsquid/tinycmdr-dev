@@ -4,6 +4,7 @@
 
 ### Fixed
 - **The pre-delivery checkpoint only challenges a change the run never looked at:** the check fired on any mutation anywhere in the run, so a write that was read back still shipped with a "changed the box" challenge, a missing-path reason contradicted a mid-run steer that forbade the path, and a bare value counted as a completion claim; it now fires only when the change was the last tool call and the answer claims completion, and only a creation target is treated as a deliverable (tests/test_build_surface.py, tests/test_stall.py).
+- **A path component is not a shell verb:** the build-mode write classifier matched `\bdd\b` anywhere in a command, so a read-only `ls` under the macOS temp path `/var/folders/dd/...` was classified as a disk write and counted as a changed box; the verb alternation now needs a command boundary and refuses a separator on its left (tests/test_build_surface.py).
 
 All notable changes to tinycmdr are documented in this file.
 

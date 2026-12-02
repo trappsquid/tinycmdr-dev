@@ -17671,12 +17671,20 @@ def build_tools_on():
 _BUILD_SHELL_WRITE_RX = re.compile(
     r"(?ix)"
     r"(?<![0-9])>>?(?![&=])"                       # a file redirect, not 2>&1 or >=
-    r"|\b(?:rm|rmdir|mv|cp|install|mkdir|touch|chmod|chown|ln|tee|dd|"
+    # A verb is a COMMAND, not a path component. `\bdd\b` matched the macOS temp
+    # path `/var/folders/dd/...`, so every read-only shell command that touched one
+    # was classified as a disk write and earned a "changed the box" challenge
+    # (measured 2026-12-01, T19: `ls -l a.txt ... 2>&1` read as a dd). The boundary
+    # excludes a separator on the left and a word/dot on the right, so a path or a
+    # filename cannot become the verb. Absolute-path invocations are not seen by this
+    # heuristic; the never tier reads those through _guard_unwrap.
+    r"|(?<![\w/.-])(?:rm|rmdir|mv|cp|install|mkdir|touch|chmod|chown|ln|tee|dd|"
     r"truncate|sed\s+-i|perl\s+-i|remove-item|ri|del|erase|rd|new-item|"
-    r"set-content|out-file|copy-item|move-item)\b"
+    r"set-content|out-file|copy-item|move-item)(?![\w.-])"
     r"|\bfind\b[^\n]*\s-delete\b"
-    r"|\b(?:pip3?|npm|pnpm|yarn|apt|apt-get|brew|choco|winget|cargo|dotnet|"
-    r"go|make|cmake|ninja|meson|pyinstaller|nuitka|gcc|clang|javac|mvn|gradle)\b"
+    r"|(?<![\w/.-])(?:pip3?|npm|pnpm|yarn|apt|apt-get|brew|choco|winget|cargo|"
+    r"dotnet|go|make|cmake|ninja|meson|pyinstaller|nuitka|gcc|clang|javac|mvn|"
+    r"gradle)(?![\w.-])"
     r"|\bgit\s+(?:add|commit|checkout|switch|merge|reset|clean|apply|am|rebase|"
     r"clone|init|rm)\b"
     r"|(?:^|[;&|]\s*)(?:python3?|node|ruby|perl)\s+(?![-\s])"
