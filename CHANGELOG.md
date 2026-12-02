@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MCP results use the shared cap:** a long `mcp` call result was cut at 4,000 characters with no marker and no spill; it goes through `cap_output` now, and the tool listing says the descriptions are the server's words (tests/test_protocol_surface.py).
 - **A2A text says where it came from:** a peer's message reached the model as if the operator had typed it; the run now sees one provenance line, and the hook path is unchanged (tests/test_a2_surface.py).
 - **Reads scale with the window:** `read_file` returned 400 lines by default on every endpoint; a window of 64k or more gets 2,000 (tests/test_tool_args_surface.py).
-- **The prompt stops second-guessing:** "A checked answer is settled" is gone, the pushback rule is scoped to the operator, and the web-search MUST is a plain instruction (tests/test_tool_load_surface.py).
+- **The prompt stops second-guessing:** "A checked answer is settled" is gone and the pushback rule is scoped to the operator; the web-search MUST stays, because a model that is sure from memory is still reading a snapshot (tests/test_tool_load_surface.py).
 
 ## [1.1.60] - 2026-11-21
 
