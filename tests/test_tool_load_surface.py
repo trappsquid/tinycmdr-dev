@@ -1388,6 +1388,11 @@ capability is told so instead of being guessed at.
     check("prompt: the web check precedes planning and overrides memory",
           "The web check comes BEFORE planning" in sp2
           and "overrides what you remember" in sp2)
+    # The rule is a boundary, not a style preference: a model that is sure from
+    # memory is still reading a snapshot. Pinned so a later prompt edit cannot soften
+    # it in passing.
+    check("prompt: the web check is MANDATORY",
+          "MUST start with one web search" in sp2)
 
     # ---- search_files: the shape the prompt teaches must actually grep -------------------
     # Measured 2026-09-25 on a live install: the route hint and the routing bullet both teach
