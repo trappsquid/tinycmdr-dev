@@ -183,6 +183,16 @@ def main():
               "a temp path containing dd is not a disk write")
         check(fb._shell_has_side_effects("dd if=/dev/zero of=/tmp/x bs=1m count=1"),
               "...while the dd verb itself still is")
+        check(not fb._shell_has_side_effects("cmd >/dev/null"),
+              "a redirect to the null device is not a change")
+        check(fb._shell_has_side_effects("cmd > out.txt"),
+              "...while a real redirect is")
+        check(fb._python_delete_risk("shutil.rmtree(tmp)") is None,
+              "rmtree on an expression is ordinary work")
+        check((fb._python_delete_risk('shutil.rmtree("/")') or ("",))[0] == "block",
+              "...a whole root still blocks")
+        check((fb._python_delete_risk('shutil.rmtree("/Users/x/y")') or ("",))[0]
+              == "confirm", "...and a named tree asks")
         check(fb._shell_has_side_effects("echo hi > out.txt"),
               "a redirect is a build mutation")
         check(not fb._shell_has_side_effects("python -m pytest -q"),

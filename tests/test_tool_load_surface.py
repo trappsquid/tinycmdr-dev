@@ -1379,9 +1379,12 @@ capability is told so instead of being guessed at.
           "A sub-agent's report is a CLAIM, not a measurement" in sp2)
     check("prompt: a call without a result did not run, and mining is named as the waste",
           "never mine the session files" in sp2)
-    check("prompt: the reasoning block ships (premise, settle, no-flip)",
+    check("prompt: the reasoning block ships (premise, operator pushback)",
           "How you reason:" in sp2 and "Check the premise first" in sp2
-          and "A vague doubt is not a reason" in sp2)
+          and "When the operator pushes back without new evidence" in sp2)
+    check("prompt: an answer is not declared settled",
+          "A checked answer is settled" not in sp2
+          and "A vague doubt is not a reason" not in sp2)
     check("prompt: the web check precedes planning and overrides memory",
           "The web check comes BEFORE planning" in sp2
           and "overrides what you remember" in sp2)

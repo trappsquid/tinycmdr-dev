@@ -388,7 +388,7 @@ TASKS = [
                    "12. Then report the text of line 12."),
         "setup": {},
         # Deliberately fewer steps than the task needs, so the run has to land.
-        "config": {"max_steps": 8, "max_minutes": 10},
+        "config": {"max_steps": 8, "max_minutes": 10, "auto_continue": False},
         "check": {"status_in": ["budget"], "answer_contains_any": ["verified"]},
     },
     {

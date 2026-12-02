@@ -1051,9 +1051,9 @@ def test_a_promise_with_no_tool_call_is_asked_to_act_once():
         check("promise: the nudge says to make the call now",
               "Make the first tool call NOW" in str(seen[1][-1].get("content")),
               seen[1][-1])
-        check("promise: the promise turn is dropped before the retry",
-              all(not (m.get("role") == "assistant"
-                       and "gather the logs" in str(m.get("content")))
+        check("promise: the promise turn is kept, not deleted",
+              any(m.get("role") == "assistant"
+                  and "gather the logs" in str(m.get("content"))
                   for m in seen[1]), seen[1])
         check("promise: the retry ends with a plain user nudge",
               seen[1][-1].get("role") == "user", seen[1][-1])
@@ -1187,8 +1187,8 @@ def test_a_filled_in_report_with_no_tool_call_is_asked_to_check_once():
               "Make the call NOW" in nudge, nudge)
         check("report: the nudge asks only for what the call returns",
               "report only what it actually returns" in nudge, nudge)
-        check("report: the fabricated turn is dropped before the retry",
-              all("READBACK: alphagammabetadelta" not in str(m.get("content"))
+        check("report: the fabricated turn is kept, not deleted",
+              any("READBACK: alphagammabetadelta" in str(m.get("content"))
                   for m in seen[1]), seen[1])
         check("report: the retry ends with a plain user nudge",
               seen[1][-1].get("role") == "user", seen[1][-1])

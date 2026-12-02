@@ -1,15 +1,23 @@
 # Changelog
 
+All notable changes to tinycmdr are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
 ## [Unreleased]
 
 ### Fixed
 - **The pre-delivery checkpoint only challenges a change the run never looked at:** the check fired on any mutation anywhere in the run, so a write that was read back still shipped with a "changed the box" challenge, a missing-path reason contradicted a mid-run steer that forbade the path, and a bare value counted as a completion claim; it now fires only when the change was the last tool call and the answer claims completion, and only a creation target is treated as a deliverable (tests/test_build_surface.py, tests/test_stall.py).
 - **A path component is not a shell verb:** the build-mode write classifier matched `\bdd\b` anywhere in a command, so a read-only `ls` under the macOS temp path `/var/folders/dd/...` was classified as a disk write and counted as a changed box; the verb alternation now needs a command boundary and refuses a separator on its left (tests/test_build_surface.py).
-
-All notable changes to tinycmdr are documented in this file.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+- **A promise keeps its words:** the no-call nudge deleted the assistant turn before asking the model to act, so a report that ended "I'll check X" was lost when the retry stopped; the turn is kept and the nudge follows it (tests/test_checkin.py).
+- **The evidence stamp needs a claim:** "no read-back or re-check" was appended whenever the last call was the change, so a version bump shipped stamped unverified; it now needs the answer to claim completion (tests/test_checkin.py).
+- **An expression target is ordinary work:** writing a `.py` that calls `shutil.rmtree(tmp)` asked the operator every time, although the rule for `rm $VAR` says an expression target is ordinary; only a named tree asks and a whole root blocks (tests/test_build_surface.py).
+- **A null-device redirect is not a change:** `cmd >/dev/null` counted as a write-shaped side effect; it no longer does, while a real redirect still does (tests/test_build_surface.py).
+- **MCP results use the shared cap:** a long `mcp` call result was cut at 4,000 characters with no marker and no spill; it goes through `cap_output` now, and the tool listing says the descriptions are the server's words (tests/test_protocol_surface.py).
+- **A2A text says where it came from:** a peer's message reached the model as if the operator had typed it; the run now sees one provenance line, and the hook path is unchanged (tests/test_a2_surface.py).
+- **Reads scale with the window:** `read_file` returned 400 lines by default on every endpoint; a window of 64k or more gets 2,000 (tests/test_tool_args_surface.py).
+- **The prompt stops second-guessing:** "A checked answer is settled" is gone, the pushback rule is scoped to the operator, and the web-search MUST is a plain instruction (tests/test_tool_load_surface.py).
 
 ## [1.1.60] - 2026-11-21
 
