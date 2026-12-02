@@ -295,7 +295,7 @@ required plan/submit_done calls.
 
 ```
 no framework        the framework it replaced cost 16K+ tokens before the first tool call; this one
-                    measures 4,116 of fixed overhead by est_tokens AS SENT on a clean unpack of
+                    measures 4,609 of fixed overhead by est_tokens AS SENT on a clean unpack of
                     the tree: the system prompt plus the 11 tool schemas a request really carries
                     (the endpoint's own tokenizer read lower still when it answered /tokenize;
                     section 4.1 has both legs and the command). Each prose runbook costs one
