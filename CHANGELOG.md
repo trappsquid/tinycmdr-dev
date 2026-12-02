@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **The pre-delivery checkpoint only challenges a change the run never looked at:** the check fired on any mutation anywhere in the run, so a write that was read back still shipped with a "changed the box" challenge, a missing-path reason contradicted a mid-run steer that forbade the path, and a bare value counted as a completion claim; it now fires only when the change was the last tool call and the answer claims completion, and only a creation target is treated as a deliverable (tests/test_build_surface.py, tests/test_stall.py).
+
 All notable changes to tinycmdr are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),

@@ -22931,6 +22931,19 @@ _COMPLETION_RX = re.compile(
     r"|\b(writing|write)\b[^.\n]{0,20}\b(it|the report|the analysis|the write-?up)\b"
     r"|\bthen the report\b", re.IGNORECASE)
 
+
+def _claims_done(text):
+    """True when the reply reads as a claim that the job is finished.
+
+    Used by the pre-delivery checkpoint: a run that changed something is only
+    "unproven" when it SAYS it is done. A bare value is an answer, not a completion
+    claim (measured 2026-12-01: T01 answered "50" after a write and a read-back and
+    was still challenged)."""
+    claim = _unquoted(str(text or ""))
+    return bool(_COMPLETION_RX.search(claim)
+                or re.match(r"(?i)^\s*(done|finished|complete[d]?|fixed)\b", claim))
+
+
 # A benchmark's own phase label is not a claim about the task. Measured 2026-11-02 on a
 # Windows install: "Turn 5 of run 1 done, run 2 remains" counted as a completion
 # announcement because "run" is one of the nouns and "done" sits a few words later, so the
@@ -23086,6 +23099,13 @@ _REQUEST_PATH_RX = re.compile(
 _URL_IN_TEXT = re.compile(r"\b(?:https?://|ftps?://|www\.)\S+", re.I)
 
 
+# A path is a DELIVERABLE only when the request asks to produce one. The window is
+# 80 characters: "write a file named probe.txt" and "save the report to /tmp/r.md"
+# both fit, while "read the file data/report.csv" carries no verb and contributes none.
+_CREATE_VERB_RX = re.compile(
+    r"(?i)\b(?:write|create|save|make|generate|produce|put|output|export|download)\b")
+
+
 def _request_paths(text):
     """Paths the request names, in order, deduped, bounded at eight.
 
@@ -23096,7 +23116,15 @@ def _request_paths(text):
     model call is worth spending, never whether an answer ships.
     """
     out = []
-    for tok in _REQUEST_PATH_RX.findall(_URL_IN_TEXT.sub(" ", str(text or ""))):
+    text = _URL_IN_TEXT.sub(" ", str(text or ""))
+    for m in _REQUEST_PATH_RX.finditer(text):
+        # Only a path the request asks to PRODUCE is a deliverable. A read target
+        # ("read the file data/report.csv") is not: a task that deliberately names a
+        # path that does not exist would otherwise be told, after it recovered, that
+        # the task was unfinished (measured 2026-12-01, T06).
+        if not _CREATE_VERB_RX.search(text[max(0, m.start() - 80):m.start()]):
+            continue
+        tok = m.group(0)
         name = re.split(r"[/\\]", tok)[-1]
         ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
         if not (re.search(r"[/\\]", tok) or tok.startswith("~")
@@ -26883,6 +26911,7 @@ class Agent:
             _run["compactions"] = 0
             _run["atlas_reask"] = False
             _run["route_hint_used"] = 0
+            _run["last_mutation_call"] = 0   # the step of the last change THIS run
             # Build state is PER RUN, like the mutation count: a previous run's change
             # ledger, verification and test result must not make this run look reviewed
             # or verified. The plan deliberately survives (a continuation hands it on).
@@ -26963,6 +26992,12 @@ class Agent:
                                 "content": (f"[operator, mid-run — this arrived while "
                                             f"you were working and it overrides the "
                                             f"earlier instruction] {msg}")})
+                            # The operator's newest words replace the request. A path
+                            # list from the original order must not survive a steer that
+                            # forbids one of its paths (measured 2026-12-01, T19: the
+                            # steer said "do NOT create b.txt" and the checkpoint then
+                            # reported b.txt missing).
+                            _run["request_paths"] = []
                     # The atlas rides the FIRST turn of a run, and again after a failure
                     # that read like a wrong path. Anywhere else it is geography nobody
                     # asked for, and it is paid for on every turn. Computed before the
@@ -27514,10 +27549,18 @@ class Agent:
                             # on a live box: key auth proved from the box to itself and
                             # reported as working). One challenge turn, no new tool and
                             # no prompt cost; a passing submit_done still silences it.
+                            # LAST CALL, not "anywhere in the run": a run that wrote
+                            # and then read its work back is not unproven, and the
+                            # evidence stamp has always used this same test. The
+                            # wording gate matters too: a bare value is not a claim
+                            # (measured 2026-12-01, five firings on a seven-task set,
+                            # three of them write-then-read runs that were already
+                            # verified).
+                            _lmc = int(_run.get("last_mutation_call") or 0)
                             _unproven = (not CONFIG["agent"].get("done_gate")
                                          and not _run.get("done_ok")
-                                         and (bool(muts)
-                                              or int(_run.get("shell_mutations") or 0)))
+                                         and _lmc and calls == _lmc
+                                         and _claims_done(reply.get("content")))
                             _reasons = _checkpoint_reasons(session_key,
                                                            changed=bool(_unproven))
                             if _reasons:
@@ -27911,6 +27954,7 @@ class Agent:
                             # report a change that did not happen.
                             muts.append((name, _mutation_target(name, args),
                                          calls))
+                            _run["last_mutation_call"] = calls
                             # The world just changed, so a call whose result was
                             # "identical twice already" may now answer differently.
                             # Forget every repeat count: "fix it, then run the same
@@ -27939,6 +27983,7 @@ class Agent:
                             # later verification as stale.
                             _run["shell_mutations"] = int(
                                 _run.get("shell_mutations") or 0) + 1
+                            _run["last_mutation_call"] = calls
                             _run["done_ok"] = None
                         log.info("[%s] %s(%s) -> %d chars",
                                  session_key, name,

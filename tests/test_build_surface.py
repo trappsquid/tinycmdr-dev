@@ -380,6 +380,33 @@ def main():
     finally:
         shutil.rmtree(wd, ignore_errors=True)
 
+    # A write that is READ BACK before the answer is not unproven. The checkpoint used
+    # to fire on any mutation anywhere in the run (measured 2026-12-01: five firings on
+    # a seven-task eval set, three of them write-then-read-back runs that had already
+    # verified their work). The evidence stamp always used "the LAST call was the
+    # change"; the checkpoint asks the same question now.
+    wd, fb = load({"build_tools": False})
+    try:
+        out_file = wd / "out.txt"
+
+        def script(i, payload):
+            if i == 0:
+                return tool_reply("write_file",
+                                  {"path": str(out_file), "content": "built\n"})
+            if i == 1:
+                return tool_reply("read_file", {"path": str(out_file)})
+            return text_reply("Done.")
+
+        seen = install_stub(fb, script)
+        answer = fb.AGENT.run("s-verified-before-answer", "build the thing")
+        check(len(seen) == 3
+              and not any("changed the box" in payload_text(p) for p in seen)
+              and "Done." in answer,
+              "a change that was read back earns no checkpoint turn",
+              f"{len(seen)} call(s): {answer[:120]}")
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+
     # ---------------------------------------------------------------- build_project
     wd, fb = load({"build_tools": True})
     try:

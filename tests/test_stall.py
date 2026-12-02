@@ -1684,8 +1684,6 @@ def test_a_write_clears_BOTH_repeat_guards():
     out, calls, payloads = _scripted_run([
         read("1"), read("2"), write, read("3"), read("4"),
         {"role": "assistant",
-         "content": "Re-checked after the write: the probe is still constant."},
-        {"role": "assistant",
          "content": "Re-checked after the write: the probe is still constant."}])
     last = json.dumps(payloads[-1]) if payloads else ""
     check("guards: the re-check after a write actually RUNS",
@@ -1695,7 +1693,7 @@ def test_a_write_clears_BOTH_repeat_guards():
     check("guards: the run ends with its own answer",
           "still constant" in out, out[:200])
     check("guards: every scripted turn was used (nothing was cut short)",
-          calls == 7, f"model calls: {calls}")
+          calls == 6, f"model calls: {calls}")
 
 
 def test_identical_tool_calls_stop_the_run_instead_of_burning_the_budget():
@@ -4190,9 +4188,12 @@ def test_a_url_in_the_request_is_not_a_local_path():
             "go-issues-emergency-update-blocking.html?m=1")
     check("paths: a URL contributes no path", fb._request_paths(text) == [],
           fb._request_paths(text))
-    mixed = "see https://example.com/a/b.html and /tmp/report.md"
+    mixed = "save https://example.com/a/b.html and /tmp/report.md"
     check("paths: a real path beside a URL still counts",
           fb._request_paths(mixed) == ["/tmp/report.md"], fb._request_paths(mixed))
+    check("paths: a read target is not a deliverable",
+          fb._request_paths("read the file data/report.csv and report the sum") == [],
+          fb._request_paths("read the file data/report.csv and report the sum"))
     check("paths: a bare www host contributes no path",
           fb._request_paths("read www.example.com/a/b.html") == [],
           fb._request_paths("read www.example.com/a/b.html"))
@@ -4388,13 +4389,12 @@ def test_a_write_clears_the_restatement_count():
     fb.CONFIG["agent"]["max_minutes"] = 20
     out, calls, payloads = _scripted_run(
         [rd("1"), rd("2"), write, rd("3"), rd("4"),
-         {"role": "assistant", "content": "Done: re-checked after the write."},
          {"role": "assistant", "content": "Done: re-checked after the write."}])
     check("a write: the count starts over instead of stopping the run",
           "Stopped a loop" not in out, out[:300])
     check("a write: the run ends with its own answer",
           "re-checked after the write" in out, out[:200])
-    check("a write: every scripted turn was used", calls == 7,
+    check("a write: every scripted turn was used", calls == 6,
           f"model calls: {calls}")
 
 
