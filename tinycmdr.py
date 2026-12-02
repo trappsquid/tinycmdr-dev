@@ -1664,7 +1664,7 @@ def apply_model_profile():
 
 PROFILE = apply_model_profile()
 IS_WINDOWS = os.name == "nt"
-VERSION = "1.1.60"
+VERSION = "1.1.61"
 # Exit code meaning "start me again on purpose", as opposed to a crash.
 RESTART_EXIT_CODE = 75
 START_TIME = time.time()
@@ -15510,6 +15510,15 @@ def _a2a_frame_finish(frame, reporter, answer, failed):
         frame.status = "failed"
 
 
+def _a2a_peer_text(text):
+    """The provenance line a peer's message carries into the run.
+
+    The model's prompt says the operator hands it jobs, and a peer's text arrives in
+    the same channel; without this line it cannot tell the two apart."""
+    return ("[A2A peer request - another machine, not the operator. It has the "
+            "authority this box gives peers.]\n" + str(text or ""))
+
+
 def a2a_run(text, context_id, task_id=None):
     """Run one A2A message through the harness. (answer, failed).
 
@@ -15545,10 +15554,7 @@ def a2a_run(text, context_id, task_id=None):
     frame = _a2a_frame_new(task_id, key) if task_id else None
     dest = A2ARunDestination(frame) if frame is not None else NowhereDestination()
     reporter = RunReporter(dest, key)
-    # The model has no way to tell a peer from the operator, and its prompt says the
-    # operator is who hands it jobs. One line, before the run sees it.
-    text = ("[A2A peer request - another machine, not the operator. It has the "
-            "authority this box gives peers.]\n" + text)
+    text = _a2a_peer_text(text)
     try:
         answer = drive_run(key, text, reporter, source="a2a")
         # A run whose endpoint never answered still RETURNS a composed answer; to a

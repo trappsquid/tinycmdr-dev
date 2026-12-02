@@ -682,6 +682,16 @@ silent when the call is good - zero prompt cost.
         try:
             run_scenario.stage_install(workdir, 24000)
             fb = run_scenario.load(workdir)
+            _saved_env = getattr(fb.AGENT, "_envelope_cache", None)
+            try:
+                fb.AGENT._envelope_cache = {"window": 262144}
+                check("read default is 2,000 lines on a 64k window",
+                      fb._read_default_lines() == 2000, fb._read_default_lines())
+                fb.AGENT._envelope_cache = {"window": 8192}
+                check("read default stays 400 on a small window",
+                      fb._read_default_lines() == 400, fb._read_default_lines())
+            finally:
+                fb.AGENT._envelope_cache = _saved_env
             # Late-bound: a pre-fix build has no seam, so the run answers a FAIL
             # there instead of crashing at import time.
             ctx = {"session_key": "s-arggate",

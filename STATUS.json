@@ -17,6 +17,116 @@
   ],
   "items": [
     {
+      "id": "checkpoint-last-change-only",
+      "title": "the pre-delivery checkpoint only challenges a change the run never looked at",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "aeed433",
+        "expect": "untagged"
+      },
+      "detail": "The check fired on any mutation anywhere in the run, so a write that was read back was still told the task was unfinished, a missing-path reason contradicted a mid-run steer that forbade the path, and a bare value counted as a completion claim; it now fires only when the change was the last tool call and the answer claims completion, only a creation target is a deliverable, and a steer clears the request's path list.",
+      "gate": "tests/test_build_surface.py scripts a write that is read back and asserts no challenge; tests/test_stall.py asserts a read target and a steered-away path are not deliverables."
+    },
+    {
+      "id": "write-verb-not-path",
+      "title": "a path component is not a shell write verb",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "7158124",
+        "expect": "untagged"
+      },
+      "detail": "The build-mode write classifier matched the word dd anywhere in a command, so a read-only ls under the macOS temp path /var/folders/dd/... counted as a disk write and set the changed-box flag; the verb alternation now needs a command boundary that refuses a path separator on its left.",
+      "gate": "tests/test_build_surface.py asserts a temp path containing dd is not a change and the dd verb itself still is."
+    },
+    {
+      "id": "promise-keeps-its-words",
+      "title": "a nudge no longer deletes the turn it is correcting",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "5f6d36e",
+        "expect": "untagged"
+      },
+      "detail": "The no-call nudge popped the assistant turn before asking the model to act, so a report that ended on an intention or a fabricated value was lost when the retry stopped; the turn is kept and the nudge follows it.",
+      "gate": "tests/test_checkin.py asserts the promise turn and the fabricated report stay in the retry's payload."
+    },
+    {
+      "id": "evidence-needs-a-claim",
+      "title": "the evidence stamp needs a completion claim",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "5f6d36e",
+        "expect": "untagged"
+      },
+      "detail": "The stamp was appended whenever the last call was the change, so a version bump shipped marked unverified; it now requires the answer to claim completion.",
+      "gate": "tests/test_checkin.py scripts a bare edit report and a completion claim and asserts only the second is stamped."
+    },
+    {
+      "id": "expression-delete-null-redirect",
+      "title": "an expression delete and a null-device redirect are not changes",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "5f6d36e",
+        "expect": "untagged"
+      },
+      "detail": "Writing a .py that calls shutil.rmtree(tmp) asked the operator every time although the rule for rm $VAR says an expression target is ordinary, and cmd >/dev/null counted as a write-shaped side effect; a named tree asks, a whole root blocks, and a real redirect still counts.",
+      "gate": "tests/test_build_surface.py grades the rmtree target rules and the null-device redirect."
+    },
+    {
+      "id": "mcp-result-cap",
+      "title": "MCP results use the shared cap and the listing says whose words they are",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "5f6d36e",
+        "expect": "untagged"
+      },
+      "detail": "A long mcp call result was cut at 4,000 characters with no marker and no spill, and third-party descriptions arrived as plain harness text; the result goes through cap_output and the listing says the descriptions are the server's.",
+      "gate": "tests/test_protocol_surface.py calls a stub tool with a 12,000-character result and asserts the spill and the cap note."
+    },
+    {
+      "id": "a2a-provenance",
+      "title": "a peer's message says it came from a peer",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "5f6d36e",
+        "expect": "untagged"
+      },
+      "detail": "A2A text reached the model as if the operator had typed it; one provenance line now rides the message, and the test hook path is unchanged.",
+      "gate": "tests/test_a2_surface.py asserts the provenance helper and that the hook still sees the bare text."
+    },
+    {
+      "id": "read-lines-scale",
+      "title": "read_file returns more lines on a large window",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "5f6d36e",
+        "expect": "untagged"
+      },
+      "detail": "Every read returned 400 lines whatever the endpoint served, so a 262k box read a file in pieces; a window of 64k or more gets 2,000 and the schema says so.",
+      "gate": "tests/test_tool_args_surface.py sets a 262k and an 8k cache and asserts 2,000 and 400."
+    },
+    {
+      "id": "prompt-stops-second-guessing",
+      "title": "the prompt stops telling the model its checked answer is settled",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "5f6d36e",
+        "expect": "untagged"
+      },
+      "detail": "A line told the model an already-checked answer was settled and a vague doubt was not a reason, which suppresses re-examination; it is gone, and the pushback rule now names the operator instead of the model's own later doubt.",
+      "gate": "tests/test_tool_load_surface.py asserts the settled line is absent and the operator-scoped pushback is present."
+    },
+    {
+      "id": "web-check-mandatory",
+      "title": "the web check stays mandatory and is now pinned by a test",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "fea7a36",
+        "expect": "untagged"
+      },
+      "detail": "A prompt edit had softened MUST to a bare instruction; it is restored because a model that is sure from memory is still reading a snapshot, and the suite now fails if the modal is removed again.",
+      "gate": "tests/test_tool_load_surface.py asserts MUST start with one web search is in the built prompt."
+    },
+    {
       "id": "memory-type-case-insensitive",
       "title": "a memory type is matched regardless of capitalisation",
       "state": "shipped",

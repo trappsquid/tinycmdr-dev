@@ -1138,6 +1138,40 @@ def test_a_report_after_real_work_is_never_nudged():
           "nothing else was checked" in out, out)
 
 
+def test_the_evidence_stamp_needs_a_completion_claim():
+    """A bare report of one edit is not a claim that the work was verified.
+
+    The stamp fired whenever the last call was the change, so "Bumped the version"
+    shipped marked unverified (measured 2026-12-01). It now needs the answer to say
+    the job is done; the checkpoint asks for a check first, and the repeated claim
+    is what gets stamped.
+    """
+    out, seen = scripted_run_with_usage([
+        {"role": "assistant", "content": "",
+         "tool_calls": [{"id": "1", "function": {
+             "name": "write_file",
+             "arguments": json.dumps({"path": str(TMP / "ev-claim.txt"),
+                                      "content": "x\n", "no_backup": True})}}]},
+        {"role": "assistant", "content": "Bumped the version to 1.1.61."},
+    ], session="ev-claim")
+    check("a bare edit report carries no evidence stamp",
+          "evidence check" not in out, out)
+    check("...and the run ends on that answer", len(seen) == 2, len(seen))
+
+    out2, seen2 = scripted_run_with_usage([
+        {"role": "assistant", "content": "",
+         "tool_calls": [{"id": "1", "function": {
+             "name": "write_file",
+             "arguments": json.dumps({"path": str(TMP / "ev-claim2.txt"),
+                                      "content": "x\n", "no_backup": True})}}]},
+        {"role": "assistant", "content": "Done: the file is written."},
+        {"role": "assistant", "content": "Done: the file is written."},
+    ], session="ev-claim2")
+    check("a completion claim after the last change is stamped",
+          "evidence check" in out2, out2)
+    check("...after the checkpoint asked for a check", len(seen2) >= 3, len(seen2))
+
+
 def test_a_promise_after_real_work_gets_one_ask_then_the_report():
     """The sibling: the same turn shape, but it promises instead of reporting."""
     out, seen = scripted_run_with_usage([

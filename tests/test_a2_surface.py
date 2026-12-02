@@ -92,6 +92,11 @@ registers no tool at all.
             print(f"FAIL {name}: {detail}")
 
 
+    check("a peer's message says it is a peer",
+          OFF._a2a_peer_text("hi").startswith("[A2A peer request")
+          and "not the operator" in OFF._a2a_peer_text("hi"))
+
+
     def test_the_card_is_what_a_peer_discovers():
         card = OFF.a2a_card()
         for key in ("name", "description", "version", "supportedInterfaces",

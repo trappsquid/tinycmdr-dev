@@ -861,6 +861,10 @@ for line in sys.stdin:
                            "arguments": {"text": "hi"}}, {})
         check("call returns the tool's text", out.endswith("echo: hi"), out)
         check("...with the server and tool named", "stub/echo" in out, out)
+        long_out = ON.tool_mcp({"action": "call", "server": "stub", "tool": "echo",
+                                "arguments": {"text": "x" * 12000}}, {})
+        check("a long MCP result is capped with a spill, not cut silently",
+              "spill/" in long_out and "mcp result" in long_out, long_out[:200])
         ent = ON._MCP_PROCS["stub"]
         check("the stateless revision was detected", ent["modern"] is True, ent["modern"])
         pid = ent["proc"].pid
