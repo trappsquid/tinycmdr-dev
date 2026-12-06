@@ -4601,6 +4601,17 @@
       },
       "detail": "Windows PowerShell 5.1 loads whichever Microsoft.PowerShell.Archive comes first on PSModulePath, and a shell started from PowerShell 7 hands it PS7's copy, whose 3-argument ExtractToDirectory call does not exist on .NET Framework - the unpack failed with \"Cannot find an overload ... argument count: 3\" on a Windows CI runner whose own PowerShell was fine; install.ps1 and update.ps1 now extract through System.IO.Compression.",
       "gate": "tests/test_update_script.py runs the real updater against a fake release on each platform and asserts the unpack no longer calls the module; tests/test_installer_windows.py grades the bootstrap installer's extraction."
+    },
+    {
+      "id": "tool-console-window-hidden",
+      "title": "a tool or code snippet no longer flashes a console window",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "083a8de",
+        "expect": "untagged"
+      },
+      "detail": "Processes started by tools or code snippets now run with a hidden console by default instead of spawning a new visible window over the operator's work.",
+      "gate": "tests/test_console_window.py grades the Popen default and that an explicit console request still wins, and on Windows that a bare console child gets GetConsoleWindow() 0; it also grades execute_code's console-interpreter wiring."
     }
   ]
 }

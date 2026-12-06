@@ -5,6 +5,11 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.62] - 2026-12-06
+
+### Fixed
+- **Background tools no longer pop up visible windows on Windows:** processes started by tools or code snippets now run with a hidden console by default instead of spawning a new visible window over the operator's work (tests/test_console_window.py).
+
 ## [1.1.61] - 2026-12-01
 
 ### Fixed
