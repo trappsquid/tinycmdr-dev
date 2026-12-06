@@ -7933,7 +7933,7 @@ def _exercise_tool_load(path):
     """
     try:
         _rc, out, err, timed_out = run_capture(
-            [sys.executable, "-c", _TOOL_PROBE, str(Path(__file__).resolve()),
+            [_console_python(), "-c", _TOOL_PROBE, str(Path(__file__).resolve()),
              str(path)], _TOOL_PROBE_TIMEOUT)
     except Exception as e:
         return None, f"could not run the loader probe: {e}"
@@ -8215,6 +8215,88 @@ def hidden_proc_kwargs():
     except Exception:
         pass
     return kwargs
+
+
+# A dropped-in tool is arbitrary code, so the window guard cannot be a rule its
+# author has to remember. Measured 2026-12-06 on a Windows install: eight spawn
+# sites in tools/ (docker, ssh, curl, ffprobe, yt-dlp, python) started a console
+# child from the console-free bot, and each one got a new VISIBLE window.
+_CREATE_NEW_CONSOLE = 0x00000010
+_DETACHED_PROCESS = 0x00000008
+_STARTF_USESHOWWINDOW = 0x00000001
+_SW_HIDE = 0
+
+
+def _hidden_console_popen_kwargs(kwargs, sub=subprocess, nt=None):
+    """Add the hidden-console ask to one Popen kwargs dict.
+
+    An explicit console request wins: a visible console is sometimes the point,
+    and overriding it would be a worse surprise than the window this prevents.
+    """
+    if nt is None:
+        nt = os.name == "nt"
+    if not nt:
+        return kwargs
+    flags = int(kwargs.get("creationflags") or 0)
+    if flags & (_CREATE_NEW_CONSOLE | _DETACHED_PROCESS):
+        return kwargs
+    si = kwargs.get("startupinfo")
+    if si is not None and (getattr(si, "dwFlags", 0) & _STARTF_USESHOWWINDOW
+                           and getattr(si, "wShowWindow", _SW_HIDE) != _SW_HIDE):
+        return kwargs
+    kwargs["creationflags"] = flags | getattr(sub, "CREATE_NO_WINDOW",
+                                              0x08000000)
+    if si is None:
+        try:
+            si = sub.STARTUPINFO()
+            si.dwFlags |= _STARTF_USESHOWWINDOW
+            si.wShowWindow = _SW_HIDE
+            kwargs["startupinfo"] = si
+        except Exception:
+            pass
+    return kwargs
+
+
+def _install_hidden_console_default(sub=subprocess):
+    """Make the hidden console this process's default for every Popen it starts.
+
+    Called once at import, before tools/ loads: a native tool runs in this
+    process and may call subprocess itself. Idempotent, and a no-op on POSIX.
+    """
+    if os.name != "nt" or getattr(sub.Popen, "_tinycmdr_hidden", False):
+        return None
+    real = sub.Popen
+
+    class _HiddenPopen(real):
+        _tinycmdr_hidden = True
+
+        def __init__(self, *args, **kwargs):
+            _hidden_console_popen_kwargs(kwargs, sub=sub)
+            super().__init__(*args, **kwargs)
+
+    sub.Popen = _HiddenPopen
+    return _HiddenPopen
+
+
+def _console_python():
+    """The interpreter for code that may spawn console programs of its own.
+
+    The bot runs under pythonw.exe, a GUI-subsystem program: CREATE_NO_WINDOW is
+    ignored for it, so a console child it starts gets a NEW, VISIBLE window. Its
+    sibling python.exe, started with the same ask, keeps a hidden console that
+    its children inherit (measured 2026-12-06: a pythonw child's plain
+    python.exe grandchild gets a console window; a hidden python.exe child's
+    grandchild does not). POSIX keeps sys.executable.
+    """
+    exe = sys.executable
+    if os.name == "nt":
+        sibling = Path(exe).with_name("python.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return exe
+
+
+_install_hidden_console_default()
 
 
 def _kill_tree(proc):
@@ -10577,7 +10659,7 @@ def tool_execute_code(args, ctx):
         # - the model got a partial run and no summary (2026-10-02). UTF-8
         # mode makes the child's stdout match what _read_capped decodes.
         rc, stdout, stderr, timeout_hit = run_capture(
-            [sys.executable, "-X", "utf8", "-c", code], timeout,
+            [_console_python(), "-X", "utf8", "-c", code], timeout,
             cancel=(ctx or {}).get("cancel_event"))
         if code_risk:
             charge_scan(ctx, time.time() - scan_t0)
