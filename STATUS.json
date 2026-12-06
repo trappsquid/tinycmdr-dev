@@ -4605,10 +4605,10 @@
     {
       "id": "tool-console-window-hidden",
       "title": "a tool or code snippet no longer flashes a console window",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "083a8de",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "Processes started by tools or code snippets now run with a hidden console by default instead of spawning a new visible window over the operator's work.",
       "gate": "tests/test_console_window.py grades the Popen default and that an explicit console request still wins, and on Windows that a bare console child gets GetConsoleWindow() 0; it also grades execute_code's console-interpreter wiring."
