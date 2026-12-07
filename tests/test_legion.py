@@ -112,6 +112,19 @@ def make_card_peer(version="9.9.9"):
                 self.end_headers()
                 self.wfile.write(data)
                 return
+            if self.path.startswith("/api/login"):
+                # the page's own login probe: the token check a write path asks for.
+                # Bearer TOKEN is accepted; anything else is the refusal a wrong
+                # rotation must produce.
+                ok = self.headers.get("Authorization") == "Bearer " + TOKEN
+                data = json.dumps({"ok": True} if ok
+                                  else {"error": "unauthorized"}).encode()
+                self.send_response(200 if ok else 401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -176,11 +189,18 @@ def test_probe_and_overview(mod, srv, state):
     }
     os.environ["LEGION_TEST_TOKEN"] = TOKEN
     mod._LEGION_CARDS.clear()
+    _auth_before = len(state["auth"])
     entry = mod._legion_probe_card("storage")
     check(entry["ok"] and entry["card"]["version"] == "9.9.9",
           "the probe caches the card and its version", entry)
-    check(state["auth"] and state["auth"][-1] == "Bearer " + TOKEN,
-          "the probe carries the token from token_env", state["auth"][-1:])
+    check(not any(a == "Bearer " + TOKEN for a in state["auth"][_auth_before:]),
+          "the card probe sends no bearer: the well-known card is public",
+          state["auth"][_auth_before:])
+    check(mod.a2a_token_ok(url, TOKEN, 5.0) == (True, ""),
+          "the token is checked on the page's own login probe")
+    ok, why = mod.a2a_token_ok(url, "the-wrong-token", 5.0)
+    check(ok is False and "refused that token" in why,
+          "...and a wrong one is refused, not assumed", why)
     sess = mod._legion_probe_sessions("storage")
     check(sess["ok"] and sess["host"] == "STORAGE"
           and [r["key"] for r in sess["sessions"]] == ["web", "web-2"]
@@ -215,6 +235,28 @@ def test_probe_and_overview(mod, srv, state):
     check(not entry["ok"] and row["state"] == "silent"
           and row["error"],
           "an unreachable box reads silent with its error", row)
+
+
+def test_add_cohort_token(mod, srv, state):
+    """ADD COHORT proves the token before it writes one.
+
+    The card is public, so the old read-back (the card fetch) answered 200 for any
+    token at all and a wrong one was stored as if it worked. The token question now
+    goes to the page's own login probe, and nothing is written when it is refused.
+    """
+    url = "http://127.0.0.1:%d" % srv.server_address[1]
+    saved = json.dumps(mod.CONFIG["agent"]["a2a_remotes"], sort_keys=True)
+    try:
+        payload, code = mod.legion_add_remote("wrongtok", url, "the-wrong-token", "")
+        check(code == 502 and "not accepted" in (payload.get("error") or ""),
+              "ADD COHORT refuses a token the box does not accept", (code, payload))
+        check("wrongtok" not in mod.legion_cohorts(),
+              "...and writes nothing", sorted(mod.legion_cohorts()))
+        payload, code = mod.legion_add_remote("fresh", url, TOKEN, "")
+        check(code == 200 and (mod.legion_cohorts().get("fresh") or {}).get("url") == url,
+              "...while the accepted one is stored", (code, payload))
+    finally:
+        mod.CONFIG["agent"]["a2a_remotes"] = json.loads(saved)
 
 
 def test_self_cohort(mod, srv):
@@ -263,6 +305,7 @@ def main():
     try:
         test_cohort_list(mod)
         test_egress_warning(mod)
+        test_add_cohort_token(mod, srv, state)
         test_probe_and_overview(mod, srv, state)
         test_self_cohort(mod, srv)
     finally:

@@ -122,11 +122,11 @@ _saved_get, _saved_post = fb.requests.get, fb.requests.post
 try:
     fb.requests.get = lambda url, **kw: (_a2a_calls.append(("get", url, kw)), _A2AResp())[1]
     fb.requests.post = lambda url, **kw: (_a2a_calls.append(("post", url, kw)), _A2AResp())[1]
-    card, err = fb.a2a_fetch_card("https://peer.example", "PEER-TOKEN", 5)
+    card, err = fb.a2a_fetch_card("https://peer.example", 5)
     check("a public card fetch succeeds", card and not err, (card, err))
     get_kw = _a2a_calls[-1][2]
-    check("a card fetch carries the configured bearer",
-          "Authorization" in (get_kw.get("headers") or {}), get_kw)
+    check("a public card fetch carries NO bearer: the well-known card is public",
+          "Authorization" not in (get_kw.get("headers") or {}), get_kw)
     check("a card fetch does not follow redirects",
           get_kw.get("allow_redirects") is False, get_kw)
     fb.a2a_post("https://peer.example", "PEER-TOKEN",

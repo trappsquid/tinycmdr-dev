@@ -503,6 +503,8 @@ def main():
     _CTOK = "tok-cohort-suite-0123456789"
     _COHORT_CODE = "code-cohort-suite-0123456789"
     _COHORT_SEEN = {"handoff": 0, "auth": "", "off": False}
+    # the tokens this fake page accepts on its login probe; the rotation test adds one
+    _COHORT_TOKENS = {_CTOK}
 
     class _CohortHandler(BaseHTTPRequestHandler):
         def log_message(self, *a):                              # keep the suite quiet
@@ -521,6 +523,15 @@ def main():
                 self._send({"name": "tinycmdr", "version": "9.9.9",
                             "capabilities": {"extensions": [
                                 {"uri": fb.A2A_RUN_LINES_URI, "required": False}]}})
+            elif self.path.startswith("/api/login"):
+                # The page's own login probe. A write path (ADD/UPDATE COHORT) proves a
+                # token with it, because the card above is public and says nothing
+                # about who may drive this box.
+                auth = self.headers.get("Authorization") or ""
+                if auth.startswith("Bearer ") and auth[7:] in _COHORT_TOKENS:
+                    self._send({"ok": True})
+                else:
+                    self._send({"error": "unauthorized"}, 401)
             else:
                 self._send({"error": "not found"}, 404)
 
@@ -734,6 +745,7 @@ def main():
     # The card is probed with the typed values BEFORE anything is written; a blank
     # token keeps the stored one.
     _CTOK2 = "tok-cohort-rotated-0123456789"
+    _COHORT_TOKENS.add(_CTOK2)          # the rotated page token is live on that box
     _cfg_before = (STAGE / "config.json").read_text(encoding="utf-8")
     _env_before = fb.ENV_FILE.read_text(encoding="utf-8")
     code, j = _add({"op": "update-remote", "remote": "storage",

@@ -299,6 +299,12 @@ registers no tool at all.
             if self.path.startswith("/.well-known/agent-card.json"):
                 self._json({"name": "peer-box", "version": "9.9.9",
                             "description": "a stub peer", "skills": [{"name": "stub"}]})
+            elif self.path.startswith("/api/login"):
+                # the page's own login probe: the token check a write path asks for
+                if self.headers.get("Authorization") == "Bearer stub-token":
+                    self._json({"ok": True})
+                else:
+                    self._json({"error": "unauthorized"}, 401)
             else:
                 self._json({"error": "not found"}, 404)
 
@@ -329,6 +335,16 @@ registers no tool at all.
                 check("list names the configured remote", "peer -> http://127.0.0.1" in out, out)
                 out = OFF.tool_a2a({"action": "card", "remote": "peer"}, {})
                 check("card reads the peer's card", "peer-box" in out and "9.9.9" in out, out)
+                card_get = [c for c in Stub.calls
+                            if c[0] == "GET" and "agent-card" in c[1]][-1]
+                check("...without the bearer: the card is the public door",
+                      "Authorization" not in card_get[2], card_get[2])
+                check("the login probe is what carries it",
+                      OFF.a2a_token_ok("http://127.0.0.1:%d" % port, "stub-token", 5.0)
+                      == (True, ""))
+                ok, why = OFF.a2a_token_ok("http://127.0.0.1:%d" % port, "wrong", 5.0)
+                check("...and a refused token is reported, not swallowed",
+                      ok is False and "refused that token" in why, why)
                 out = OFF.tool_a2a({"action": "send", "remote": "peer",
                                     "message": "status?"}, {})
                 check("send returns the peer's answer", "peer says: status?" in out, out)

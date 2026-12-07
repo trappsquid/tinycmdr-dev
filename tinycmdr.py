@@ -16806,15 +16806,19 @@ def _a2a_closed_door_hint(url, status):
             "restart it" % (url, j.get("version")))
 
 
-def a2a_fetch_card(url, token, timeout):
-    """(card, error) for a peer's AgentCard - the one card reader, tool and relay both."""
+def a2a_fetch_card(url, timeout):
+    """(card, error) for a peer's AgentCard - the one card reader, tool and relay both.
+
+    NO bearer on this request. The card lives at the well-known path, which is public by
+    protocol: this build serves its own without a token, and so does every peer. The
+    token a remote was configured with is for JSON-RPC, not for that URL, so sending it
+    there handed a box's page token to an endpoint anyone can read (and to whatever
+    logs, proxies or caches sit in front of it). Redirects stay refused for the same
+    reason: a card that moved is an error, never a place to carry a token.
+    """
     try:
-        # The card carries the peer's configured bearer where the peer asks for one -
-        # a cohort's card is not always public on this fleet. What must not happen is
-        # following a redirect with that bearer: the token would go wherever the URL
-        # pointed. A card that moved is an error.
         r = requests.get(url + "/.well-known/agent-card.json",
-                         headers=a2a_headers(token),
+                         headers={"Accept": "application/json"},
                          timeout=timeout, allow_redirects=False)
     except Exception as e:                                       # noqa: BLE001
         return None, str(e)
@@ -16825,6 +16829,29 @@ def a2a_fetch_card(url, token, timeout):
         return r.json(), ""
     except Exception:                                            # noqa: BLE001
         return None, "%s answered a card that is not JSON" % url
+
+
+def a2a_token_ok(url, token, timeout):
+    """(ok, why): does a remote accept this token? Asked on the page's own login probe.
+
+    The card is public now, so it can no longer double as the token check that ADD
+    COHORT and UPDATE REMOTE relied on before writing a token. GET /api/login is the
+    question that does: it answers 200 when the bearer is accepted and 401 when it is
+    not, and it is the same door the browser's boot probe uses. No body, no cookie
+    needed, and nothing is written on the peer.
+    """
+    if not str(token or "").strip():
+        return False, "no token value is configured for that box"
+    try:
+        r = requests.get(url + "/api/login", headers=a2a_headers(token),
+                         timeout=timeout, allow_redirects=False)
+    except Exception as e:                                       # noqa: BLE001
+        return False, "the box did not answer: %s" % e
+    if r.status_code == 200:
+        return True, ""
+    if r.status_code in (401, 403):
+        return False, "the box refused that token (HTTP %d)" % r.status_code
+    return False, "the box answered %d for its login probe" % r.status_code
 
 
 def tool_a2a(args, ctx):
@@ -16843,7 +16870,7 @@ def tool_a2a(args, ctx):
     timeout = float((CONFIG.get("agent") or {}).get("a2a_timeout") or 120)
     try:
         if action == "card":
-            card, cerr = a2a_fetch_card(url, token, min(timeout, 30))
+            card, cerr = a2a_fetch_card(url, min(timeout, 30))
             if cerr:
                 return "ERROR: %s" % cerr
             skills = ", ".join(str(s.get("name") or "?")
@@ -35880,26 +35907,30 @@ def _legion_egress_check(name, url):
                 "public one.", name, url)
 
 
-def _legion_probe_values(url, token):
+def _legion_probe_values(url):
     """(card, error) for one cohort address - the ONE card read the census probe
-    and ADD COHORT both pay. A dict means the box answers at that address."""
+    and ADD COHORT both pay. A dict means the box answers at that address.
+
+    The card is public, so this says nothing about a token; a write path that is about
+    to store one asks `a2a_token_ok` as well.
+    """
     try:
         timeout = min(float((CONFIG.get("agent") or {}).get("a2a_timeout") or 120),
                       5.0)
     except (TypeError, ValueError):
         timeout = 5.0
-    return a2a_fetch_card(url, token, max(1.0, timeout))
+    return a2a_fetch_card(url, max(1.0, timeout))
 
 
 def _legion_probe_card(name):
     """Refresh one cohort's card cache. Never raises; returns the fresh entry."""
-    url, token, err = a2a_remote_target(name)
+    url, _token, err = a2a_remote_target(name)
     now = now_mono()
     if err:
         entry = {"ok": False, "card": None, "error": err, "at": now}
     else:
         _legion_egress_check(name, url)
-        card, cerr = _legion_probe_values(url, token)
+        card, cerr = _legion_probe_values(url)
         entry = {"ok": isinstance(card, dict), "card": card, "error": cerr, "at": now}
     _LEGION_CARDS[name] = entry
     return entry
@@ -35979,9 +36010,15 @@ def legion_add_remote(name, url, token, page_host=""):
         token, _note = secret_check(token_env, token)
     except ValueError as problem:
         return {"error": str(problem)}, 400
-    card, cerr = _legion_probe_values(url, token)
+    card, cerr = _legion_probe_values(url)
     if not isinstance(card, dict):
         return {"error": "no AgentCard at %s (%s)" % (url, cerr or "no answer")}, 502
+    # The card is public, so the token is a second question: asked before anything is
+    # written, because a cohort stored with a token the box refuses is a rail row whose
+    # link cannot sign in (and the old read-back through the card never asked it).
+    ok, why = a2a_token_ok(url, token, 5.0)
+    if not ok:
+        return {"error": "that token is not accepted by %s (%s)" % (url, why)}, 502
     # .env first, config second: a token with no entry is inert, while an entry
     # with no token is a rail row whose link cannot sign in. The name ends in
     # _TOKEN on purpose: _SECRET_NAME_RX sweeps it, so the value is masked
@@ -36130,10 +36167,14 @@ def legion_update_remote(name, url, token, page_host=""):
         return {"error": "no token value is present for %s - paste the cohort's page "
                          "token" % token_env}, 400
     # The read-back is the proof, before anything is written: a rotated token that
-    # is still wrong changes nothing.
-    card, cerr = _legion_probe_values(url, resolved)
+    # is still wrong changes nothing. Two questions, because the card is public and
+    # can only prove the box answers: the card, then the token on the login probe.
+    card, cerr = _legion_probe_values(url)
     if not isinstance(card, dict):
         return {"error": "no AgentCard at %s (%s)" % (url, cerr or "no answer")}, 502
+    ok, why = a2a_token_ok(url, resolved, 5.0)
+    if not ok:
+        return {"error": "that token is not accepted by %s (%s)" % (url, why)}, 502
     if supplied:
         # .env first, config second - the ADD COHORT rule: a token with no entry is
         # inert, while an entry with no token is a rail row whose link cannot sign in.
