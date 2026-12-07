@@ -621,6 +621,55 @@ other suites stub it.
             fb.CONFIG["llm"] = saved
 
 
+    # ------------------------------------------- a cloud stream asks for its usage chunk
+    def test_a_cloud_stream_still_asks_for_usage():
+        """The usage chunk used to be requested from local endpoints only, on the
+        reasoning that an unknown provider might refuse the option. On a cloud stream
+        that omitted usage, token accounting fell back to estimates, the prefix-cache
+        hit rate was invisible and no decode-rate sample existed - so the time-bounded
+        call cap was sized from nothing (2026-12-07). A provider that refuses the field
+        answers 400 naming it, and that retry drops it for good."""
+        fb._ENDPOINT_FACTS["loaded"] = True
+        fb._ENDPOINT_FACTS["data"] = {}
+        saved = json.loads(json.dumps(fb.CONFIG["llm"]))
+        real_local, real = fb._is_local_url, fb._post_watchdog
+        seen = []
+        try:
+            fb.CONFIG["llm"]["base_url"] = "http://127.0.0.1:1/v1"
+            fb.CONFIG["llm"]["model"] = "main"
+            fb.CONFIG["llm"]["fallbacks"] = []
+            fb.CONFIG["llm"]["stream"] = True
+            fb.AGENT._window_cache = 32768
+            fb.AGENT._window_at = 0.0
+            fb.AGENT._envelope_cache = None
+            # The request path must see a HOSTED endpoint while the fake server stays
+            # on loopback: locality is the only thing this check means to change.
+            fb._is_local_url = lambda url: False
+
+            def fake_post(url, headers, payload, timeout, grace, cancel_event=None,
+                          stream=False):
+                seen.append(dict(payload))
+                return FakeResp(sse(delta(content="fine"), delta(finish="stop"))
+                                + [SSE_END])
+
+            fb._post_watchdog = fake_post
+            try:
+                reply = fb.AGENT._chat([{"role": "system", "content": "s"},
+                                        {"role": "user", "content": "hi"}],
+                                       session_key="f4c")
+            finally:
+                fb._post_watchdog = real
+            check("a cloud streaming call carries the request",
+                  bool(seen) and (reply.get("content") or "") == "fine", reply)
+            check("a cloud stream asks for the usage chunk",
+                  bool(seen) and seen[0].get("stream_options")
+                  == {"include_usage": True}, seen[:1])
+        finally:
+            fb._is_local_url = real_local
+            fb._post_watchdog = real
+            fb.CONFIG["llm"] = saved
+
+
     # ---------------------------------------------------------------- the fallback log tells the truth
     def test_a_transient_stream_failure_is_logged_as_per_call():
         """Every StreamFailed used to be logged as "keeping this endpoint off

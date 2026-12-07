@@ -529,8 +529,22 @@ What this suite guards, in order of what would hurt most:
             check("  0 means 'did not say', never a guess",
                   fb.endpoint_slots("http://127.0.0.1:8081/v1") == 0)
             fb._is_local_url = lambda url: False
-            check("an off-LAN endpoint is never asked for its slots",
-                  fb.endpoint_slots("https://api.example.com/v1") == 0)
+            # A cloud provider never reports slots, and reading that silence as "one
+            # at a time" serialized every delegated batch against a hosted frontier
+            # model (2026-12-07). The declared width is llm.cloud_slots, and no
+            # off-LAN metadata GET is made for it: the stub would answer 2 if asked.
+            check("an off-LAN endpoint is sized by llm.cloud_slots, never probed",
+                  fb.endpoint_slots("https://api.example.com/v1")
+                  == fb.CONFIG["llm"].get("cloud_slots"))
+            check("  ...and the default lets a frontier model's batch fan out",
+                  fb.CONFIG["llm"].get("cloud_slots") == 8
+                  and fb.batch_workers(four_delegated, "https://api.example.com/v1") == 4,
+                  (fb.CONFIG["llm"].get("cloud_slots"),
+                   fb.batch_workers(four_delegated, "https://api.example.com/v1")))
+            eight = [{"function": {"name": "delegate_task"}}] * 8
+            check("  eight delegated subtasks run eight at a time on a cloud endpoint",
+                  fb.batch_workers(eight, "https://api.example.com/v1") == 8,
+                  fb.batch_workers(eight, "https://api.example.com/v1"))
         finally:
             fb._llama_props, fb._is_local_url = real_props, real_local
 

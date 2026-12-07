@@ -44,6 +44,8 @@
     "max_tokens": 16384,
     "final_max_tokens": 8192,
     "max_tokens_ceiling": 65536,
+    "_comment_cloud_slots": "How many model requests a CLOUD endpoint may serve at once. A local llama.cpp box answers /props with its own total_slots and that number always wins; a hosted provider reports nothing, and reading that silence as one-at-a-time serialized every delegated batch against a frontier model. Lower it for a strict rate limit (a 429 is still honoured and retried), raise it for a provider that serves more.",
+    "cloud_slots": 8,
     "_max_call_seconds": "One generation may take at most this many SECONDS at the endpoint's measured decode rate: the per-call cap becomes min(llm.max_tokens, window // 4, rate x this). The value lives in the harness (900: 16,384 tokens at 18.2 tok/s) and is not copied here, so a later change to it reaches an existing install on update; a number written here is the operator's and is honoured, 0 disables the bound, and a stored 300 (the old shipped value) is stepped to 900 once and said in the log.",
     "request_timeout": 1200,
     "request_grace": 30,

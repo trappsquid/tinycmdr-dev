@@ -361,6 +361,14 @@ DEFAULT_CONFIG = {
         "max_tokens": 16384,
         "final_max_tokens": 8192,     # forced wrap-up call at the budget limit
         "max_tokens_ceiling": 65536,  # one-shot retry cap when cut off mid-think
+        # How many model requests a CLOUD endpoint may serve at once. A local
+        # llama.cpp box answers /props with its own total_slots; a provider does not
+        # report one, and that absence used to serialize every delegated batch to one
+        # child at a time (endpoint_slots returned 0, and `0 or 1` made that one). A
+        # hosted frontier model serves several in parallel; lower it for a strict rate
+        # limit. A 429 is still honoured and retried, so this is a speed knob, never a
+        # safety one.
+        "cloud_slots": 8,
         # No single generation may take longer than this many SECONDS at the decode rate
         # the endpoint last measured: the per-call cap becomes
         # min(max_tokens, window // 4, rate * this). 900 is the shipped bound - 16,384
@@ -1370,7 +1378,7 @@ def _env_bool(text):
 _KNOWN_CONFIG_KEYS = {
     "llm": frozenset({
         "allow_cloud_fallback", "api_key", "base_url",
-        "context_window", "fallbacks", "final_max_tokens",
+        "cloud_slots", "context_window", "fallbacks", "final_max_tokens",
         "llama_extensions", "max_call_seconds", "max_context_tokens",
         "max_tokens", "max_tokens_ceiling", "max_turns",
         "model", "no_think", "profiles",
@@ -5138,15 +5146,25 @@ def _messages_wire_note(url=None):
 
 
 def endpoint_slots(url):
-    """How many requests this endpoint will serve AT ONCE, or 0 when it does not say.
+    """How many requests this endpoint will serve AT ONCE, or 0 when nothing says.
 
-    llama.cpp answers /props with total_slots; every other backend here reports nothing, and
-    0 means "unknown" so the caller keeps its own default. Read from the same reply the
-    llama.cpp fingerprint already fetches, so it costs no extra request, and only for an
-    on-LAN endpoint - an off-LAN metadata GET is not something this harness does.
+    llama.cpp answers /props with total_slots; every other local backend reports nothing,
+    and 0 means "unknown" so the caller keeps its own default. Read from the same reply
+    the llama.cpp fingerprint already fetches, so it costs no extra request, and only for
+    an on-LAN endpoint - an off-LAN metadata GET is not something this harness does.
+
+    A CLOUD endpoint is a different animal: it never says, and treating "did not say" as
+    "one at a time" serialized every delegated batch against a hosted frontier model
+    (measured 2026-12-07 in review: four subtasks queued behind a hard-coded 1 while the
+    provider served them in parallel). `llm.cloud_slots` is the declared width, 8 by
+    default; a strict rate limit lowers it, and a 429 is still honoured and retried.
     """
     if not _is_local_url(url):
-        return 0
+        try:
+            cloud = int(CONFIG["llm"].get("cloud_slots") or 0)
+        except (TypeError, ValueError):
+            cloud = 0
+        return cloud if cloud > 0 else 0
     props = _llama_props(url)
     if not isinstance(props, dict):
         return 0
@@ -5157,8 +5175,10 @@ def endpoint_slots(url):
     return n if n > 0 else 0
 
 
-# The most tool calls from ONE batch this harness will ever run at once.
-BATCH_MAX_WORKERS = 4
+# The most tool calls from ONE batch this harness will ever run at once. A frontier
+# model routinely emits six to ten parallel read_file/search_files/fetch calls in one
+# turn; eight lets that batch run as it was written instead of in two waves.
+BATCH_MAX_WORKERS = 8
 
 
 def batch_workers(tool_calls, url):
@@ -27493,12 +27513,15 @@ class Agent:
                 payload["chat_template_kwargs"] = _no_think
             if wire == "chat" and stream_on and url not in _STREAM_UNSUPPORTED:
                 payload["stream"] = True
-                if _is_local_url(url):
-                    # llama.cpp reports usage AND timings on the final chunk when
-                    # asked. A provider
-                    # that does not know the option answers 400, so it is only
-                    # requested where it is known to work.
-                    payload["stream_options"] = {"include_usage": True}
+                # Every endpoint is asked for the usage chunk, local or hosted. On a
+                # provider that supports it this is the only place the prompt/completion
+                # counts, the cache-hit count and the decode timing arrive; without it a
+                # streamed cloud reply is accounted for by ESTIMATES, the prefix-cache
+                # rate is invisible, and no decode-rate sample exists to size the
+                # time-bounded call cap. A server that does not know the option answers
+                # 400 naming it: the optional-field retry drops it and remembers the
+                # verdict per endpoint, so a provider pays that once.
+                payload["stream_options"] = {"include_usage": True}
                 if _llama_extensions(url, headers):
                     # A long prompt is minutes of SILENCE from a llama.cpp box: the
                     # first generated token used to be the only proof the connection
