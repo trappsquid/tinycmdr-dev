@@ -225,6 +225,12 @@ check("search_files skips the secret file",
           {"path": ".", "content": "TINYCMDR_TEST_SECRET"}, {}))
 
 # ---------------------------------------------------------- approval trust root and skills
+if fb._volume_folds_case(str(fb.BASE_DIR)):
+    out = fb._surface_write_gate(str(fb.BASE_DIR / "CONFIRM-ALLOW.JSON"), "test", {})
+    check("a case-variant write to the approval trust root is refused",
+          out and "trust root" in out, out)
+else:
+    check("a case-variant trust root is a different file on a case-sensitive volume", True)
 skills_calls = []
 fb._surface_write_gate(str(fb.BASE_DIR / "skills" / "new.md"), "test",
                        {"confirm_cb": lambda q: (skills_calls.append(q), False)[1]})

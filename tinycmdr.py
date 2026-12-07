@@ -12281,7 +12281,11 @@ def _surface_write_gate(path, subject, ctx):
     except OSError:
         return None
     try:
-        if resolved == Path(CONFIRM_ALLOW_FILE).resolve():
+        # _lock_key folds case on a case-insensitive volume, so CONFIRM-ALLOW.JSON is the
+        # same trust root as confirm-allow.json. The plain string compare missed the
+        # case-variant spelling on a fresh install (APFS/NTFS), where the file does not
+        # exist yet and resolve() has no stored spelling to normalise to.
+        if _lock_key(resolved) == _lock_key(CONFIRM_ALLOW_FILE):
             # The confirm gate's trust root: refused on every door, never asked - the
             # model must not be able to write the file that decides whether the model is
             # asked (A-2026-10-08-94). The operator sets it with `tinycmdr approvals`.
