@@ -36180,7 +36180,8 @@ async function login(){
  }
  if(!token){
   if(!askToken(false)){return;}
-  localStorage.fb_token=token;
+  // Do NOT persist before the server accepts it: a failed POST left the token in
+  // localStorage for the next script on the page to read.
  }
  try{
   const r=await fetch('/api/login',{method:'POST',headers:H()});
@@ -36191,6 +36192,9 @@ async function login(){
    // the cookie (A-2026-10-08-162).
    try{localStorage.removeItem('fb_token');}catch(e){}
    token='';
+  }else{
+   // A rejected token must not survive in localStorage either.
+   try{localStorage.removeItem('fb_token');}catch(e){}
   }
  }catch(e){}
 }
