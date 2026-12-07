@@ -1089,10 +1089,12 @@ window, which is exactly what the detection probe returns on a real box.
                     pass                     # an old build: the check below fails cleanly
             finally:
                 fb.volatile_context = _real_vc
-            check("the compaction budget asks for the block the payload will send",
-                  bool(_seen) and _seen[0].get("session_key") == "env-compact-probe"
+            # The arguments are (cond, what) in this member; this call had them the other
+            # way round, so it printed "ok True" and graded nothing for four releases.
+            check(bool(_seen) and _seen[0].get("session_key") == "env-compact-probe"
                   and _seen[0].get("atlas") is True and _seen[0].get("shell") is True
-                  and "prior_unfinished" in _seen[0])
+                  and "prior_unfinished" in _seen[0],
+                  "the compaction budget asks for the block the payload will send")
 
             # --- a SLOW box gets a shorter generation, sized to its measured rate ----------
             # Measured 2026-09-29 on macOS: the same endpoint served 8-57 tok/s depending

@@ -897,6 +897,30 @@ try:
           and all(callable(getattr(fb.SCHEDULER.dispatcher, m, None))
                   for m in ("_post", "_edit", "send_file")),
           repr(fb.SCHEDULER.dispatcher))
+
+    # In the pair process BOTH chat lanes run in one process, and the single REPORTER
+    # was whichever lane started LAST: a Telegram run's watchdog notice went through the
+    # Mattermost dispatcher, raised, and fell to print() where nobody reads it.
+    _mm, _tg = [], []
+
+    def _mm_post(cid, text):
+        if not isinstance(cid, str):
+            raise RuntimeError("not a Mattermost channel id")
+        _mm.append(text)
+
+    fb.REPORTERS.clear()
+    fb.REPORTER = None
+    fb.register_reporter("mattermost", _mm_post)
+    fb.register_reporter("telegram", lambda cid, text: _tg.append(text))
+    fb.report(4242, "lane named", lane="telegram")
+    check("report() posts through the lane the run names", _tg == ["lane named"], _tg)
+    fb.report(4242, "lane inferred")
+    check("...and without a name, a lane that rejects the id is passed over",
+          _tg == ["lane named", "lane inferred"] and not _mm, (_mm, _tg))
+    fb.report("mm-channel-7", "mattermost side")
+    check("...while the lane that owns the id still gets it",
+          _mm == ["mattermost side"] and len(_tg) == 2, (_mm, _tg))
+    fb.REPORTERS.clear()
     check("A-201: run_telegram honours announce_restart (run_bot calls it)",
           len(_announced) == 1, len(_announced))
     fb.CONFIG["agent"]["announce_restart"] = False

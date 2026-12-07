@@ -178,6 +178,30 @@ Five claims, each one a group here (review 2026-09-28, section 2):
                   and fb.mem_limit_chars("memory_concept_max_chars", 1200) == 6000,
                   "an undetected window leaves the configured value alone (6000)")
 
+            # ---- 1c. two lanes, two windows ------------------------------------
+            # The envelope cache is on the Agent, so the LAST lane to compute one used to
+            # size every lane's caps: a Telegram run on an 8k fallback cut a Mattermost
+            # run's history on a 131k primary. Each thread keeps its own window.
+            import threading as _th
+            _lane = {}
+
+            def _other_lane():
+                fb.AGENT._window_cache = 8192
+                fb.AGENT._envelope_cache = None
+                fb.AGENT._envelope("lane-b")
+                _lane["caps"] = fb.mem_limit_num("digest_lines", 40, 400, 8)
+
+            fb.AGENT._window_cache = 131072
+            fb.AGENT._envelope_cache = None
+            fb.AGENT._envelope("lane-a")
+            _t = _th.Thread(target=_other_lane)
+            _t.start()
+            _t.join()
+            check(_lane.get("caps") == 20,
+                  "a lane on an 8k fallback sizes its own caps (8192 // 400 = 20)")
+            check(fb.mem_limit_num("digest_lines", 40, 400, 8) == 40,
+                  "...and the lane on the 131k primary keeps its own (40)")
+
             # ---- 2. the landing skeleton, and the clamp on that final call --------
             fb.AGENT._envelope_cache = None
             fb.AGENT._window_cache = 16384

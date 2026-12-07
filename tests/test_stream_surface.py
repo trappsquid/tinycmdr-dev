@@ -1228,6 +1228,31 @@ On the pre-fix build these helpers do not exist, so every check must come back r
                 lambda: fb.responses_stream_event({"type": "response.completed", "response": {
                     "status": "completed", "usage": {"input_tokens": 5}}})[1]["usage"],
                 lambda v: v.get("input_tokens") == 5)
+            got("response.incomplete is a FINISH, not a truncated stream",
+                lambda: fb.responses_stream_event({"type": "response.incomplete",
+                                                   "response": {
+                                                       "status": "incomplete",
+                                                       "usage": {"input_tokens": 7}}})[0],
+                lambda v: v == "done")
+            got("...and it maps to the length finish downstream",
+                lambda: fb.responses_stream_event({"type": "response.incomplete",
+                                                   "response": {
+                                                       "status": "incomplete"}})[1],
+                lambda v: isinstance(v, dict) and v.get("usage") == {})
+            got("response.failed is an ERROR, so the retry path sees it",
+                lambda: fb.responses_stream_event({"type": "response.failed",
+                                                   "response": {"error": {
+                                                       "message": "upstream 500"}}})[0],
+                lambda v: v == "error")
+            got("...carrying the reason",
+                lambda: fb.responses_stream_event({"type": "response.failed",
+                                                   "response": {"error": {
+                                                       "message": "upstream 500"}}})[1],
+                lambda v: isinstance(v, dict) and "upstream 500" in str(v.get("text")))
+            got("response.error is an ERROR too",
+                lambda: fb.responses_stream_event({"type": "response.error",
+                                                   "error": {"message": "boom"}})[0],
+                lambda v: v == "error")
             got("an unknown event is ignored, never guessed at",
                 lambda: fb.responses_stream_event({"type": "response.weird.thing"}),
                 lambda v: v == (None, None))

@@ -2751,6 +2751,60 @@ def _endpoint_verdict(env, url):
 TOOL_RESULT_CAP_CEILING = 40000
 
 
+_PROMPT_ENV = threading.local()
+
+
+def _active_env():
+    """(window, source) for the request THIS THREAD is building, else the last envelope.
+
+    The envelope cache on the Agent holds the LAST envelope computed by ANY lane, so in
+    the pair process (or a box running a primary and a fallback at once) one lane's small
+    window sized the other lane's caps. The lane's own thread records what it is building
+    for; a thread with no marker (a status verb, a worker) falls back to the cache.
+    """
+    env = getattr(AGENT, "_envelope_cache", None) or {}
+    if not env:
+        return 0, ""
+    owner = env.get("_thread")
+    if owner is not None and owner != threading.get_ident():
+        # A real envelope another thread just computed: this lane has its own answer.
+        win = int(getattr(_PROMPT_ENV, "window", 0) or 0)
+        if win > 0:
+            return win, str(getattr(_PROMPT_ENV, "source", "") or "")
+    # A stub set from outside the method (a suite, a scenario) carries no `_thread` and
+    # IS the answer this process was told to use; a real envelope from THIS thread agrees
+    # with the marker anyway.
+    return int(env.get("window") or 0), str(env.get("source") or "")
+
+
+def _band_override(key, window):
+    """The value a window band sets for one cap, or None.
+
+    The band is resolved for THIS window at read time as well as applied to CONFIG, so a
+    lane on a different endpoint still reads its own band instead of whichever band was
+    applied last (see apply_window_profile).
+    """
+    bands = CONFIG["llm"].get("window_profiles")
+    if not isinstance(bands, dict) or not bands or not window:
+        return None
+    best = None
+    for k, over in bands.items():
+        try:
+            band = int(str(k).strip())
+        except (TypeError, ValueError):
+            continue
+        if band >= int(window) and isinstance(over, dict):
+            if best is None or band < best[0]:
+                best = (band, over)
+    if best is None:
+        return None
+    # The key is looked up in the ONE band the window selects: a band that does not set
+    # this cap leaves CONFIG's value (or the last band's) in force, exactly as
+    # apply_window_profile does - searching other bands would apply a cap from a band the
+    # window never took.
+    return best[1][key] if key in best[1] else None
+
+
 def _assumed_window():
     """True when the cached envelope's window is a GUESS, not an endpoint's number.
 
@@ -2761,8 +2815,7 @@ def _assumed_window():
     because the endpoint changed. A guess leaves the configured cap alone; a window the
     server, the config or a documented preset supplied still scales.
     """
-    env = getattr(AGENT, "_envelope_cache", None) or {}
-    return env.get("source") == "assumed"
+    return _active_env()[1] == "assumed"
 
 
 def mem_limit_chars(key, default, ceiling=None):
@@ -2792,9 +2845,15 @@ def mem_limit_chars(key, default, ceiling=None):
         configured = int(CONFIG["agent"].get(key) or default)
     except (TypeError, ValueError):
         configured = int(default)
-    window = int((getattr(AGENT, "_envelope_cache", None) or {}).get("window") or 0)
+    window = _active_env()[0]
     if window <= 0:
         return configured
+    _band = _band_override(key, window)
+    if _band is not None:
+        try:
+            configured = int(_band)
+        except (TypeError, ValueError):
+            pass
     scaled = window // 8
     if ceiling and configured == int(default):
         # Nobody chose this number, and the result rides exactly one request: follow the
@@ -2811,9 +2870,15 @@ def mem_limit_exchanges(key, default):
         configured = int(CONFIG["agent"].get(key) or default)
     except (TypeError, ValueError):
         configured = int(default)
-    window = int((getattr(AGENT, "_envelope_cache", None) or {}).get("window") or 0)
+    window = _active_env()[0]
     if window <= 0 or _assumed_window():
         return configured
+    _band = _band_override(key, window)
+    if _band is not None:
+        try:
+            configured = int(_band)
+        except (TypeError, ValueError):
+            pass
     return max(2, min(configured, window // 2000))
 
 
@@ -2830,15 +2895,25 @@ def mem_limit_num(key, default, per_window, floor):
         configured = int(CONFIG["agent"].get(key) or default)
     except (TypeError, ValueError):
         configured = int(default)
-    window = int((getattr(AGENT, "_envelope_cache", None) or {}).get("window") or 0)
+    window = _active_env()[0]
     if window <= 0 or _assumed_window():
         return configured
+    _band = _band_override(key, window)
+    if _band is not None:
+        try:
+            configured = int(_band)
+        except (TypeError, ValueError):
+            pass
     return max(int(floor), min(configured, window // int(per_window)))
 
 
 # The window band in force, and the caps that band overrode, so a later band can put
 # them back. See apply_window_profile.
 _WINDOW_PROFILE_APPLIED = {}
+# Two lanes can compute envelopes at the same moment on different endpoints: without this
+# lock their apply/restore pairs interleaved and CONFIG ended up with a band's value and
+# no record of what it replaced.
+_WINDOW_PROFILE_LOCK = threading.Lock()
 
 
 def apply_window_profile(window):
@@ -2858,6 +2933,12 @@ def apply_window_profile(window):
     this is the operator's way to override that per band, for a model the name cannot
     describe.
     """
+    with _WINDOW_PROFILE_LOCK:
+        return _apply_window_profile(window)
+
+
+def _apply_window_profile(window):
+    """The body of apply_window_profile, under its lock."""
     bands = CONFIG["llm"].get("window_profiles")
     state = _WINDOW_PROFILE_APPLIED
     chosen = None
@@ -19398,22 +19479,48 @@ def tool_skill(args, ctx):
 
 
 # Scheduler (cron gateway equivalent)
-def report(channel_id, text):
-    """Deliver a message: to Mattermost in bot mode, stdout otherwise.
+REPORTER = None    # the process default, set by the lane that starts (single-lane boxes)
+REPORTERS = {}     # lane name -> that lane's reporter (the pair process runs both)
 
-    A `web:` destination is a PAGE conversation, not a chat channel: no lane is
-    asked to post it, and the message falls to the log like any report no lane
-    can carry."""
-    if REPORTER and channel_id and not str(channel_id).startswith(WEB_DEST_PREFIX):
-        try:
-            REPORTER(channel_id, text)
-            return
-        except Exception as e:
-            log.error("report failed: %s", e)
+
+def register_reporter(lane, fn):
+    """Record one lane's reporter, and keep REPORTER as the process default.
+
+    The pair process (`main` with both chat lanes) used to leave REPORTER as whichever
+    lane started LAST, so one lane's messages were posted through the other service.
+    """
+    global REPORTER
+    if lane:
+        REPORTERS[str(lane)] = fn
+    REPORTER = fn
+
+
+def report(channel_id, text, lane=None):
+    """Deliver a message: to the lane that owns the channel, stdout otherwise.
+
+    `lane` names the owner when the caller knows it (a run's watchdog does). Without
+    one, the lane named by the destination's shape wins if it is registered, and
+    otherwise each registered lane is tried in turn - a foreign channel id raises on
+    the wrong service, so the next lane gets it. A `web:` destination is a PAGE
+    conversation, not a chat channel: no lane is asked to post it, and the message
+    falls to the log like any report no lane can carry.
+    """
+    dest = str(channel_id or "")
+    if channel_id and not dest.startswith(WEB_DEST_PREFIX):
+        order = []
+        want = str(lane or "")
+        if want and want in REPORTERS:
+            order.append(REPORTERS[want])
+        order += [fn for name, fn in REPORTERS.items() if name != want]
+        if not order and REPORTER:
+            order = [REPORTER]
+        for fn in order:
+            try:
+                fn(channel_id, text)
+                return
+            except Exception as e:
+                log.error("report failed: %s", e)
     print(f"\n[scheduled report]\n{text}\n")
-
-
-REPORTER = None  # set by run_bot()
 
 
 def _job_say(dispatcher, channel_id, text):
@@ -21285,7 +21392,7 @@ class ToolRegistry:
                                 "it (tools-provenance.json is the record). "
                                 "Loaded this start as: %s", name,
                                 ", ".join(sorted(
-                                    t for t, tool in (self.custom or {}).items()
+                                    t for t, tool in list((self.custom or {}).items())
                                     if str(tool.get("source") or "").endswith(name))
                                 ) or "NOTHING - see the failed-to-load line above")
                 elif known.get(name) and current.get(name) \
@@ -21389,7 +21496,7 @@ class ToolRegistry:
                 s = json.loads(json.dumps(tool["schema"]))
                 s["function"]["name"] = name
                 out.append(s)
-        for name, tool in sorted(self.custom.items()):
+        for name, tool in sorted(list(self.custom.items())):
             if name in wanted:
                 out.append(tool["schema"])
         return out
@@ -25033,10 +25140,20 @@ def responses_stream_event(event):
                                  "item_id": item.get("id") or "",
                                  "output_index": event.get("output_index")}
         return None, None
-    if etype == "response.completed":
+    if etype in ("response.completed", "response.incomplete"):
+        # `incomplete` is a FINISHED answer that hit a cap (the status maps to the chat
+        # "length" finish below), not a dropped connection: without this the adapter
+        # emitted no terminal chunk and _stream_chat called the stream truncated,
+        # throwing away a whole generation and re-buying it without streaming.
         resp = event.get("response") or {}
         usage = resp.get("usage") if isinstance(resp, dict) else None
         return "done", {"usage": usage or {}, "response": resp}
+    if etype in ("response.failed", "response.error"):
+        # A server-announced failure is NOT an empty answer: with no mapping the adapter
+        # ended the stream silently and the partial text could pass the terminal checks.
+        resp = event.get("response") if isinstance(event.get("response"), dict) else {}
+        err = (resp.get("error") if resp else None) or event.get("error") or resp
+        return "error", {"text": _sse_error_text(err), "response": resp}
     return None, None
 
 
@@ -25166,6 +25283,11 @@ class _ResponsesStreamAdapter:
                 yield chat({"choices": [{"delta": {"tool_calls": [{
                     "index": index, "id": call_id,
                     "function": {"arguments": payload.get("delta") or ""}}]}}]})
+            elif kind == "error":
+                # _stream_chat raises on an `error` chunk, so the caller's same-endpoint
+                # retry handles a failed response instead of reading it as an answer.
+                yield chat({"error": {"message": payload.get("text") or "failed"}})
+                return
             elif kind == "done":
                 u = payload.get("usage") or {}
                 chat_usage = {"prompt_tokens": int(u.get("input_tokens") or 0),
@@ -26033,6 +26155,8 @@ class Agent:
         if (cached and cached.get("key") == session_key
                 and cached.get("endpoint") == ep_root
                 and now - cached.get("at", 0.0) <= WINDOW_TTL):
+            _PROMPT_ENV.window = int(cached.get("window") or 0)
+            _PROMPT_ENV.source = str(cached.get("source") or "")
             return cached
         pinned = _context_window_override()
         if pinned:
@@ -26197,8 +26321,12 @@ class Agent:
                # print NO ANSWER for both (measured 2026-11-21 on a live LM Studio).
                "answered": True if detected else _WINDOW_ANSWERED.get(ep_root),
                "window_profile": window_profile}
+        env["_thread"] = threading.get_ident()   # whose answer this is: see _active_env
         self._envelope_cache = env
         self._window_at = now      # the same metadata read: one TTL, not two
+        # What THIS thread is building for: see _active_env.
+        _PROMPT_ENV.window = int(window or 0)
+        _PROMPT_ENV.source = str(source or "")
         return env
 
     def cached_envelope(self):
@@ -26896,14 +27024,27 @@ class Agent:
                         CONFIG["llm"].get("request_timeout", 600),
                         CONFIG["llm"].get("request_grace", 30),
                         cancel_event=cancel_event, stream=use_stream)
-                    resp.raise_for_status()
                     if not use_stream:
-                        data = resp.json()
-                        if wire == "responses":
-                            # The Responses body is mapped to the chat shape HERE so every
-                            # downstream decision (usage, escalation, clamp) is shared.
-                            data = _responses_as_chat(data)
+                        # CLOSE the response, on every path out: raise_for_status can
+                        # raise before the body is touched and json() can raise on a
+                        # malformed reply, and each of those leaked a connection until
+                        # the garbage collector found it (a busy failover chain hit the
+                        # pool's cap). The body is read before the close.
+                        try:
+                            resp.raise_for_status()
+                            data = resp.json()
+                            if wire == "responses":
+                                # The Responses body is mapped to the chat shape HERE so
+                                # every downstream decision (usage, escalation, clamp) is
+                                # shared.
+                                data = _responses_as_chat(data)
+                        finally:
+                            try:
+                                resp.close()
+                            except Exception:      # noqa: BLE001 - already failing
+                                pass
                     else:
+                        resp.raise_for_status()
                         # The Responses SSE stream is translated to chat chunks by the
                         # adapter; _stream_chat's machinery is otherwise untouched.
                         _stream_src = (_ResponsesStreamAdapter(resp)
@@ -30791,9 +30932,11 @@ class NowhereDestination(Destination):
 class RunControl:
     """One live run: when it last did anything, how to cancel it, what was steered in."""
 
-    def __init__(self, session_key, channel_id=None, cancel_event=None, watch=True):
+    def __init__(self, session_key, channel_id=None, cancel_event=None, watch=True,
+                 lane=None):
         self.session_key = session_key
         self.channel_id = channel_id       # where a human reaches this run, if anywhere
+        self.lane = lane                   # which chat lane owns it, when one does
         self.cancel_event = cancel_event or threading.Event()
         self.watching = watch
         now = now_mono()
@@ -30826,9 +30969,10 @@ class RunRegistry:
         self._lock = threading.Lock()
         self._watching = False
 
-    def open(self, session_key, *, channel_id=None, cancel_event=None, watch=True):
+    def open(self, session_key, *, channel_id=None, cancel_event=None, watch=True,
+             lane=None):
         ctrl = RunControl(session_key, channel_id=channel_id,
-                          cancel_event=cancel_event, watch=watch)
+                          cancel_event=cancel_event, watch=watch, lane=lane)
         with self._lock:
             self._runs[session_key] = ctrl
         self.start_watch()     # the first run raises the net; no lane has to
@@ -30907,7 +31051,7 @@ class RunRegistry:
     def _notify(ctrl, text):
         """Where the operator hears it: the run's channel if it has one, else the log."""
         if ctrl.channel_id:
-            report(ctrl.channel_id, text)
+            report(ctrl.channel_id, text, lane=ctrl.lane)
         else:
             log.info("run watchdog (%s): %s", ctrl.session_key, text)
 
@@ -30930,7 +31074,7 @@ def drive_run(session_key, text, reporter, *, rich_content=None, depth=0,
     the wedged channel - and keeps the record without double-watching it.
     """
     ctrl = RUNS.open(session_key, channel_id=channel_id,
-                     cancel_event=cancel_event, watch=watch)
+                     cancel_event=cancel_event, watch=watch, lane=lane)
 
     def _alive(cb):
         """Every line the run emits is progress; touch it so the watchdog stays away."""
@@ -38787,19 +38931,23 @@ def run_webui():
             exempt = _peer_is_loopback((client_address or ("",))[0])
             cap = self.MAX_CONN_EXEMPT if exempt else self.MAX_CONN
             with self._conn_lock:
-                if self._conn_live >= cap:
-                    log.info("web: refused a connection, %d already open",
-                             self._conn_live)
-                    try:
-                        request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
-                                        b"Retry-After: 1\r\n"
-                                        b"Content-Length: 0\r\n"
-                                        b"Connection: close\r\n\r\n")
-                    except OSError:
-                        pass
-                    request.close()
-                    return
-                self._conn_live += 1
+                live = self._conn_live
+                if live < cap:
+                    self._conn_live += 1
+            if live >= cap:
+                # The 503 is written OUTSIDE the lock: sendall blocks on a slow peer,
+                # and holding the counter's lock there stalled every other connection's
+                # accept (a single stalled reader froze the page).
+                log.info("web: refused a connection, %d already open", live)
+                try:
+                    request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                    b"Retry-After: 1\r\n"
+                                    b"Content-Length: 0\r\n"
+                                    b"Connection: close\r\n\r\n")
+                except OSError:
+                    pass
+                request.close()
+                return
             try:
                 super().process_request(request, client_address)
             except Exception:
@@ -42263,7 +42411,7 @@ class MattermostDispatcher:
                 # "force" has to MEAN force: flag the live run so its in-flight tool
                 # calls are killed (run_capture polls this event) instead of letting it
                 # finish first. The restart below does not wait for the run to unwind.
-                for e in self.cancel_events.get(channel_id, set()):
+                for e in list(self.cancel_events.get(channel_id, set())):
                     e.set()
             self._post(channel_id, None,
                        "♻️ Restarting — back in a few seconds, and I'll confirm here "
@@ -42409,7 +42557,7 @@ class MattermostDispatcher:
             if kill_m and quiet > kill_m * 60:
                 log.error("stall: abandoning the run in %s after %.0f "
                           "min without progress", channel_id, quiet / 60)
-                for e in self.cancel_events.get(channel_id, set()):
+                for e in list(self.cancel_events.get(channel_id, set())):
                     e.set()
                 self._post(channel_id, None,
                            f"⚠️ No output for {int(quiet / 60)} min — "
@@ -42736,9 +42884,11 @@ class MattermostDispatcher:
             return
         if low == "/restart" or low == "/restart force":
             force = low.endswith("force")
+            # Copied: another lane's worker adds to a set while this line reads it,
+            # and a set that changes mid-iteration raises (not a wrong answer - a crash).
             running = (any(not e.is_set()
-                           for events in self.cancel_events.values()
-                           for e in events)
+                           for events in list(self.cancel_events.values())
+                           for e in list(events))
                        or self._channel_busy(channel_id))
             if running and not force:
                 self._post(channel_id, post_root,
@@ -43623,7 +43773,6 @@ def _patch_mattermost_websocket():
 
 
 def run_bot():
-    global REPORTER
     import asyncio
     import warnings
     # Python 3.12+ no longer creates an implicit event loop, which the
@@ -43721,7 +43870,7 @@ def run_bot():
     dispatcher.attach(bot.driver, bot.driver.users.get_user("me")["username"])
     SCHEDULER.dispatcher = dispatcher    # so long jobs can report progress too
     SCHEDULER.dispatchers["mattermost"] = dispatcher   # the pair process needs both lanes
-    REPORTER = lambda cid, text: dispatcher._post(cid, None, text)
+    register_reporter("mattermost", lambda cid, text: dispatcher._post(cid, None, text))
     log.info("tinycmdr connected to Mattermost as @%s", dispatcher.bot_username)
     lane_up("mattermost", "connected as @%s" % dispatcher.bot_username)
     if CONFIG["agent"].get("announce_restart", True):
@@ -45419,7 +45568,7 @@ class TelegramPoller:
 
                     ev.set()
 
-                for e in self.bg.get(chat_id, set()):
+                for e in list(self.bg.get(chat_id, set())):
 
                     e.set()
 
@@ -45994,7 +46143,6 @@ def run_telegram():
 
     """
 
-    global REPORTER
     tg = CONFIG.get("telegram") or {}
 
     def _refuse(reason):
@@ -46103,7 +46251,7 @@ def run_telegram():
     _tg_disp = TelegramDispatcher(client)
     SCHEDULER.dispatcher = _tg_disp
     SCHEDULER.dispatchers["telegram"] = _tg_disp   # the pair process needs both lanes
-    REPORTER = lambda cid, text: _tg_disp._post(cid, None, text)
+    register_reporter("telegram", lambda cid, text: _tg_disp._post(cid, None, text))
     if CONFIG["agent"].get("announce_restart", True):
         announce_startup(_tg_disp)
     log.info("telegram: connected as @%s, %d allowed id(s), DM only",
