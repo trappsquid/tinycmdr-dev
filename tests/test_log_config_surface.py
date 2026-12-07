@@ -183,6 +183,33 @@ so an except around super().emit() would be dead code (A-2026-10-08-141).
             check("...in every one of the three shapes",
                   got.count("«redacted»") == 3, got)
 
+            # -- the spellings are precomputed, not rebuilt per call ----------------
+            # scrub() rebuilt both URL-quoted forms of every secret on every call, and it
+            # is on the path of every log record and every tool result (audit 2026-12-06,
+            # 4.2). The forms are cached per change, longest first - a secret that
+            # contains a shorter one must be replaced whole, not half-masked - and a
+            # direct .add() (the doors and these suites) must still invalidate them.
+            _before = fb._SECRETS.forms()
+            check("scrub's forms are built once and reused",
+                  _before is fb._SECRETS.forms(), type(_before).__name__)
+            fb._SECRETS.add("abc123suite-secret")
+            fb._SECRETS.add("123suite-secret")
+            try:
+                _after = fb._SECRETS.forms()
+                check("a direct add invalidates the cache", _after is not _before)
+                check("...longest first, so a shorter secret cannot half-mask a longer",
+                      _after.index("abc123suite-secret")
+                      < _after.index("123suite-secret"),
+                      _after[:4])
+                check("...and the longer secret is masked whole",
+                      fb.scrub("x abc123suite-secret y") == "x «redacted» y",
+                      fb.scrub("x abc123suite-secret y"))
+            finally:
+                fb._SECRETS.discard("abc123suite-secret")
+                fb._SECRETS.discard("123suite-secret")
+            check("...and a discard invalidates them too",
+                  fb.scrub("123suite-secret") == "123suite-secret")
+
             # A short-lived door (a verb, a scheduled run, --once) exits with records still
             # in the queue, and the listener thread is a daemon: the interpreter used to
             # tear it down mid-write, so the tail never reached the file - measured

@@ -5433,7 +5433,64 @@ def _secret_values():
     return vals
 
 
-_SECRETS = _secret_values()
+class _SecretSet(set):
+    """The secrets to mask, and the precomputed spellings of them.
+
+    scrub() rebuilt the two URL-quoted forms of every secret on EVERY call - the hottest
+    path in the process, since every log record and every tool result goes through it
+    (the audit measured 3.24x; 1.39x here, still pure waste). The forms are built once,
+    deduplicated and longest-first, so a secret that contains a shorter one cannot be
+    half-masked. Any change to the set invalidates them - the doors and the suites add a
+    late token with a plain `.add()` and must still be masked on the next call.
+    """
+
+    def __init__(self, values=()):
+        super().__init__(values)
+        self._forms = None
+
+    def _forget(self):
+        self._forms = None
+
+    def add(self, value):
+        super().add(value)
+        self._forget()
+
+    def discard(self, value):
+        super().discard(value)
+        self._forget()
+
+    def remove(self, value):
+        super().remove(value)
+        self._forget()
+
+    def update(self, *others):
+        super().update(*others)
+        self._forget()
+
+    def clear(self):
+        super().clear()
+        self._forget()
+
+    def __ior__(self, other):
+        super().__ior__(other)
+        self._forget()
+        return self
+
+    def forms(self):
+        """The spellings to look for, longest first, built once per change."""
+        if self._forms is None:
+            forms = {}
+            for s in self:
+                if not isinstance(s, str) or not s:
+                    continue
+                for form in (s, _url_quote(s, safe=""), _url_quote_plus(s)):
+                    if form:
+                        forms[form] = None
+            self._forms = tuple(sorted(forms, key=len, reverse=True))
+        return self._forms
+
+
+_SECRETS = _SecretSet(_secret_values())
 
 
 def _refresh_secrets():
@@ -5443,10 +5500,11 @@ def _refresh_secrets():
     secret reaches the transcript, the log and the chat: `config set` adding a key
     (measured 2026-09-29), an endpoint reload, and the page token _web_token_mint has
     just put into os.environ (measured 2026-10-09 - the mint wrote .env and the
-    environment and left _SECRETS stale for the rest of the process).
+    environment and left _SECRETS stale for the rest of the process). The set object is
+    kept (callers hold it) and refilled, which also drops its cached forms.
     """
-    global _SECRETS
-    _SECRETS = _secret_values()
+    _SECRETS.clear()
+    _SECRETS.update(_secret_values())
 
 
 def scrub(text):
@@ -5456,14 +5514,27 @@ def scrub(text):
     string arrives as `%40`/`%2F` (quote(safe="")) or, in form-urlencoded data, with a space
     as `+` (what urllib.parse.quote_plus produces). A case-insensitive pass is deliberately
     NOT done: folding case would redact a short secret (a 6-char password, `token`) wherever
-    the ordinary word appeared in prose, mangling output the model has to read.
+    the ordinary word appeared in prose, mangling output the model has to read. The forms
+    are precomputed per change (`_SecretSet.forms`), longest first.
     """
     if not text or not _SECRETS or not isinstance(text, str):
         return text
-    for s in _SECRETS:
-        for form in (s, _url_quote(s, safe=""), _url_quote_plus(s)):
-            if form in text:
-                text = text.replace(form, "«redacted»")
+    try:
+        forms = _SECRETS.forms()
+    except AttributeError:
+        # Something replaced the container with a plain set/list (a suite, a door that
+        # rebuilds it by hand). Build the forms for this call rather than change the
+        # type under it: the masks are the same, only the cache is missing.
+        built = {}
+        for s in _SECRETS:
+            if isinstance(s, str) and s:
+                for form in (s, _url_quote(s, safe=""), _url_quote_plus(s)):
+                    if form:
+                        built[form] = None
+        forms = tuple(sorted(built, key=len, reverse=True))
+    for form in forms:
+        if form in text:
+            text = text.replace(form, "«redacted»")
     return text
 
 
