@@ -22063,7 +22063,8 @@ def annotate_repeat_read(name, args, out, ctx):
 
 # The five primitives are ~80% of real calls; the rest are the doors the standing
 # instructions name (runbooks, memory, research, and the discovery tool).
-_DEFAULT_CORE = ("shell", "execute_code", "read_file", "write_file", "edit_file",
+_DEFAULT_CORE = ("shell", "execute_code", "read_file", "search_files",
+                 "write_file", "edit_file",
                  "skill", "memory", "web_search",
                  "fetch_url", "find_tools", "ask_user")
 
