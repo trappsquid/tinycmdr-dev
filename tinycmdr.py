@@ -6046,6 +6046,18 @@ _MODEL_CONFIG_WORDS = ("add", "remove", "rm", "endpoint", "url", "host", "setup"
 _MODEL_VERB_WORDS = _MODEL_CONFIG_WORDS + ("profiles", "profile")
 
 
+def _model_global_flag(tokens):
+    """True when a /model argument asks to change EVERY conversation.
+
+    One predicate for the operator's command and the A2A read-only gate: the gate used
+    to know only the literal `--global`, so `-g`, `--all` and `-global` walked past it
+    on a peer-reachable door (2026-12-06).
+    """
+    return any(str(t).strip().startswith("-")
+               and str(t).lstrip("-").lower() in ("global", "g", "all")
+               for t in (tokens or []))
+
+
 def _a2a_command_refusal(text):
     """The refusal a read-only cohort answers for a command that would change it.
 
@@ -6070,10 +6082,11 @@ def _a2a_command_refusal(text):
                     "and `/%s %s` changes the box's model configuration for every "
                     "conversation. Its own page still has every command."
                     % (verb, sub))
-        if "--global" in words:
+        if _model_global_flag(words):
             return ("REFUSED: this box answers A2A peers read-only (web.a2a_policy), "
-                    "and `--global` changes the model for every conversation. Drop "
-                    "`--global` to switch this conversation only.")
+                    "and a global model switch changes the model for every "
+                    "conversation. Drop the global flag to switch this conversation "
+                    "only.")
     return ""
 
 
@@ -32732,8 +32745,7 @@ def model_command(session_key, arg):
     _model_wizard_end(session_key)
     if _sub in _MODEL_VERB_WORDS:
         return verb_from_chat("model " + arg)
-    is_global = any(t.lstrip("-").lower() in ("global", "g", "all")
-                    for t in tokens if t.startswith("-"))
+    is_global = _model_global_flag(tokens)
     name = " ".join(t for t in tokens if not t.startswith("-")).strip()
     scope = "all conversations" if is_global else "this conversation (until /new)"
     current = (AGENT.model_overrides.get(session_key)
@@ -46663,8 +46675,7 @@ def _switch_global_model(name):
 def _cli_model(rest, pick=False):
     tokens = (rest or "").strip().split()
     sub = tokens[0].lower() if tokens else ""
-    is_global = any(t.lstrip("-").lower() in ("global", "g", "all")
-                    for t in tokens if t.startswith("-"))
+    is_global = _model_global_flag(tokens)
     force = any(t.lstrip("-").lower() in ("force", "f")
                 for t in tokens if t.startswith("-"))
     clean_tokens = [t for t in tokens if not t.startswith("-")]

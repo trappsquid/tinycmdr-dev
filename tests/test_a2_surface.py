@@ -438,6 +438,10 @@ registers no tool at all.
                       "REFUSED" in refusal and "read-only" in refusal, refusal[:80])
             check("...while /model list stays a conversation read",
                   OFF._a2a_command_refusal("/model list") == "")
+            for flag in ("-g", "--all", "-global"):
+                refusal = OFF._a2a_command_refusal("/model probe %s" % flag)
+                check("read_only refuses a global model switch spelled %s" % flag,
+                      "REFUSED" in refusal, refusal[:80])
             cfg_path = STAGE / "off" / "config.json"
             before = cfg_path.read_text(encoding="utf-8")
             err, answer = send("/model add --force http://127.0.0.1:9/v1 "
