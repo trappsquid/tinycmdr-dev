@@ -29359,13 +29359,21 @@ def _save_overrides(replace=False):
     process dropped the bot's `/model` choice. `replace=True` is the
     deliberate "every conversation inherits the new default" call from a global switch.
     """
-    derived = ("sub-", "bg-", "sched-")
-    mine = {k: v for k, v in AGENT.model_overrides.items()
-            if not k.startswith(derived)}
+    def _derived(k):
+        # `mm-<channel>-bg-<ts>` and `tg-...-bg-...` are transient too; the old tuple
+        # only matched a key that STARTED with `bg-`, so /bg keys leaked into state.json.
+        return (str(k).startswith(("sub-", "bg-", "sched-"))
+                or "-bg-" in str(k) or str(k).endswith("-bg"))
+
+    def _mine(mapping):
+        touched = set(getattr(mapping, "touched", None) or ())
+        return {k: v for k, v in (mapping or {}).items()
+                if not _derived(k) and (not touched or k in touched)}
+
     touched = set(getattr(AGENT.model_overrides, "touched", None) or ())
-    mine_r = {k: v for k, v in (getattr(AGENT, "reasoning_overrides", None) or {}).items()
-              if not k.startswith(derived)}
     touched_r = set(getattr(getattr(AGENT, "reasoning_overrides", None), "touched", ()) or ())
+    mine = _mine(AGENT.model_overrides)
+    mine_r = _mine(getattr(AGENT, "reasoning_overrides", None) or {})
 
     def merge(st):
         if replace:
@@ -29373,12 +29381,12 @@ def _save_overrides(replace=False):
             st["reasoning_overrides"] = {}
             return
         disk = {k: v for k, v in (st.get("model_overrides") or {}).items()
-                if not k.startswith(derived)}
+                if not _derived(k)}
         merged = {k: v for k, v in disk.items() if k not in touched}
-        merged.update(mine)          # this process's own keys win
+        merged.update(mine)          # this process's own touched keys win
         st["model_overrides"] = merged
         disk_r = {k: v for k, v in (st.get("reasoning_overrides") or {}).items()
-                  if not k.startswith(derived)}
+                  if not _derived(k)}
         merged_r = {k: v for k, v in disk_r.items() if k not in touched_r}
         merged_r.update(mine_r)
         st["reasoning_overrides"] = merged_r
