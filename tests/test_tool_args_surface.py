@@ -264,8 +264,8 @@ pins:
 
     # ---------------------------------------------------------------- the prompt got lighter
     sp = fb.build_system_prompt()
-    check("the sub-agent rule STAYS in the static prompt (pinned: test_tool_discovery)",
-          "A sub-agent's report is a CLAIM, not a measurement" in sp)
+    check("the sub-agent provenance rule STAYS in the static prompt",
+          "A sub-agent's report is its own report, not a tool result" in sp)
     check("the work-check rule STAYS too (pinned: three assertions on that bullet)",
           "make the check test the claim itself" in sp)
     check("the untrusted-text rule left the static prompt",

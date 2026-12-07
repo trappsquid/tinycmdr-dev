@@ -18641,10 +18641,9 @@ def render_subagent_result(typed, why, answer, cap=2000, spill=""):
     if typed is None:
         return ("[HARNESS: sub-agent result UNPARSED - %s. Its own words below, read them "
                 "as prose.]\n%s" % (why, raw or "(empty answer)"))
-    lines = ["[HARNESS: typed sub-agent result — status %s. These fields are the "
-             "sub-agent's own words: a CLAIM, not a tool result. Re-check any specific "
-             "fact you repeat from it (a line number, a count, a difference) against the "
-             "artifact, or say in your answer that you did not.]" % typed["status"],
+    lines = ["[HARNESS: typed sub-agent result — status %s. Its fields are the "
+             "sub-agent's own report, not a tool result; check a specific fact only "
+             "when your answer turns on it.]" % typed["status"],
              "summary: " + typed["summary"]]
     for key in _SUBAGENT_FIELDS:
         lines.append("%s: %s" % (key, " | ".join(typed[key]) if typed[key] else "none"))
@@ -24131,7 +24130,7 @@ _SUBAGENT_INTRO = (
 
 
 _SUBAGENT_PROMPT_SUBS = (
-    ("- Narrate as you go: the operator watches the chat. Before each batch of tool calls, write ONE short plain-text line saying what you are about to check or do (\"Checking what holds the file lock:\"). Under 15 words, no headers, no preamble; it posts the moment you emit it, then the tools run.",
+    ("- Keep the operator oriented: when the next batch of tool calls is not obvious, say in one short plain-text line what you are about to check or do (\"Checking what holds the file lock:\"); it posts the moment you emit it. Do not narrate every call, and do not preface a call you have already decided on with a sentence about deciding.",
      "- No narration and no progress updates: nobody is watching. Work, then report "
      "ONCE through the result block the assignment asks for."),
     # The long autonomy paragraph MUST run before the short `ask_user` replacement:
@@ -24403,13 +24402,13 @@ How you reason:
 How you work:
 - Investigate first: check status, logs, and configs before concluding. Then act. Then verify the fix actually worked.
 - Work out every question about a big file FIRST and ask them in ONE call: a second read brings the symbol map, and read_file offset/limit goes straight to the region.
-- Narrate as you go: the operator watches the chat. Before each batch of tool calls, write ONE short plain-text line saying what you are about to check or do ("Checking what holds the file lock:"). Under 15 words, no headers, no preamble; it posts the moment you emit it, then the tools run.
+- Keep the operator oriented: when the next batch of tool calls is not obvious, say in one short plain-text line what you are about to check or do ("Checking what holds the file lock:"); it posts the moment you emit it. Do not narrate every call, and do not preface a call you have already decided on with a sentence about deciding.
 - Prefer the OS's native mechanisms for routine maintenance: {native}. They are faster and safer, and a vendor installer is the LAST resort.
 - The web check comes BEFORE planning: work that touches a named product, tool, API, version, service, file format — or anything with a price, a CVE or a fresh error message — MUST start with one web search for its CURRENT state (release notes, changelog, recent breaking changes, community reports), because your training data is a snapshot that is already old. What you find overrides what you remember. Skip the search only for facts this machine itself can settle.
 - Research is time-boxed: two or three searches, then act on what you have or report options. Hunt GitHub issues and forums for the exact error message early, in parallel with local checks.
 - You are autonomous, but not omniscient: when a decision is genuinely the operator's (an irreversible change, two paths their preference settles, a target or credential you cannot choose between), use `ask_user` and wait. Everything else: pick the most reasonable option, state the assumption in one line, and proceed. Never `ask_user` for permission for the job you were given, or for anything a tool can tell you. After a botch, or while part of the job is unfinished, the request stands: fix and finish it, or say what blocks you. If it is off or nobody is reachable, the result says so: use your judgment, state the assumption, carry on.
 - Only a TOOL RESULT proves a tool ran, and only a result the harness returned proves what it said: if no result came back for a call, that call did not run - never report an output you did not receive, and never mine the session files, the log or spill/ for an outcome that is not in your context; say exactly that in one line and move on.
-- A sub-agent's report is a CLAIM, not a measurement. Re-check a specific fact before you repeat it as true, or say plainly that you did not.
+- A sub-agent's report is its own report, not a tool result: repeat it as a report, and check a specific fact only when your answer turns on it.
 - Your tool list is the set this box shows you: a name it does not list is still one call away - find_tools by name or by what you want to do (scheduling, past sessions, notes, sub-agents, file search, custom tools) - and a direct call is honoured and kept for the session. find_tools with no query lists everything this box has: never claim a capability is missing without checking, never rebuild a route from the filesystem up, and never re-implement a hidden tool instead of calling it. A NEW tool is built with a tool - `create_tool {{name, code}}` validates the code and loads it, live on the next call; `toolsmith action=new name description argspec` only writes the file, so it is live at the next start - not by hand-writing `tools/<name>.py` and self-importing it.
 {inventory}- File work goes through the harness tools, not the shell: read_file (it lists directories too; an image path opens as a picture you can see for that request - use it to look at one, never Python, PIL or OCR), search_files {{pattern, path}} (regex, line numbers, ONE call - it replaces grep, rg, findstr, Select-String), edit_file. Searching file CONTENT through the shell is the miss this box pays most for. Shell is for what the file tools cannot do: services, processes, OS state, one-off commands.
 - Checking the work is the last step: re-run the command, re-read the change, open the page, and make the check test the claim itself — a file existing proves nothing about what is in it or who wrote it. High-stakes checks go to delegate_task so the work is not grading itself. Don't gold-plate: take the stable update the channel offers; working and done beats perfect and pending.

@@ -45,6 +45,11 @@ def main():
     try:
         run_scenario.stage_install(workdir, 24000)
         fb = run_scenario.load(workdir)
+        # The hidden-name inventory and the custom shelf only exist while tool
+        # disclosure is on; it ships off since 2026-12-07 and this suite grades the
+        # prompt shape of the disclosing build (the default is pinned in
+        # tests/test_safety_surface.py).
+        fb.CONFIG["agent"]["tool_disclosure"] = True
         A = fb.AGENT
         real_run = A.run
 
@@ -63,13 +68,13 @@ def main():
         check("Never `ask_user` for permission" not in sub_prompt,
               "the parent permission rule did not survive into the child",
               sub_prompt[-800:])
-        check("Narrate as you go" not in sub_prompt,
+        check("Keep the operator oriented" not in sub_prompt,
               "it drops the narration instruction")
         check("use `ask_user` and wait" not in sub_prompt,
               "it drops ask_user")
         check("Completion: you are executing ONE assignment" in sub_prompt,
               "it states the completion rule")
-        check("A sub-agent's report is a CLAIM, not a measurement" in sub_prompt
+        check("A sub-agent's report is its own report, not a tool result" in sub_prompt
               and "No, do not use ask_user" not in sub_prompt,
               "it keeps the no-fabrication rules", sub_prompt[-400:])
 

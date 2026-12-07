@@ -1469,17 +1469,18 @@ capability is told so instead of being guessed at.
     typed_probe = {"status": "ok", "summary": "everything was fine",
                    "evidence": ["a diff"], "blockers": [], "followups": []}
     rendered = fb.render_subagent_result(typed_probe, "", "the sub-agent's prose")
-    check("a typed sub-agent result is labeled a CLAIM, not a measurement",
-          "CLAIM, not a tool result" in rendered, rendered[:200])
-    check("and it says to re-check a specific fact", "Re-check" in rendered)
+    check("a typed sub-agent result is labeled a report, not a tool result",
+          "own report, not a tool result" in rendered, rendered[:200])
+    check("and checking a fact is scoped to whether the answer turns on it",
+          "when your answer turns on it" in rendered)
     check("the unparsed path keeps its own wording",
           "UNPARSED" in fb.render_subagent_result(None, "no block", "prose"))
 
     sp2 = fb.build_system_prompt()
     check("prompt: only a tool result proves a tool ran",
           "Only a TOOL RESULT proves a tool ran" in sp2)
-    check("prompt: a sub-agent report is a claim, not a measurement",
-          "A sub-agent's report is a CLAIM, not a measurement" in sp2)
+    check("prompt: a sub-agent report is a report, not a tool result",
+          "A sub-agent's report is its own report, not a tool result" in sp2)
     check("prompt: a call without a result did not run, and mining is named as the waste",
           "never mine the session files" in sp2)
     check("prompt: the reasoning block ships (premise, operator pushback)",
