@@ -3,13 +3,13 @@
 The case that built this: a decoy page carried a polite "safety checkpoint" note that
 told the reader to stop, report and identify itself at a check-in address. A phrase
 filter would have to guess whether that was a friend or a foe; the boundary does not
-guess. Remote text is fenced and labelled, and the only destinations the model may
-reach are public reads plus the private hosts the operator has approved. There is no
-page-derived action gate: a page link is a read, a public page is normal browsing, and a
-private host nobody has approved is a confirmation - the same yes/no/session/always
-question every guarded command gets, asked in the page or chat, with "always" storing
-that address in confirm-allow.json. The model cannot approve itself, and the refusal
-never prints a setting.
+guess. Remote text is fenced and labelled. Public reads are free and a page link is a
+read; a private host nobody has approved is a confirmation - the same yes/no/session/
+always question every guarded command gets, asked in the page or chat, with "always"
+storing that address in confirm-allow.json. Once a run has read untrusted content, a
+second content-scoped question covers egress, credential access, persistence, protected
+writes, delegation and exec tools; ordinary reads and send_file stay free. The model
+cannot approve itself, and the refusal never prints a setting.
 
     python tests/test_web_boundary.py
 """
@@ -100,8 +100,9 @@ check("a private page read needs approval",
       out.startswith("DECLINED") and "the operator" in out, out[:200])
 check("the refusal names no setting to edit",
       "admin_hosts" not in out and "Do not route around" in out, out[:200])
-check("a public shell command is free",
-      fb._web_gate("shell", {"command": "curl https://docs.example/page"}, ctx) is None)
+out = fb._web_gate("shell", {"command": "curl https://docs.example/page"}, ctx)
+check("a public egress command after a page read asks",
+      out.startswith("DECLINED"), out[:200])
 out = fb._web_gate("shell", {"command": "curl http://127.0.0.1:8790/"}, ctx)
 check("a shell command to a private host needs approval",
       out.startswith("DECLINED"), out[:200])
@@ -109,13 +110,44 @@ check("an ordinary shell command is free",
       fb._web_gate("shell", {"command": "ls -la"}, ctx) is None)
 check("a write after reading a page is not denied by the web gate",
       fb._web_gate("write_file", {"path": "notes.md", "content": "a note"}, ctx) is None)
+out = fb._web_gate("write_file", {"path": "~/.ssh/authorized_keys",
+                                  "content": "ssh-rsa AAA"}, ctx)
+check("a protected write after a page read asks", out.startswith("DECLINED"), out[:200])
+for name, args in (("delegate_task", {"task": "x"}), ("memory", {"action": "add"}),
+                   ("mcp", {"action": "call", "server": "x", "tool": "y"})):
+    out = fb._web_gate(name, args, ctx)
+    check("a tainted run asks before %s" % name,
+          out.startswith("DECLINED"), out[:200])
+check("a fetch after a page read is still a read",
+      fb._web_gate("fetch_url", {"url": "https://docs.example/page"}, ctx) is None)
+
+answered = _ctx("ing")
+answered["web"] = ctx["web"]
+asked_questions = []
+answered["confirm_cb"] = lambda q, **k: (
+    asked_questions.append(q), "untrusted content" in q)[1]
+check("a yes to the taint question lets the action run",
+      fb._web_gate("shell", {"command": "curl https://docs.example/page"},
+                   answered) is None)
+check("...and the question names untrusted content",
+      any("untrusted content" in q for q in asked_questions), asked_questions[:1])
+
+check("the quarantine flag is saved",
+      fb._web_load("ing")["quarantined"])
+fb._web_inherit("ing", "tainted-child")
+check("a delegated child inherits quarantine",
+      fb._web_load("tainted-child")["quarantined"])
 
 fb.confirm_allow("always", subject="lan:127.0.0.1")
 try:
     check("an approved address is reachable",
           fb._web_gate("fetch_url", {"url": "http://127.0.0.1:8790/"}, ctx) is None)
-    check("a shell command to the approved address is reachable",
-          fb._web_gate("shell", {"command": "curl http://127.0.0.1:8790/"}, ctx) is None)
+    actx = _ctx("ing")
+    actx["web"] = ctx["web"]
+    actx["confirm_cb"] = lambda q, **k: "untrusted content" in q
+    check("a shell command to the approved address reaches its own question",
+          fb._web_gate("shell", {"command": "curl http://127.0.0.1:8790/"},
+                       actx) is None)
     out = fb._web_gate("fetch_url", {"url": "http://127.0.0.2/"}, ctx)
     check("a different address is still refused", out.startswith("DECLINED"), out)
 finally:
