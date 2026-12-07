@@ -255,6 +255,34 @@ check("an ordinary shell command is not refused",
       fb._secret_command_refusal("ls -la") is None)
 check("reading config.json is not refused",
       fb._secret_command_refusal("cat config.json") is None)
+# The benign spellings the old patterns refused (audit 2026-12-06, 1.5): the public
+# half of a key pair, a variable a build step legitimately reads, a command run with one
+# variable set, a world-readable /etc/passwd, and prose that merely says the word.
+check("a private key read through its path is refused",
+      fb._secret_command_refusal("cat ~/.ssh/id_ed25519") is not None)
+check("a PUBLIC key is not a credential",
+      fb._secret_command_refusal("cat ~/.ssh/id_ed25519.pub") is None)
+check("...the same through a bare name",
+      fb._secret_command_refusal("cat id_ed25519.pub") is None)
+check("...and read_file opens it",
+      not fb._secret_path("~/.ssh/id_ed25519.pub"))
+check("a build step reading one benign variable is not refused",
+      fb._secret_command_refusal('import os; print(os.environ.get("PATH"))') is None)
+check("...but any other variable still refuses",
+      fb._secret_command_refusal('import os; print(os.environ.get("OPENAI_API_KEY"))')
+      is not None)
+check("a command run with one variable set is not refused",
+      fb._secret_command_refusal("env PATH=/usr/local/bin:/usr/bin make build") is None)
+check("...while env alone is still the dump it always was",
+      fb._secret_command_refusal("env") is not None)
+check("/etc/passwd is not a secret file",
+      fb._secret_command_refusal("cat /etc/passwd") is None)
+check("...while /etc/shadow still is",
+      fb._secret_command_refusal("cat /etc/shadow") is not None)
+check("prose saying credentials is not a credential read",
+      fb._secret_command_refusal("echo the credentials file is here") is None)
+check("a credentials.json path still refuses",
+      fb._secret_command_refusal("cat creds/credentials.json") is not None)
 secret_file = fb.BASE_DIR / ".env"
 secret_file.write_text("TINYCMDR_TEST_SECRET=do-not-read\n", encoding="utf-8")
 note_file = fb.BASE_DIR / "notes.md"

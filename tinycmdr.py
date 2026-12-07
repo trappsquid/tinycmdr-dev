@@ -14167,36 +14167,69 @@ def _web_gate(name, args, ctx):
 
 _SECRET_PATH_RX = re.compile(
     r"(?i)(?:^|/)(?:\.env(?:$|\.)|\.ssh(?:/|$)|\.aws(?:/|$)|\.gnupg(?:/|$)|"
-    r"id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$|authorized_keys$|known_hosts$|"
+    r"id_(?:rsa|dsa|ecdsa|ed25519)$|authorized_keys$|known_hosts$|"
     r"\.netrc$|\.git-credentials$|credentials(?:\.json)?$|secrets?(?:\.json|\.txt)?$|"
     r"passwords?(?:\.txt|\.json)?$|\.pem$|\.key$|\.p12$|\.pfx$|shadow$)")
+# A public key is the half you hand out: id_ed25519.pub is not a credential, and
+# refusing it made the model unable to read the key it was asked to install. It is
+# exempt from the PATH and COMMAND guards; the resolved target is still checked, so a
+# `x.pub` symlink to .env is refused like the .env it names.
+_PUBKEY_PATH_RX = re.compile(r"(?i)(?:^|/)id_(?:rsa|dsa|ecdsa|ed25519)\.pub$")
+_PUBKEY_ARG_RX = re.compile(r"[^\s;|&<>\"'`]*\.pub\b")
 _SECRET_COMMAND_RX = re.compile(
-    r"(?i)(?:^|[\s;&|<>\"'`])(?:\.env(?:\b|\.)|\.ssh(?:\b|/)|\.aws(?:\b|/)"
+    # A FILE NAME or an explicit path, not the ordinary English words: the old arm
+    # matched any prose containing "credentials" or "secret", so a benign command that
+    # merely said the word was refused as a credential read (audit 2026-12-06, 1.5).
+    # /etc/passwd left the list for the same reason - it is world-readable, not a secret,
+    # and /etc/shadow (the hashes) stays. The leading class includes `/`, so
+    # `cat ~/.ssh/id_ed25519` was refused before it could be read.
+    r"(?i)(?:^|[\s;&|<>\"'`/])(?:\.env(?:\b|\.)|\.ssh(?:\b|/)|\.aws(?:\b|/)"
     r"|id_(?:rsa|dsa|ecdsa|ed25519)\b|authorized_keys\b|known_hosts\b"
-    r"|\.netrc\b|\.git-credentials\b|credentials(?:\.json)?\b|secrets?(?:\.json|\.txt)?\b"
-    r"|/etc/passwd\b|/etc/shadow\b|/proc/[^\s]*/environ\b"
+    r"|\.netrc\b|\.git-credentials\b|credentials\.json\b|secrets?\.(?:json|txt)\b"
+    r"|/etc/shadow\b|/proc/[^\s]*/environ\b"
     r"|Get-ChildItem\s+env:|os\.environ\b)")
 _ENV_COMMAND_RX = re.compile(
-    r"(?i)(?:^|[;&|]\s*)(?:printenv|env)\b(?:\s|$)"
+    # `env` alone (or `env | grep`) dumps the environment; `env NAME=value cmd` is how a
+    # command is run with one variable set, which is ordinary work, not a secret read.
+    r"(?i)(?:^|[;&|]\s*)(?:printenv)\b(?:\s|$)"
+    r"|(?:^|[;&|]\s*)env\b(?!\s+[A-Za-z_][A-Za-z0-9_]*=)(?:\s|$)"
     r"|os\.environ\b|Get-ChildItem\s+env:")
+
+# Reading ONE named variable that cannot be a credential is ordinary code
+# (`os.environ.get("PATH")` in a build step); the guard exists for the dump. These reads
+# are removed before the scan, so a bare `os.environ` / `os.environ.copy()` still
+# refuses while the harmless spelling does not (audit 2026-12-06, 1.5). Everything not
+# on this list - including any *_KEY, anyone's token - still refuses: fail closed.
+_BENIGN_ENV_NAMES = (
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "LANG", "LC_ALL", "LC_CTYPE",
+    "TZ", "TEMP", "TMP", "TMPDIR", "SYSTEMROOT", "COMSPEC", "PATHEXT", "OS",
+    "PROCESSOR_ARCHITECTURE", "HOSTNAME", "COMPUTERNAME", "USERPROFILE", "APPDATA",
+    "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMDATA", "VIRTUAL_ENV", "PYTHONPATH",
+    "PYTHONHOME", "CONDA_PREFIX")
+_BENIGN_ENV_READ_RX = re.compile(
+    r"os\.environ\s*(?:\.get\(\s*(['\"])(%s)\1\s*(?:,[^)]*)?\)"
+    r"|\[\s*(['\"])(%s)\3\s*\])"
+    % ("|".join(_BENIGN_ENV_NAMES), "|".join(_BENIGN_ENV_NAMES)))
 
 
 def _secret_path(path):
     """A file that holds a credential the model must not read.
 
     Checked on the path AS GIVEN and on its real target. A symlink with a benign name
-    (`notes.txt -> .env`) passed the old string-only test and was read through.
+    (`notes.txt -> .env`) passed the old string-only test and was read through. A
+    `*.pub` public key is not a credential; the exemption is applied to each form
+    separately, so `x.pub -> .env` is refused by the target it resolves to.
     """
     raw = str(path or "")
     norm = "/" + raw.replace("\\", "/").lstrip("/").lower()
-    if _SECRET_PATH_RX.search(norm):
+    if _SECRET_PATH_RX.search(norm) and not _PUBKEY_PATH_RX.search(norm):
         return True
     try:
         real = str(Path(path).expanduser().resolve(strict=False))
     except (OSError, RuntimeError):
         return False
     norm = "/" + real.replace("\\", "/").lstrip("/").lower()
-    return bool(_SECRET_PATH_RX.search(norm))
+    return bool(_SECRET_PATH_RX.search(norm)) and not _PUBKEY_PATH_RX.search(norm)
 
 
 def _protected_write_path(path):
@@ -14234,7 +14267,12 @@ def _protected_write_gate(path, subject, ctx):
 
 def _secret_command_refusal(text):
     body = str(text or "")
-    if _SECRET_COMMAND_RX.search(body) or _ENV_COMMAND_RX.search(body):
+    # A single, named, non-secret variable is not an environment read in the sense this
+    # guard blocks - and a *.pub path is a public key, not a credential. Drop those
+    # spellings, then scan what is left: `os.environ` bare and `id_ed25519` still refuse.
+    scan = _BENIGN_ENV_READ_RX.sub("ENVREAD", body)
+    scan = _PUBKEY_ARG_RX.sub("PUBKEY", scan)
+    if _SECRET_COMMAND_RX.search(scan) or _ENV_COMMAND_RX.search(scan):
         return ("REFUSED: this touches credentials or the environment. The model may "
                 "not read secrets; the operator sets them with the token/config doors.")
     return None
