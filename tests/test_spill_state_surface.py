@@ -182,6 +182,26 @@ the masked copy, in an owner-only folder (A-2026-10-10-07).
             finally:
                 fb.CONFIG["agent"]["tool_output_max_chars"] = saved_cap
 
+            # ---- the carry block scales with the window, not the raw config ---------------
+            saved_carry = fb.CONFIG["agent"].get("tool_carry_chars")
+            saved_env = getattr(fb.AGENT, "_envelope_cache", None)
+            fb.CONFIG["agent"]["tool_carry_chars"] = 8000
+            fb.AGENT._envelope_cache = {"window": 16384, "source": "server"}
+            try:
+                key = "carry-scale-sess"
+                fb._carry_reset(key)
+                fb.tool_carry_begin(key)          # run 1
+                for _i in range(3):
+                    fb.record_tool_result({"session_key": key}, "shell",
+                                          {"command": "read-%d" % _i}, "X" * 4000)
+                block = fb.tool_carry_begin(key)  # run 2 renders run 1's entries
+                check(len(block) < 5500,
+                      "a 16K window scales the carry block (%d chars)" % len(block))
+            finally:
+                fb.CONFIG["agent"]["tool_carry_chars"] = saved_carry
+                fb.AGENT._envelope_cache = saved_env
+                fb._carry_reset("carry-scale-sess")
+
             # ---- a small result is untouched -----------------------------------------------
             check(fb.cap_output("shell", "one line", "command output") == "one line",
                   "a result under the cap passes through unchanged")

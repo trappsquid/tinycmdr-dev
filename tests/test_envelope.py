@@ -706,6 +706,12 @@ window, which is exactly what the detection probe returns on a real box.
                 + "</file>")
             reply_cfg = int(fb.CONFIG["llm"]["max_tokens"])
             floor = fb.ENVELOPE_MIN_BUDGET
+            for _host, _win in (("api.groq.com", 131072),
+                                ("api.x.ai", 131072),
+                                ("openrouter.ai", 200000),
+                                ("generativelanguage.googleapis.com", 1000000)):
+                _got, _src = fb._preset_window("https://%s/v1" % _host)
+                check(_got == _win, "a documented window for %s" % _host)
             # The fixture config carries llm.max_context_tokens, which the harness treats as a
             # CEILING on the messages budget (pinned elsewhere). The expectation has to
             # model that: while the prompt was 5,237 tokens the ceiling never bound at 131,072

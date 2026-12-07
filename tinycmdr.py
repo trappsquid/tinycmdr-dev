@@ -4849,6 +4849,13 @@ _CLOUD_WINDOW_PRESETS = {
     "api.openai.com": 128000,
     "api.anthropic.com": 200000,
     "api.deepseek.com": 128000,
+    # The OpenAI-compatible doors the picker offers but the table did not know: an
+    # endpoint that reports no window fell back to the 8,000-token assumption and a
+    # 2,048-token reply, which chokes a reasoning model mid-thought.
+    "api.groq.com": 131072,
+    "api.x.ai": 131072,
+    "openrouter.ai": 200000,
+    "generativelanguage.googleapis.com": 1000000,
 }
 
 
@@ -21809,7 +21816,8 @@ def tool_carry_block(key):
     # would have, and a caller that never ran tool_carry_begin still gets the truth.
     st = _carry_load(key)
     run_no = int(st.get("run") or 0)
-    budget = int(CONFIG["agent"].get("tool_carry_chars") or 8000)
+    budget = mem_limit_chars("tool_carry_chars", 8000)
+    index_cap = min(_CARRY_INDEX_CHARS, max(400, budget // 4))
     rows, used = [], 0
     index, index_used = [], 0        # one line each for the calls whose text did not fit
     for e in reversed(st.get("entries") or []):
@@ -21835,7 +21843,7 @@ def tool_carry_block(key):
             line = ("--- %s(%s)%s -> %d chars"
                     % (e.get("tool"), args_head, _carry_age(e.get("at")), len(body)))
             if (len(index) >= _CARRY_INDEX_LINES
-                    or index_used + len(line) + 1 > _CARRY_INDEX_CHARS):
+                    or index_used + len(line) + 1 > index_cap):
                 break
             index.append(line)
             index_used += len(line) + 1
@@ -25755,7 +25763,8 @@ class Agent:
                     "fixed prompt takes %d and a reply up to %d, leaving %d for the "
                     "conversation - below the %d it needs to work in (window=%d "
                     "static=%d reply=%d budget=%d). Raise the server's context slot "
-                    "(--ctx-size / n_ctx), or point the model at a larger endpoint."
+                    "(--ctx-size / n_ctx), lower llm.max_tokens, or point the model at "
+                    "a larger endpoint."
                     % (base, window, static, reply, budget, ENVELOPE_MIN_BUDGET,
                        window, static, reply, budget))
             elif window < ENVELOPE_WARN_WINDOW:
