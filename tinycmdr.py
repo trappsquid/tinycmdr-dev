@@ -13602,24 +13602,35 @@ def _web_prune(st):
         st[key] = rows[-cap:] if len(rows) > cap else rows
 
 
+_WEB_LEDGER_LOCK = threading.Lock()
+
+
 def _web_save(st):
-    """The session's ledger, written atomically; a transient probe writes nothing."""
+    """The session's ledger, written atomically; a transient probe writes nothing.
+
+    Under one lock, because the atomic rename prevents a corrupt JSON file but not a
+    LOST update: two workers saving the same session built their text from the same
+    state and the second rename won, taking the first one's item or notice with it
+    (audit 2026-12-06, 3.5a). The lock is in-process; the file is also read back by a
+    peer process, which the atomic rename alone already protects.
+    """
     key = str((st or {}).get("session_key") or "")
     if not key:
         return
     try:
-        _web_prune(st)
-        st["updated"] = time.time()
-        path = _web_ledger_path(key)
-        if not path.parent.exists():
-            # A real run has saved its session by now; a probe must not create
-            # sessions/ in whatever tree the module lives in (run_all's check).
-            return
-        atomic_write_text(path, json.dumps(
-            {"v": 1, "updated": st["updated"], "items": st["items"],
-             "notices": st["notices"],
-             "quarantined": bool(st.get("quarantined"))},
-            ensure_ascii=False))
+        with _WEB_LEDGER_LOCK:
+            _web_prune(st)
+            st["updated"] = time.time()
+            path = _web_ledger_path(key)
+            if not path.parent.exists():
+                # A real run has saved its session by now; a probe must not create
+                # sessions/ in whatever tree the module lives in (run_all's check).
+                return
+            atomic_write_text(path, json.dumps(
+                {"v": 1, "updated": st["updated"], "items": st["items"],
+                 "notices": st["notices"],
+                 "quarantined": bool(st.get("quarantined"))},
+                ensure_ascii=False))
     except Exception:                                        # noqa: BLE001
         log.debug("web ledger save failed", exc_info=True)
 

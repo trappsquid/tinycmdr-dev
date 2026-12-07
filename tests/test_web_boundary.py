@@ -368,6 +368,37 @@ pmeta = fb._web_ingest(plain.read_text(encoding="utf-8"), str(plain), "file", pc
 check("an ordinary local file is not fenced", not pmeta["fenced"])
 
 # ------------------------------------------------------------------ carry + clear
+# Two saves at once must not interleave. The atomic rename keeps the JSON whole but not
+# the update: the second writer's text was built from the same state, so a notice or an
+# item the first one added vanished with no error (audit 2026-12-06, 3.5a).
+import threading
+import time as _time
+
+_race_st = {"session_key": "race", "items": [], "notices": [], "quarantined": False}
+_order = []
+_saved_atomic = fb.atomic_write_text
+
+
+def _slow_atomic(path, text):
+    _order.append("start")
+    _time.sleep(0.05)
+    _order.append("end")
+    return _saved_atomic(path, text)
+
+
+fb.atomic_write_text = _slow_atomic
+try:
+    _threads = [threading.Thread(target=fb._web_save, args=(dict(_race_st),))
+                for _ in range(2)]
+    for _t in _threads:
+        _t.start()
+    for _t in _threads:
+        _t.join()
+finally:
+    fb.atomic_write_text = _saved_atomic
+check("two ledger saves at once are serialized, so neither loses an item",
+      _order == ["start", "end", "start", "end"], _order)
+
 fb._web_inherit("ing", "child")
 child = fb._web_load("child")
 check("a delegated child inherits the parent's artifacts",
