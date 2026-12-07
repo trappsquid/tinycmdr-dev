@@ -761,19 +761,23 @@ window, which is exactly what the detection probe returns on a real box.
             for window in (16384, 32768, 131072):
                 env = at_window(fb, window)
                 reply = min(reply_cfg, window // 4)
-                budget = expected_budget(window, static, reply)
+                # The static half is measured under the profile the window picked, so the
+                # expectation follows env["static"] (the compact profile can only be
+                # smaller: it drops optional prose and skill descriptions).
+                static_w = env["static"]
+                budget = expected_budget(window, static_w, reply)
                 line = fb.envelope_line(env)
-                check(env["window"] == window and env["static"] == static,
+                check(env["window"] == window and static_w <= static,
                       f"w={window}: window and static named in the envelope")
                 check(env["reply"] == reply,
                       f"w={window}: reply clamped to min(max_tokens, window//4) = {reply}")
                 check(env["budget"] == budget,
                       f"w={window}: budget = window - static - reply = {budget}")
-                check(static + env["budget"] <= window,
+                check(static_w + env["budget"] <= window,
                       f"w={window}: static + messages fits in the window "
-                      f"({static} + {env['budget']} <= {window})")
+                      f"({static_w} + {env['budget']} <= {window})")
                 raw_line = fb.envelope_line(env, raw=True)
-                check(all(str(n) in raw_line for n in (window, static, reply, budget)),
+                check(all(str(n) in raw_line for n in (window, static_w, reply, budget)),
                       f"w={window}: envelope_line names all five numbers: {line}")
 
             # --- the "remaining" number must be the deduction the harness enforces -------------
@@ -826,21 +830,57 @@ window, which is exactly what the detection probe returns on a real box.
             check("serves 4096 tokens per request" in sent,
                   f"w=4096: _chat raises InfraError with the refusal ({sent[:60]}...)")
 
-            # --- 8,192 REFUSES: the BUDGET is the unit, not the window -------------
-            # The old rule refused only BELOW 8,192, so an 8k box ran with a 1,513-token
-            # conversation while the compaction target alone was 2,000 - every turn cut,
-            # nothing ever fit, and every request went out over the window (measured
-            # 2026-11-21). The refusal is about what the prompt and reply leave behind.
+            # --- 8,192 RUNS: the reply steps down before the harness refuses ------
+            # The measured failure this fixes: an 8,192-token endpoint refused by 20
+            # tokens at the default 2,048 reply, and llm.max_tokens=1024 ran it - a
+            # lockout the operator had to find. The ladder tries 2048 -> 1024 -> 512 and
+            # only refuses when even the last rung leaves the conversation below its
+            # floor. The BUDGET is still the unit: what changes is that a smaller answer
+            # is offered before "the endpoint is too small".
             env8 = at_window(fb, 8192)
-            check(env8["refused"],
-                  "w=8192: the envelope refuses (leave-behind below the floor)")
-            for token in ("serves 8192 tokens per request", f"static={static}",
-                          "reply=", "budget=", f"{floor}"):
-                check(token in env8["refusal"], f"w=8192: refusal names {token}")
-            seen, sent = capture_request(fb, "envtest")
-            check(not seen, "w=8192: _chat sends NOTHING (refused before the POST)")
-            check("serves 8192 tokens per request" in sent,
-                  f"w=8192: _chat raises InfraError with the refusal ({sent[:60]}...)")
+            want8 = min(reply_cfg, 8192 // 4)
+            if 8192 - static - want8 < floor:
+                check(not env8["refused"],
+                      "w=8192: the envelope runs at a stepped-down reply instead of "
+                      f"refusing (static={static}, reply={env8['reply']})")
+                check(env8["reply_stepped_to"] in fb.REPLY_STEP_DOWN,
+                      f"w=8192: the reply is a rung of the ladder "
+                      f"({env8['reply_stepped_to']})")
+                check(env8["reply"] == env8["reply_stepped_to"]
+                      and 8192 - static - env8["reply"] >= floor,
+                      f"w=8192: the stepped reply leaves the conversation its floor "
+                      f"({8192 - static - env8['reply']} >= {floor})")
+                check(env8["budget"] == 8192 - static - env8["reply"],
+                      "w=8192: the budget arithmetic holds after the step "
+                      f"({env8['budget']})")
+                seen8, _ = capture_request(fb, "envtest")
+                check(bool(seen8), "w=8192: a request really goes out")
+                if seen8:
+                    check(seen8[0].get("max_tokens") == env8["reply"],
+                          f"w=8192: the request carries the stepped cap "
+                          f"({seen8[0].get('max_tokens')})")
+            else:
+                check(env8["reply"] == want8 and not env8["reply_stepped_to"],
+                      f"w=8192: the default reply already fits ({env8['reply']})")
+
+            # --- a window where NO rung fits still refuses, with the arithmetic ---
+            # static + floor + 511: even a 512-token reply leaves the conversation one
+            # token short, so there is nothing to step down to.
+            tight = static + floor + 511
+            env_tight = at_window(fb, tight)
+            check(env_tight["refused"],
+                  f"w={tight}: the envelope refuses when even 512 tokens will not fit")
+            for token in (f"serves {tight} tokens per request", f"static={static}",
+                          "reply=", "budget=", f"{floor}",
+                          str(fb.REPLY_STEP_DOWN[-1])):
+                check(token in env_tight["refusal"],
+                      f"w={tight}: refusal names {token}")
+            seen_t, sent_t = capture_request(fb, "envtest")
+            check(not seen_t,
+                  f"w={tight}: _chat sends NOTHING (refused before the POST)")
+            check(f"serves {tight} tokens per request" in sent_t,
+                  f"w={tight}: _chat raises InfraError with the refusal "
+                  f"({sent_t[:60]}...)")
             # A refused run must not be compacted first: the cut would write dropped
             # blocks to the transcript and a "read the transcript" note for a request
             # that is never sent.
@@ -854,7 +894,8 @@ window, which is exactly what the detection probe returns on a real box.
                     {"role": "assistant", "content": "d" * 4000},
                     {"role": "user", "content": "e"}]
             fb.AGENT._compact(_big, "envtest")
-            check(not _tp.exists(), "w=8192: a refused box is not compacted first")
+            check(not _tp.exists(),
+                  f"w={tight}: a refused box is not compacted first")
 
             # --- the compaction target can never exceed the budget it cuts for ----
             # (the same measurement, as arithmetic: 1,513 budget -> 2,000 target)
@@ -874,12 +915,57 @@ window, which is exactly what the detection probe returns on a real box.
                 env_c2 = at_window(fb, 8192)
                 # The ceiling can only LOWER the budget; it never buys back a window
                 # (it used to floor the number at 1,024, ABOVE the operator's own key).
-                expect_c2 = min(max(0, 8192 - static - min(reply_cfg, 8192 // 4)), 12000)
-                check(env_c2["budget"] == expect_c2 and env_c2["refused"],
+                # The reply may have stepped down to fit the window, so the arithmetic
+                # is checked against the reply the envelope actually carries.
+                check(env_c2["budget"] == max(0, 8192 - static - env_c2["reply"]),
                       f"a tighter window still wins over a looser ceiling "
-                      f"({env_c2['budget']} == {expect_c2}, refused)")
+                      f"({env_c2['budget']} = 8192 - {static} - {env_c2['reply']})")
+                check(env_c2["budget"] < 12000,
+                      f"...and the 12,000 ceiling did not buy back the window "
+                      f"({env_c2['budget']})")
             finally:
                 fb.CONFIG["llm"]["max_context_tokens"] = saved_ceiling
+
+            # --- the prompt profile follows the window, one decision for both halves --
+            # The compact profile drops the optional read-only prose (notes.md is named,
+            # the experiment ledger is left to its tool) and keeps every memory title;
+            # the full profile carries them in the cached prompt. A small endpoint gets
+            # the compact one, and the envelope says which one it measured, so the
+            # payload and the budget can never disagree about the prompt in the request.
+            _notes = fb.NOTES_FILE
+            _had_notes = _notes.exists()
+            _saved_notes = _notes.read_text(encoding="utf-8") if _had_notes else None
+            # Under the 16,384 profile notes.md is capped at window // 8 = 2,048 chars
+            # (apply_window_profile), so the note has to fit that to test the profile.
+            _notes_text = (("a durable legacy note line that the full profile "
+                            "carries about a port, a path or a restart quirk ") * 10)
+            _notes.write_text(_notes_text, encoding="utf-8")
+            try:
+                full_p = fb.build_system_prompt(compact=False)
+                tiny_p = fb.build_system_prompt(compact=True)
+                check(_notes_text.strip() in full_p,
+                      "the full profile carries notes.md in the cached prompt")
+                check(_notes_text.strip() not in tiny_p,
+                      "the compact profile leaves notes.md off the prompt")
+                check("notes.md is on disk" in tiny_p,
+                      "...and names it, instead of reading as 'there are no notes'")
+                check(len(tiny_p) < len(full_p),
+                      f"the compact prompt is smaller on a real notes.md "
+                      f"({len(tiny_p)} < {len(full_p)})")
+                env32 = at_window(fb, 32768)
+                check(env32["compact"] is False,
+                      "w=32768: the full profile")
+                env16c = at_window(fb, 16384)
+                check(env16c["compact"] is True,
+                      "w=16384 (the compact line): the compact profile")
+                env8c = at_window(fb, 8192)
+                check(env8c["compact"] is True,
+                      "w=8192: the compact profile, so the payload matches the budget")
+            finally:
+                if _had_notes:
+                    _notes.write_text(_saved_notes, encoding="utf-8")
+                else:
+                    _notes.unlink(missing_ok=True)
 
             # --- 16,384: no warning, and the payload still fits --------------------
             env16 = at_window(fb, 16384)

@@ -325,6 +325,24 @@ call itself always executes, because disclosure is about schemas, never about ex
               "the banner says how long the schema stays")
         check(tool in fb.revealed_tools(ikey), "the payload carries it again")
 
+        # ---- a reveal from the CURRENT run does not expire mid-run ---------------
+        # The TTL is idle time; a run that has lasted longer than the TTL is not idle, and
+        # ejecting a schema mid-run moved the static half and re-prefilled the conversation
+        # in the middle of the task (2026-12-06: `task` dropped 30 minutes in while the run
+        # was still using it every ~11).
+        rkey = "decay-inrun"
+        rst = fb.run_state(rkey, create=True)
+        rst["run_started_at"] = time.time() - 10000
+        fb.reveal_tools(rkey, [tool])
+        check(tool in fb.revealed_tools(rkey),
+              "a schema revealed during a long run does not vanish mid-run")
+        pkey = "decay-prevrun"
+        fb.reveal_tools(pkey, [tool])
+        fb._revealed[pkey][tool] = time.time() - 4000
+        fb.run_state(pkey, create=True)["run_started_at"] = time.time()
+        check(tool not in fb.revealed_tools(pkey),
+              "...while a reveal from an EARLIER run still follows idle time")
+
         fb.CONFIG["agent"]["reveal_ttl_secs"] = 0
         fb.reveal_tools("decay-off", [tool])
         fb._revealed["decay-off"][tool] = time.time() - 10 ** 6

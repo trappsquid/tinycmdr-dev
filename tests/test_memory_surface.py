@@ -325,8 +325,8 @@ and the index and log a consumer browses.
             _warned = getattr(fb, "_mem_index_warned", None)
             if _warned is not None:
                 _warned.clear()
-            block = fb.volatile_context()
-            fb.volatile_context()          # a second prompt build must not repeat it
+            block = fb.build_system_prompt()
+            fb.build_system_prompt()       # a second prompt build must not repeat it
         finally:
             fb.log.removeHandler(h)
             fb.CONFIG["agent"]["memory_index_max_chars"] = saved
@@ -359,7 +359,7 @@ and the index and log a consumer browses.
         on_disk = fb.MEMORY_INDEX.read_text(encoding="utf-8")
         check("the file still says what the last mutation rendered (it is not rewritten by reads)",
               re.search(r"\([^)]*\bstale\b[^)]*\)", on_disk) is None, on_disk)
-        block = fb.volatile_context(session_key="stale-probe")
+        block = fb.build_system_prompt()
         check("the prompt's index flags the concept stale on the first read after the instant",
               re.search(r"\[A dated fact\]\(a-dated-fact\.md\)[^\n]*\([^)]*\bstale\b",
                         block) is not None, block[-300:])
@@ -576,7 +576,7 @@ and the index and log a consumer browses.
                         on_disk) is not None, on_disk)
         check("...and the prompt's index says so too",
               re.search(r"\[Ports in use\]\(ports-in-use\.md\)[^\n]*\([^)]*\bdeprecated\b",
-                        fb.volatile_context(session_key="mem-sup")) is not None)
+                        fb.build_system_prompt()) is not None)
 
 
     def test_nothing_rides_as_permanently_true():
@@ -602,7 +602,7 @@ and the index and log a consumer browses.
         fb.NOTES_FILE.write_text("context: " + secret, encoding="utf-8")
         fb._SECRETS.add(secret)
         try:
-            block = fb.volatile_context(session_key="scrub-probe")
+            block = fb.build_system_prompt()
             check("a secret in notes never rides the prompt block in the clear",
                   secret not in block and "«redacted»" in block, block[:200])
         finally:

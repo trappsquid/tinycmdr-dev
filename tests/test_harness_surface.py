@@ -574,9 +574,9 @@ produces on a real box.
             check("net (globs:" not in prompt,
                   "an always-on skill stays out of the index", "")
             fb._ALWAYS_SKILLS_CACHE["at"] = 0.0
-            vol = fb.volatile_context(session_key="extras")
+            vol = fb.build_system_prompt()
             check("Always check the resolver first." in vol,
-                  "an always-on runbook body rides the trailing block", vol[-400:])
+                  "an always-on runbook body rides the cached prompt", vol[-400:])
             card_ids = [s.get("id") for s in fb.a2a_card().get("skills", [])]
             check("net" in card_ids and "oponly" not in card_ids,
                   "the public A2A card carries normal runbooks and not operator-only ones",

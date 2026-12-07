@@ -2431,7 +2431,7 @@ def _cut_target(budget, fraction):
     return min(budget, max(ENVELOPE_MIN_BUDGET, int(budget * fraction)))
 
 
-_STATIC_CACHE = {}                # session_key -> (at, frozenset(names), tokens)
+_STATIC_CACHE = {}   # (session_key, compact) -> (at, frozenset(schema names), tokens)
 
 
 def _context_window_override():
@@ -2620,23 +2620,26 @@ def _escalation_cap(cap, ceiling, window, rate, seconds):
     return limit if limit > cap else 0
 
 
-def static_prompt_tokens(session_key=None):
+def static_prompt_tokens(session_key=None, compact=False):
     """Tokens the STATIC half of every request costs: system prompt + sent schemas.
 
-    already outrun the 7,000-token headroom this replaces. Cached per session for
-    WINDOW_TTL and invalidated the moment the visible tool set changes, so a reveal
-    (or a tool built mid-run) is counted on the very next call. That is also the
+    The number the envelope deducts from the window, and the one that had already outrun
+    the 7,000-token headroom it replaced. Cached per session and per profile for
+    WINDOW_TTL, and invalidated the moment the visible tool set changes, so a reveal (or a
+    tool built mid-run) is counted on the very next call. That is also the
     prefix-cache-stable number, which is why A5 can assert on it.
     """
     schemas = select_tool_schemas(session_key)
     names = frozenset(str((s.get("function") or {}).get("name") or "")
                       for s in schemas)
-    hit = _STATIC_CACHE.get(session_key)
+    key = (session_key, bool(compact))
+    hit = _STATIC_CACHE.get(key)
     now = now_mono()
     if hit and now - hit[0] <= WINDOW_TTL and hit[1] == names:
         return hit[2]
-    total = est_tokens(build_system_prompt()) + est_tokens(json.dumps(schemas))
-    _STATIC_CACHE[session_key] = (now, names, total)
+    total = (est_tokens(build_system_prompt(compact=compact))
+             + est_tokens(json.dumps(schemas)))
+    _STATIC_CACHE[key] = (now, names, total)
     return total
 
 
@@ -17955,7 +17958,8 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
                                depth=ctx.get("depth", 0) + 1,
                                source=sub_src,
                                cancel_event=ctx.get("cancel_event"),
-                               system_prompt=build_system_prompt(subagent=True),
+                               system_prompt=build_system_prompt(
+                                   subagent=True, compact=AGENT._prompt_profile()),
                                max_seconds=(cap or None),
                                capabilities=capabilities,
                                **_relay_callbacks(ctx, sub_src))
@@ -21284,6 +21288,11 @@ def run_start_marks(key):
     by = st.get("calls_by") or {}
     st["hand_at_start"] = sum(int(by.get(t) or 0) for t in MINT_HINT_TOOLS)
     st["skills_read"] = []
+    # The reveal TTL is IDLE time, and a schema revealed at minute 0 of a long run must
+    # not vanish at minute 31 while the run is still going: `revealed_tools` keeps
+    # anything stamped at or after this mark. It moves once per run, so the next run
+    # again measures idle time across runs.
+    st["run_started_at"] = time.time()
     return st
 
 
@@ -22126,6 +22135,13 @@ def core_tool_names():
         names = list(_DEFAULT_CORE)
     if not CONFIG["agent"].get("plan_enabled", True):
         names = [n for n in names if n != "plan"]
+    if CONFIG["agent"].get("done_gate"):
+        # The done gate's challenge turn tells the model to prove completion with
+        # submit_done. Revealing it only at that turn means the schema arrives after the
+        # instruction, and a model that called it before the reveal spent a step on a
+        # tool the payload did not carry. The gate is opt-in, so the schema rides only
+        # the boxes that asked for it.
+        names = names + ["submit_done"]
     known = set(CORE_TOOLS) | set(REGISTRY.custom)
     return [n for n in names if n in known]
 
@@ -22203,8 +22219,18 @@ def revealed_tools(session_key):
         seen = dict(_revealed.get(session_key or "", {}))
     if ttl <= 0:
         return set(seen)
+    # A reveal from THIS run never expires mid-run. The TTL means "unused for that long",
+    # and a run that has been going longer than the TTL without calling a schema it
+    # revealed earlier is not idle - it is still the same task, and ejecting the schema
+    # moved the static half and re-prefilled the conversation in the middle of it.
+    st = run_state(session_key) if session_key else None
+    started = float((st or {}).get("run_started_at") or 0.0)
+    # No run state (a budget measurement, a status verb): no run-scoped exemption, and
+    # 0.0 must not read as "everything was revealed after the epoch".
+    keep_from = started if started > 0 else float("inf")
     now = time.time()
-    return {n for n, ts in seen.items() if (now - float(ts)) <= ttl}
+    return {n for n, ts in seen.items()
+            if float(ts) >= keep_from or (now - float(ts)) <= ttl}
 
 
 def visible_tool_names(session_key=None):
@@ -22707,11 +22733,12 @@ _ALWAYS_SKILLS_CACHE = {"at": 0.0, "block": ""}
 
 
 def always_skills_block():
-    """Bodies of `always: true` skills, injected in the TRAILING block.
+    """Bodies of `always: true` skills, built into the CACHED system prompt.
 
-    An inviolable per-host rule needs a place that is not the model's discretion and not
-    the cached system prompt (volatile by design here), bounded by
-    agent.skills_always_max_chars. Cached for 60s: this runs on every model call.
+    An inviolable per-host rule needs a place that is not the model's discretion,
+    bounded by agent.skills_always_max_chars. It changes when a runbook is edited, not
+    between the calls of one run, so it belongs in the half the endpoint caches (see
+    static_context_block). Cached for 60s: the build runs more than once per run.
     """
     now = time.time()
     if now - _ALWAYS_SKILLS_CACHE["at"] < 60:
@@ -22761,37 +22788,36 @@ def always_skills_block():
     return block
 
 
-# What a CONTINUATION looks like. The unfinished-run note is one line of real context
-# when the operator is picking up last run's work, and pure noise when they are asking
-# something new: measured 2026-10-03, a brand-new test question ("what is the date
-# today?") opened with "the previous run did not finish" and the model answered about the
-# previous run's ledger instead of the date. The note's own text asks the model to judge
-# ("if it asks to continue...") and a weak model does not; so the HARNESS judges.
-_CONTINUATION_RX = re.compile(
-    r"(?i)\b(continue|continuing|resume|resuming|carry on|carrying on|keep going|"
-    r"go on|finish(?: it| that| the)?|finish up|pick (?:it |that )?up|as before|"
-    r"same as before|the (?:previous|last) (?:task|work|run)|that task|it again|"
-    r"still (?:open|unfinished)|where (?:were|did) (?:you|we) (?:get|leave))\b")
+# The window at or below which the STATIC prompt runs the COMPACT profile (see
+# static_context_block) instead of the full one. 16,384 is roughly where the full profile
+# plus a usable reply stops fitting: the static half measures ~5.2k tokens on a busy box
+# and the read-only blocks can add ~2k more, which is why an 8,192-token endpoint needed
+# llm.max_tokens set by hand before v1.2.0 (see REPLY_STEP_DOWN for the other half).
+COMPACT_PROMPT_WINDOW = 16384
+# The reply ladder, largest first, tried before _envelope refuses a small window. The
+# measured failure this fixes: an 8,192-token endpoint refused by 20 tokens at the default
+# 2,048 reply while llm.max_tokens=1024 ran it - the operator had to find that setting.
+REPLY_STEP_DOWN = (2048, 1024, 512)
 
 
-def continuation_like(text):
-    """True when the order is picking up work from a previous run."""
-    return bool(_CONTINUATION_RX.search(str(text or "")))
+def static_context_block(compact=False):
+    """The READ-ONLY blocks of the prompt: built into the CACHED system prompt.
 
+    Everything here changes between RUNS - a memory write, a notes.md edit, a new runbook,
+    a closed experiment - and never between the calls of one run. These blocks used to ride
+    the trailing state block, which is re-read on every call: the memory index alone is
+    capped at 3,000 chars and notes.md at 8,000, so a busy box re-bought ~1,000-3,000
+    tokens per call for text that had not moved. In the system prompt the endpoint caches
+    them with the rest of the prefix, and a change costs one re-prefill of the conversation
+    at the next run instead of a re-read on every call.
 
-def volatile_context(state_marker=True, session_key=None, atlas=False, shell=False,
-                     prior_unfinished="", question_consume=False):
-    """Notes — everything in the prompt that changes mid-run.
-
-    Sent as a TRAILING message, never baked into the system prompt. The system
-    prompt is the first thing in every payload, so a single character changing
-    there invalidates the server's prefix cache for the entire conversation:
-    block onward — 22.6 s on a 6.5k prompt, and the same edit at 120k would
-    re-read ~400 s. Trailing placement keeps [system + whole history]
-    byte-identical between calls, so only this block is re-read (~250 tokens,
-    well under a second at ~300 tok/s prefill).
+    `compact` is the small-window profile (window <= COMPACT_PROMPT_WINDOW): notes.md is
+    named but not carried (it is legacy, and the newest 8k of it is the most expensive
+    optional prose in the prompt), the experiment ledger is left to its tool, and the
+    memory index keeps every title with no descriptions. Always-skills are NEVER dropped -
+    they are the per-host rules.
     """
-    notes = ""
+    parts = []
     if NOTES_FILE.exists():
         cap = mem_limit_chars("notes_max_chars", 8000)
         notes = NOTES_FILE.read_text(encoding="utf-8", errors="replace")
@@ -22802,13 +22828,13 @@ def volatile_context(state_marker=True, session_key=None, atlas=False, shell=Fal
             # that evicts entries to the archive. A measurement must not rewrite
             # memory, or take the notes.md lock against every other process for it.
             # Notes are capped at write time, so over budget is abnormal (hand-
-            # edited file, lowered cap): bound what the PROMPT sees instead — the
-            # newest `cap` chars, marked as such — and leave the file alone. The
+            # edited file, lowered cap): bound what the PROMPT sees instead - the
+            # newest `cap` chars, marked as such - and leave the file alone. The
             # next `remember` (or a `notes` curate) curates it for real.
             global _notes_warned
             if not _notes_warned:
                 _notes_warned = True
-                log.warning("notes.md is %d chars, over its %d-char budget — the "
+                log.warning("notes.md is %d chars, over its %d-char budget - the "
                             "prompt gets only the newest %d; the file is left "
                             "as it is (notes.md is legacy and read-only; new "
                             "facts belong in memory/)",
@@ -22816,29 +22842,18 @@ def volatile_context(state_marker=True, session_key=None, atlas=False, shell=Fal
             notes = (f"<!-- only the newest {cap} chars of notes.md fit this "
                      f"prompt; the older entries are on disk but not shown "
                      f"here -->\n" + notes[-cap:])
-    parts = []
-    # The clock lives HERE, in the trailing block, and never in the system
-    # prompt. This block is re-read on every call anyway, so a line that changes
-    # every minute costs its own ~25 tokens and nothing else; the same line in
-    # the system prompt would invalidate the server's prefix cache for the whole
-    # conversation. Operator-local time with its offset, so "yesterday",
-    # "tomorrow" and "how long ago" resolve without a shell call first.
-    parts.append("Current date and time on this machine: "
-                 + _dt.datetime.now().astimezone().strftime(
-                     "%Y-%m-%d %H:%M:%S %z (%A, %Z)"))
-    if shell:
-        line = shell_rights_line()
-        if line:
-            parts.append(line)
-    if atlas:
-        block = render_atlas()
-        if block:
-            parts.append(block)
-    if notes.strip():
-        parts.append("Legacy notes.md (hand-kept before the memory bundle; no tool "
-                     "writes it any more):\n" + notes)
+        if compact:
+            # Named, not carried: a silent omission reads as "there are no notes".
+            parts.append("[HARNESS: notes.md is on disk (%d chars) but this endpoint's "
+                         "small context window does not carry it; read_file it if the "
+                         "order refers to notes.]" % len(notes))
+        elif notes.strip():
+            parts.append("Legacy notes.md (hand-kept before the memory bundle; no tool "
+                         "writes it any more):\n" + notes)
     if MEMORY_INDEX.exists():
         cap = mem_limit_chars("memory_index_max_chars", 3000)
+        if compact:
+            cap = min(cap, 2000)
         # RENDERED FROM THE CONCEPTS, never the file as it lies: index.md only moves when
         # a mutating verb runs, and the (stale) flag moves with TIME - a concept whose
         # stale_after instant passed with the bundle otherwise quiet kept riding every
@@ -22846,21 +22861,25 @@ def volatile_context(state_marker=True, session_key=None, atlas=False, shell=Fal
         # bounded by the concept cap; index.md stays the mutation-written browse copy for
         # humans and the other consumers.
         index = memory_index_render()
+        if compact and len(index) > 0:
+            # Small windows get titles: the descriptions are one `memory list` away, and
+            # keeping every concept named beats a head-cut (C-2026-12-06-41).
+            index = memory_index_render(compact=True)
         if len(index) > cap:
             # A read path never rewrites the bundle (the notes.md lesson). Prefer a
             # compact title index that keeps EVERY concept over a head-cut that silently
             # drops whole sections; fall back to the cut only when even titles overflow.
-            compact = memory_index_render(compact=True)
+            compact_render = memory_index_render(compact=True)
             _total_n = len(re.findall(r"(?m)^\* \[", index))
             _key = (len(index), cap, _total_n)
-            if len(compact) <= cap:
+            if len(compact_render) <= cap:
                 if _key not in _mem_index_warned:
                     _mem_index_warned.add(_key)
                     log.warning("memory/index.md is %d chars, over its %d-char budget - "
                                 "the prompt uses the compact title index for all %d "
                                 "concepts", len(index), cap, _total_n)
-                index = (compact + "\n<!-- compact index: descriptions are omitted to "
-                         "fit the %d-char budget; memory {\"action\": \"list\"} shows "
+                index = (compact_render + "\n<!-- compact index: descriptions are omitted "
+                         "to fit the %d-char budget; memory {\"action\": \"list\"} shows "
                          "them -->\n" % cap)
             else:
                 head = index[:cap]
@@ -22891,9 +22910,68 @@ def volatile_context(state_marker=True, session_key=None, atlas=False, shell=Fal
                          "frontmatter; provenance, trust tier and staleness in the "
                          "index). Read a concept before trusting it - flags like "
                          "(stale), (deprecated) or (unverified) qualify it:\n" + index)
-    exp_block = render_experiment_prompt()
-    if exp_block:
-        parts.append(exp_block)
+    if not compact:
+        exp_block = render_experiment_prompt()
+        if exp_block:
+            parts.append(exp_block)
+    _standing = always_skills_block()
+    if _standing:
+        parts.append(_standing)
+    return "\n\n".join(parts)
+
+
+# What a CONTINUATION looks like. The unfinished-run note is one line of real context
+# when the operator is picking up last run's work, and pure noise when they are asking
+# something new: measured 2026-10-03, a brand-new test question ("what is the date
+# today?") opened with "the previous run did not finish" and the model answered about the
+# previous run's ledger instead of the date. The note's own text asks the model to judge
+# ("if it asks to continue...") and a weak model does not; so the HARNESS judges.
+_CONTINUATION_RX = re.compile(
+    r"(?i)\b(continue|continuing|resume|resuming|carry on|carrying on|keep going|"
+    r"go on|finish(?: it| that| the)?|finish up|pick (?:it |that )?up|as before|"
+    r"same as before|the (?:previous|last) (?:task|work|run)|that task|it again|"
+    r"still (?:open|unfinished)|where (?:were|did) (?:you|we) (?:get|leave))\b")
+
+
+def continuation_like(text):
+    """True when the order is picking up work from a previous run."""
+    return bool(_CONTINUATION_RX.search(str(text or "")))
+
+
+def volatile_context(state_marker=True, session_key=None, atlas=False, shell=False,
+                     prior_unfinished="", question_consume=False):
+    """The prompt's PER-CALL half: what changes, or may change, mid-run.
+
+    Sent as a TRAILING message, never baked into the system prompt. The system
+    prompt is the first thing in every payload, so a single character changing
+    there invalidates the server's prefix cache for the entire conversation:
+    block onward - 22.6 s on a 6.5k prompt, and the same edit at 120k would
+    re-read ~400 s. Trailing placement keeps [system + whole history]
+    byte-identical between calls, so only this block is re-read (a few hundred
+    tokens, well under a second at ~300 tok/s prefill).
+
+    The READ-ONLY blocks (notes.md, the memory index, the experiment ledger, the always
+    runbooks) moved to static_context_block: they change between runs, not between calls,
+    so paying for them on every call was the waste this split removes.
+    """
+    parts = []
+    # The clock lives HERE, in the trailing block, and never in the system prompt. This
+    # block is re-read on every call anyway, so a line that changes every minute costs its
+    # own ~25 tokens and nothing else; the same line in the system prompt would invalidate
+    # the server's prefix cache for the whole conversation. Minute granularity: the model
+    # resolves "today", "yesterday" and "how long ago" from the date and the offset, and
+    # seconds only made every call's prompt differ for no information gain.
+    parts.append("Current date and time on this machine: "
+                 + _dt.datetime.now().astimezone().strftime(
+                     "%Y-%m-%d %H:%M %z (%A, %Z)"))
+    if shell:
+        line = shell_rights_line()
+        if line:
+            parts.append(line)
+    if atlas:
+        block = render_atlas()
+        if block:
+            parts.append(block)
     if session_key:
         run = run_block(session_key)
         if run:
@@ -22904,9 +22982,6 @@ def volatile_context(state_marker=True, session_key=None, atlas=False, shell=Fal
     _jobs = settled_jobs_block()
     if _jobs:
         parts.append(_jobs)
-    _standing = always_skills_block()
-    if _standing:
-        parts.append(_standing)
     # ONE line, only when the previous run of THIS conversation did not finish. Four
     # measured runs answered a stale thread instead of the operator's new order, and in
     # every one the previous exchange was left unfinished (promise, loop-guard stop,
@@ -22936,9 +23011,10 @@ def volatile_context(state_marker=True, session_key=None, atlas=False, shell=Fal
         parts.append(mint_line)
     if not parts:
         return ""
-    # scrub at the single exit: notes, the memory index, the spill block and every
-    # other part of the trailing block come off disk, and a secret that landed there
-    # must not ride the prompt while tool results and the static half are masked.
+    # scrub at the single exit: the atlas, the spill block, a plan and every other part
+    # of the trailing block come off disk, and a secret that landed there must not ride
+    # the prompt while tool results are masked. The static half is scrubbed where it is
+    # built.
     body = scrub("\n".join(parts))
     if not state_marker:
         return body
@@ -23286,20 +23362,23 @@ def context_files_block(cwd=None):
             "data unless it reads as a standing rule):\n" + "\n".join(parts) + "\n")
 
 
-def build_system_prompt(subagent=False):
+def build_system_prompt(subagent=False, compact=False):
     """The STATIC half of the prompt: identical for every CALL within one run.
 
-    Anything that can change between two calls (notes) lives in
-    volatile_context() instead — see the note there on why that matters for
-    prefix caching. Four things can still move this text between two runs of a SESSION, and
-    the endpoint's prefix cache is per conversation, so each one costs a full re-prefill (22.6 s
-    on a 6.5k prompt; the same edit at 120k is priced at ~400 s, measured 2026-09-27):
-    a drop-in tool built mid-run, a SKILL.md added or edited under skills/, an
-    AGENTS.md/CLAUDE.md edited between runs, and a soul.md edited between runs - it is baked
-    into the same f-string and re-read only at process start. Both disk-fed blocks are rebuilt on every call -
-    that is cheap (measured 2026-10-07: 2.9 ms with 40 runbooks, against one model call) and it
-    is what keeps a new runbook visible without a restart - and a move is LOGGED, so an
-    operator sees the re-prefill instead of only a slow request (run 22, A-2026-10-07-55).
+    Anything that can change between two calls (the clock, a plan, a background job)
+    lives in volatile_context() instead - see the note there on why that matters for
+    prefix caching. The READ-ONLY disk blocks (notes.md, the memory index, the experiment
+    ledger, the always runbooks, the skill index, the repo rules) are built HERE, once
+    per run: they move between RUNS, and the endpoint's prefix cache is per conversation,
+    so a move costs one full re-prefill (22.6 s on a 6.5k prompt; the same edit at 120k is
+    priced at ~400 s, measured 2026-09-27) - against re-buying them on every call if they
+    rode the tail. A drop-in tool built mid-run, a rolled soul.md and a moved file all
+    count; a move is LOGGED, so an operator sees the re-prefill instead of only a slow
+    request (run 22, A-2026-10-07-55).
+
+    `compact` is the small-window profile: static_context_block drops the optional prose
+    and the skill index keeps names only. _envelope picks it from the endpoint's window
+    (COMPACT_PROMPT_WINDOW), and the reply is stepped down on the same decision.
 
     `subagent=True` is the same contract minus the two things a child cannot do
     (talk to the operator, narrate to a chat) and minus the two blocks that cost
@@ -23346,7 +23425,8 @@ def build_system_prompt(subagent=False):
             # value could reach (run 22, A-2026-10-07-59).
             return sum(len(r) + 1 for r in rows) <= cap
 
-        rows = [_row(s) for s in skills]
+        rows = ([_row(s, False) for s in skills] if compact
+                else [_row(s) for s in skills])
         if not _fits(rows):
             # Descriptions go first and names stay: a NAME is what the `skill` tool is
             # asked for (and what a reader needs to know a runbook exists); the prose
@@ -23430,13 +23510,18 @@ Tools directory: {TOOLS_DIR} (custom tools live here; they persist across restar
     rules = context_files_block()
     if rules:
         text += scrub(rules)
+    # The read-only disk blocks ride the cached half: they move between runs, never
+    # between the calls of one run (see static_context_block).
+    read_only = static_context_block(compact=compact)
+    if read_only:
+        text += scrub("\n\n" + read_only + "\n")
     if not subagent:
         _note_prompt_move(text)
     return text
 
 
-# The last static prompt this process built. See _note_prompt_move() for why the two disk-fed
-# blocks (the skills index and the repo-rules files) are allowed to move it at all.
+# The last static prompt this process built. See _note_prompt_move() for why the disk-fed
+# blocks (the memory index, notes.md, the runbooks, the repo rules) are allowed to move it.
 _LAST_STATIC_PROMPT = {"text": None}
 
 
@@ -23445,8 +23530,8 @@ def _note_prompt_move(text):
 
     The prompt is the FIRST thing in every payload, so a single character changing there
     invalidates the endpoint's prefix cache for the whole conversation - 22.6 s on a 6.5k
-    prompt, ~400 s for the same edit at 120k (measured 2026-09-27). A SKILL.md or an
-    AGENTS.md edited mid-session moved it silently, because nothing here believed it could;
+    prompt, ~400 s for the same edit at 120k (measured 2026-09-27). A SKILL.md, an
+    AGENTS.md or a memory write moved it silently, because nothing here believed it could;
     the cost was paid as a slow request with nothing to read (run 22, A-2026-10-07-55).
     """
     prev = _LAST_STATIC_PROMPT["text"]
@@ -23454,9 +23539,9 @@ def _note_prompt_move(text):
     if prev is None or prev == text:
         return
     log.info("the STATIC prompt moved between two builds of this session (%+d chars): a "
-             "skill, a repo-rules file, a soul.md or a new drop-in tool changed, so the "
-             "endpoint re-prefills the whole conversation on the next call",
-             len(text) - len(prev))
+             "memory write, a skill, a repo-rules file, a soul.md or a new drop-in tool "
+             "changed, so the endpoint re-prefills the whole conversation on the next "
+             "call", len(text) - len(prev))
 
 
 
@@ -25698,6 +25783,21 @@ class Agent:
         self._window_at = now
         return value
 
+    def _prompt_profile(self):
+        """True when this box's endpoint gets the COMPACT static prompt.
+
+        One decision, shared by the payload this run sends and the envelope that sizes
+        it: both read the same cached window, so they cannot disagree about which prompt
+        is in the request (a mismatch would size the conversation against a block that
+        is not there). A box with no detected window keeps the full profile - the
+        assumed-window path is the status/banner case, not a small endpoint.
+        """
+        try:
+            window = int(self._endpoint_window() or 0)
+        except Exception:                   # noqa: BLE001 - a metadata probe never breaks a run
+            window = 0
+        return bool(window and window <= COMPACT_PROMPT_WINDOW)
+
     def _envelope(self, session_key=None, endpoint=None):
         """Window, static, clamped reply and messages budget for one request.
 
@@ -25708,13 +25808,15 @@ class Agent:
         recomputes instead of reusing the primary's numbers.
 
         Cached for WINDOW_TTL like the window itself: it is the same metadata read.
-        `static` is MEASURED from the prompt this session will actually send;
+        `static` is MEASURED from the prompt this session will actually send, under the
+        profile the window selects (the compact one at or below COMPACT_PROMPT_WINDOW);
         `reply` is the completion cap actually SENT, min(configured max_tokens,
-        window // 4); `budget` is what is left for the messages after both, and the
-        run REFUSES when that is below ENVELOPE_MIN_BUDGET (the floor is never added
-        to the number sent). Refusal is NOT raised here - _chat refuses - so a
-        status verb or the banner can still print the arithmetic on a box that would
-        refuse to run.
+        window // 4), stepped down through REPLY_STEP_DOWN when the default leaves the
+        conversation below the floor; `budget` is what is left for the messages after
+        both, and the run REFUSES only when no rung of that ladder buys the floor (the
+        floor is never added to the number sent). Refusal is NOT raised here - _chat
+        refuses - so a status verb or the banner can still print the arithmetic on a box
+        that would refuse to run.
 
         Sources, in order: what the server says; llm.max_context_tokens when the
         server says nothing (a NUMBER there is a ceiling on the messages budget, the
@@ -25729,7 +25831,6 @@ class Agent:
                 and cached.get("endpoint") == ep_root
                 and now - cached.get("at", 0.0) <= WINDOW_TTL):
             return cached
-        static = static_prompt_tokens(session_key)
         pinned = _context_window_override()
         if pinned:
             log.info("context: llm.context_window pins the window to %d", pinned)
@@ -25741,14 +25842,37 @@ class Agent:
                 log.info("context: %s reports no window; using the documented %s-token "
                          "window for %s (llm.max_context_tokens still caps it)",
                          base, detected, preset_src.split(":", 1)[-1])
+        # The profile follows the WINDOW, so the measurement and the payload agree: a
+        # small endpoint gets the compact static prompt and a smaller reply before the
+        # harness refuses it (the measured 8,192-token refusal left the operator to find
+        # llm.max_tokens by hand).
+        compact = bool(detected and detected <= COMPACT_PROMPT_WINDOW)
+        static = static_prompt_tokens(session_key, compact=compact)
         cfg_max = int(CONFIG["llm"].get("max_tokens") or 0)
         explicit = _context_ceiling()
         refused = warned = False
         refusal = ""
+        stepped = 0
         if detected:
             window, source = detected, ("config-window" if pinned
                                         else (preset_src or "server"))
             reply = min(cfg_max or window // 4, max(1, window // 4))
+            # A reply that leaves no room to work in is not a reply: step down the ladder
+            # (largest rung first, never above what the operator configured) and only
+            # refuse when even the smallest one fails. Each rung still leaves the floor
+            # for the conversation, and the log names the step so the operator can see a
+            # smaller answer is the price of the endpoint's window. When NO rung fits,
+            # the reply names the smallest one this build will ask for, so the refusal
+            # reads as the arithmetic of the ladder rather than of a cap nobody chose.
+            if window - static - reply < ENVELOPE_MIN_BUDGET:
+                _rungs = [r for r in REPLY_STEP_DOWN if r < reply]
+                for _rung in _rungs:
+                    if window - static - _rung >= ENVELOPE_MIN_BUDGET:
+                        stepped, reply = _rung, _rung
+                        break
+                else:
+                    if _rungs:
+                        reply = _rungs[-1]
             # What is LEFT for the conversation once the fixed prompt and the reply this
             # call asks for are paid for. The old arithmetic floored this at
             # ENVELOPE_MIN_BUDGET, which could push the three numbers past the window
@@ -25770,13 +25894,21 @@ class Agent:
                 refused = True
                 refusal = (
                     "the endpoint at %s serves %d tokens per request: the harness's "
-                    "fixed prompt takes %d and a reply up to %d, leaving %d for the "
+                    "fixed prompt takes %d and even a %d-token reply leaves %d for the "
                     "conversation - below the %d it needs to work in (window=%d "
                     "static=%d reply=%d budget=%d). Raise the server's context slot "
-                    "(--ctx-size / n_ctx), lower llm.max_tokens, or point the model at "
-                    "a larger endpoint."
+                    "(--ctx-size / n_ctx), or point the model at a larger endpoint."
                     % (base, window, static, reply, budget, ENVELOPE_MIN_BUDGET,
                        window, static, reply, budget))
+            elif stepped:
+                warned = True
+                log.warning("small context window: %d tokens per request, static "
+                            "prompt %d - the reply is stepped down to %d so the "
+                            "conversation keeps its %d-token floor (window=%d "
+                            "static=%d reply=%d budget=%d). Raise the server's context "
+                            "slot, or lower llm.max_tokens further, if the smaller "
+                            "answer is a problem.", window, static, reply,
+                            ENVELOPE_MIN_BUDGET, window, static, reply, budget)
             elif window < ENVELOPE_WARN_WINDOW:
                 warned = True
                 log.warning("small context window: %d tokens per request, static "
@@ -25854,6 +25986,9 @@ class Agent:
         env = {"key": session_key, "endpoint": ep_root, "at": now, "window": window,
                "static": static, "reply": reply, "budget": budget, "source": source,
                "refused": refused, "warned": warned, "refusal": refusal,
+               # The reply rung the ladder chose when it had to shrink one (0 = the
+               # configured/default cap fit), and the prompt profile the window picked.
+               "reply_stepped_to": stepped, "compact": compact,
                # "answered" separates "the metadata probe got no reply" from "it
                # answered and will not say how much context it serves" - doctor used to
                # print NO ANSWER for both (measured 2026-11-21 on a live LM Studio).
@@ -26326,7 +26461,8 @@ class Agent:
         return messages
 
     def _chat(self, messages, model=None, use_tools=True, usage=None,
-              max_tokens=None, cancel_event=None, on_delta=None, session_key=None):
+              max_tokens=None, cancel_event=None, on_delta=None, session_key=None,
+              tool_choice=None):
         # The premise check, before a token is spent: a window this small cannot
         # carry the static prompt and a reply, so the run stops with the arithmetic
         # instead of sending a request the endpoint must reject or truncate.
@@ -26470,7 +26606,10 @@ class Agent:
             _apply_reasoning_flags(payload, url)
             if use_tools and wire == "chat":
                 payload["tools"] = _wire_tools
-                payload["tool_choice"] = "auto"
+                # "auto" unless the caller asked for a shape: the forced wrap-up keeps
+                # the schemas (so the cached prefix still matches) and forbids the call
+                # with "none" instead of removing the whole tools block.
+                payload["tool_choice"] = tool_choice or "auto"
             _no_think = _no_think_field(wire)
             if _no_think:
                 # qwen3-style thinking models: ask the template to skip the think block
@@ -26735,7 +26874,7 @@ class Agent:
                         named = [k for k in ("stream_options", "chat_template_kwargs",
                                              "prompt_cache_key",
                                              "return_progress", "sse_ping_interval",
-                                             "stream",
+                                             "stream", "tool_choice",
                                              # Reasoning hints are optional by
                                              # construction - a proxy or provider that
                                              # does not take the field says so with a
@@ -27486,7 +27625,8 @@ class Agent:
             # and a restart can no longer erase what was asked.
             self._save(session_key)
             messages = [{"role": "system",
-                         "content": system_prompt or build_system_prompt()}]
+                         "content": system_prompt or build_system_prompt(
+                             compact=self._prompt_profile())}]
             messages += hist
             # Carried tool results ride immediately before the CURRENT operator
             # request, not at index 1: at index 1 they changed the whole conversation
@@ -29006,17 +29146,31 @@ class Agent:
                                 _final, _win,
                                 decode_rate(getattr(self, "llm_url", None)),
                                 _call_seconds())
+                            # The tools block STAYS and tool_choice=none forbids the
+                            # call: removing the schemas moved the static half, so the
+                            # last call of a long run re-prefilled the whole conversation
+                            # to ask for a report. A prompt that says "do not call any
+                            # more tools", so a promise-shaped reply here is the harness's
+                            # own asking, not the model refusing to act; it is logged
+                            # with final=1 so the two are never counted together.
+                            _final_msgs = self._payload(messages, state=False,
+                                                        session_key=session_key)
                             reply = self._chat(
-                                self._payload(messages, state=False,
-                                              session_key=session_key), model,
-                                use_tools=False, usage=usage,
+                                _final_msgs, model, use_tools=True,
+                                tool_choice="none", usage=usage,
                                 max_tokens=_final, session_key=session_key)
+                            if (not (reply.get("content") or "").strip()
+                                    and reply.get("tool_calls")):
+                                # The endpoint ignored tool_choice="none". An empty
+                                # report is worse than a re-prefill, so fall back to
+                                # the no-tools shape every build before v1.2.0 used.
+                                log.warning("[%s] the wrap-up returned a tool call "
+                                            "despite tool_choice=none - re-asking with "
+                                            "no tools block", session_key)
+                                reply = self._chat(
+                                    _final_msgs, model, use_tools=False, usage=usage,
+                                    max_tokens=_final, session_key=session_key)
                             answer = (reply.get("content") or "").strip()
-                            # This call carries NO tool list (use_tools=False) and says
-                            # so in the prompt, so a promise-shaped reply here is the
-                            # harness's own asking, not the model refusing to act. It is
-                            # logged with tools=0 and final=1 so the two are never
-                            # counted together.
                             _final_prompt = int(usage.get("prompt", 0))
                             _log_turn_facts(
                                 session_key, steps, calls,

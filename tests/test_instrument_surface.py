@@ -868,7 +868,7 @@ file, and a gate that refuses to re-buy a settled question while citing its verd
                      if s["function"]["name"] == "experiment"][0]
             check("and its schema is inside the per-tool cap",
                   len(json.dumps(exp_s)) <= 1200, str(len(json.dumps(exp_s))))
-            v = fb.volatile_context(session_key=None)
+            v = fb.build_system_prompt()
             check("the ledger index is in the prompt block", "experiment ledger" in v,
                   v[-300:])
 

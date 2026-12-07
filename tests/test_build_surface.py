@@ -138,6 +138,25 @@ def main():
     finally:
         shutil.rmtree(wd, ignore_errors=True)
 
+    # ---------------------------------------------------------------- done gate alone
+    wd, fb = load({"done_gate": True})
+    try:
+        check("submit_done" in fb.core_tool_names(),
+              "the done gate pre-reveals submit_done for the first payload")
+        sent = [s["function"]["name"] for s in fb.select_tool_schemas("s-gate")]
+        check("submit_done" in sent,
+              "...so the schema is really in the request, not just the name list", sent)
+        check(fb.CORE_TOOLS["submit_done"]["schema"]["function"]["description"],
+              "...and its schema (the only route to the name) is the one sent")
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+    wd, fb = load()
+    try:
+        check("submit_done" not in fb.core_tool_names(),
+              "a box without the done gate still pays no submit_done schema")
+    finally:
+        shutil.rmtree(wd, ignore_errors=True)
+
     # ---------------------------------------------------------------- build mode
     wd, fb = load({"build_mode": True}, {"target.txt": "original\n"})
     try:
