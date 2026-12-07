@@ -2391,13 +2391,13 @@
     },
     {
       "id": "installer-question-flow-next",
-      "title": "the interactive installer's questions, reworked as one flow",
+      "title": "installers use divergent hand-written question sets",
       "state": "open",
       "anchor": {
         "file": "install/install-tinycmdr.ps1"
       },
-      "detail": "rework what the installer asks and how. Plan agreed: ONE question set, three doors. The questions live as a table (id, one-line WHY, default, valid answers, where the answer lands: config key/.env) rendered by the Windows installer, the POSIX installer and `tinycmdr setup`; a parity test (the test_installer_parity.py pattern) reads all three and fails when a question id, order or wording drifts, so the set cannot fork. UX rules: one decision per prompt with the WHY on the line above; numbered choices with a visible default whenever there is more than one real answer; bare y/N only for true/false (autostart, fallback consent); ask only what a chosen kind needs (URL for a search API, a key only if that provider has one, blank = anonymous; local model endpoints need no key); never ask what is derivable (egress follows from the search chain, the bot name from the host, the model id from the endpoint probe); re-runs ask once 'Keep the existing configuration?' and then only what changes; the closing summary names every decision back, the files written (.env, config.json) and the single next command; every question keeps a flag/env twin so the fleet push and -NoPause paths stay non-interactive. Order of work: freeze the table and wording for review -> Windows door -> POSIX door -> `setup` -> update the fixed answer sequences in tests/test_setup.py, tests/test_model_setup.py and tests/test_installer_*.py -> one release. The search ask inside this set follows search-provider-declared-next (URL + optional key, repeatable, order = primary then fallbacks). One concrete correction in the same pass: the 'How should you talk to it?' multi-pick offers Mattermost / Telegram / 'sessions by hand' and never mentions the web page, though the page is the DEFAULT door now (bare tinycmdr serves it). The lane menu becomes: 1) the web page (default; token-gated, this machine or your network) 2) Mattermost 3) Telegram - the page's bind, port and token asked only when it is chosen, and terminal sessions (--cli / --once) described as always available instead of offered as a lane to install. The flag twins (-NoWeb, -WebHost, -WebPort, -WebToken) keep the non-interactive path working. Landed in 93dfa82 (dev): the update verb's .git-checkout notice and the dev-kit keep note are gone - policy stays silent - and the host-default note prints only when the package actually moved that default, as one action line (tests/test_update_notes.py fails on the pre-fix build). The rule for the whole pass: update/install output is what changed plus what the operator must do - no internal policy, no history, no process narration. Also removed CODE_OF_CONDUCT.md (5e205a3): Contributor Covenant boilerplate that promised enforcement by 'community leaders' for a project I maintain alone, and nothing referenced it; CONTRIBUTING.md and SECURITY.md stay. On 2026-10-12 the frozen question table and wording were drafted and await review before the three doors are rewired, per this plan's own order of work.",
-      "gate": "pending - next release; no code change yet"
+      "detail": "The Windows menu now correctly prioritizes the web page and tests have merged into tests/test_update_surface.py, but the installer question sets remain unshared and the frozen wording review is pending.",
+      "gate": "Completion of the frozen wording review and unification of the question table across all installers."
     },
     {
       "id": "search-provider-declared-next",
@@ -4661,12 +4661,13 @@
     },
     {
       "id": "execute-code-isolation",
-      "title": "execute_code runs in the harness's own process",
+      "title": "Lack of OS sandbox for execute_code child process",
       "state": "open",
       "anchor": {
         "file": "tinycmdr.py"
       },
-      "detail": "execute_code is a Python snippet in the bot's process, so it can reach the same memory and credentials the bot can; a real sandbox is a separate design, not a flag on the current executor."
+      "detail": "The old text claimed execute_code shares the harness process and memory, but it actually runs in a scrubbed Python child process that still inherits the bot's user, filesystem, and non-TINYCMDR_* environment variables.",
+      "gate": "Implementation of a per-platform sandbox around the child and a test verifying that .env, config.json, and the bot's home are unreadable from within it will close this."
     },
     {
       "id": "web-derived-actions-denied",
