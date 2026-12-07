@@ -19,10 +19,10 @@
     {
       "id": "prompt-cache-static-split",
       "title": "static prompt blocks were included in the per-call cache tail",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "e294f81",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "The read-only notes and indices were appended to the trailing per-call block which forced a re-read of 1,600 tokens every call; they now reside in the cached system prompt while only the dynamic run state remains in the tail.",
       "gate": "tests/test_envelope.py grades the split and the measurement; tests/test_memory_surface.py grades the memory index in the cached prompt."
@@ -30,10 +30,10 @@
     {
       "id": "small-window-reply-step-down",
       "title": "small context windows failed due to oversized default reply lengths",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "e294f81",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "An endpoint with a 16,384 token limit rejected an 8,192 token request because the default reply exceeded the remaining capacity; it now uses a compact profile and steps down the reply size through a sequence of rungs.",
       "gate": "tests/test_envelope.py grades the ladder, the refusal floor and the request that carries the stepped cap."
@@ -41,10 +41,10 @@
     {
       "id": "trimmed-result-recoverable",
       "title": "compaction's trim operation destroyed tool result metadata",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "5a3f37a",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "The trim process overwrote old tool results and lost spill pointers which caused re-runs to be incorrectly refused as unchanged; the original result now moves to the transcript with its pointer preserved and the call is served once.",
       "gate": "tests/test_context_surface.py grades the transcript copy, the kept spill pointer and the served re-run."
@@ -52,10 +52,10 @@
     {
       "id": "script-run-detection",
       "title": "the command tier failed to identify script execution through interpreters",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "5a3f37a",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "The detector missed files behind common interpreters and misidentified options as files in specific bash and python flags; it now reads every script spelling and tracks files written this session even if their timestamps change.",
       "gate": "tests/test_guard_battery.py grades each spelling and the backdated script."
@@ -63,10 +63,10 @@
     {
       "id": "lane-reporter-per-lane",
       "title": "a single reporter instance caused message cross-talk between lanes",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "87e598e",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "The pair process shared one reporter so the last lane captured all messages and watchdog notices were sent to the wrong dispatcher; each lane now registers its own reporter and passes reports over lanes that cannot reach their destination.",
       "gate": "tests/test_telegram.py grades the lane choice and the pass-over."
@@ -74,10 +74,10 @@
     {
       "id": "per-thread-window-caps",
       "title": "the envelope cache shared window capacities across all threads",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "87e598e",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "The last lane to compute a window set the capacity for every lane on a multi-endpoint box; each thread now maintains its own window and resolves a window band under a lock.",
       "gate": "tests/test_eval_surface.py grades two lanes on different windows."
@@ -85,10 +85,10 @@
     {
       "id": "responses-terminal-events",
       "title": "the response stream adapter ignored incomplete and failed terminal events",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "87e598e",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "The adapter only mapped the completed event so incomplete responses appeared truncated and failed responses ended silently; both events are now mapped and a failed response triggers a retry.",
       "gate": "tests/test_stream_surface.py grades incomplete, failed and error."
@@ -96,10 +96,10 @@
     {
       "id": "leak-gate-tag-messages",
       "title": "git log scans skipped annotated tag messages",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "7431eb8",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "An annotated tag was treated as a separate object that history and range scans never read so private notes shipped ungraded; the scans now read every tag object and a push carrying one is graded.",
       "gate": "tests/test_leak_gate.py grades a tag message on a refused push."
@@ -107,10 +107,10 @@
     {
       "id": "launcher-python-version",
       "title": "the launcher selected an incompatible python version on macOS",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "7431eb8",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "The shell launcher only checked for the existence of the sys module which allowed a 3.9 version to cause syntax errors; it now requires 3.10 and reports the specific version found.",
       "gate": "tests/test_verbs.py grades the 3.9 refusal and the missing interpreter."
@@ -118,10 +118,10 @@
     {
       "id": "child-tool-list-ceiling",
       "title": "delegated child tools were over-provisioned with the full core schema",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "1b6dbec",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "A read-only child received every tool and only had shell access restricted at the moment of the call; the tool ceiling is now recorded when the child is minted and the tool list is restricted to allowed calls.",
       "gate": "tests/test_delegation.py grades the read and write child lists and the recorded ceiling."
@@ -129,10 +129,10 @@
     {
       "id": "in-run-reveal-keep",
       "title": "tool schema reveals were prematurely ejected during active runs",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "e294f81",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "A schema reveal was removed once the ttl expired even if the run was still active; a reveal from the current run now persists for the duration of that run.",
       "gate": "tests/test_context_surface.py grades the in-run keep and the idle expiry across runs."
@@ -140,10 +140,10 @@
     {
       "id": "reasoning-verb-words",
       "title": "the config writer rejected non-boolean reasoning verb values",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "7431eb8",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "The documented always and off values were refused because the writer expected a boolean type; the key now accepts those two specific words.",
       "gate": "tests/test_verbs.py grades all four reasoning verb calls."
