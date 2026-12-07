@@ -107,7 +107,7 @@ ever.
 
 ## What the prompt carries
 
-`volatile_context()` (the trailing state block, never the system prompt) carries
+`static_context_block()` (the cached system prompt, built once per run) carries
 the memory index, rendered from the concepts each time the prompt is built - so the
 time-based `(stale)` flag is never frozen at the last mutation (`index.md` is the
 mutation-written browse copy) - capped at `memory_index_max_chars`, with each entry's
