@@ -111,7 +111,15 @@ looks at what the request body actually carried.
             EX_NEAR = EX + "s"          # one letter off: the near-miss suggestion path
 
             everything = names(fb.REGISTRY.openai_schemas())
-            check(fb.disclosure_on() is True, "disclosure is on by default")
+            # tool_disclosure ships OFF since 2026-12-07: hiding ten of the core tools
+            # bought ~2.8K tokens on a bill where the cached prefix is cheap, and cost
+            # find_tools turns and tools the model never knew it had. The lever and what
+            # it saves are graded with it on, below.
+            check(fb.disclosure_on() is False, "disclosure is off by default")
+            check(sorted(names(fb.select_tool_schemas("s1"))) == sorted(everything)
+                  and fb.hidden_tools("s1") == [],
+                  "with the shipped default every tool rides the payload")
+            fb.CONFIG["agent"]["tool_disclosure"] = True
             visible = names(fb.select_tool_schemas("s1"))
             check("find_tools" in visible, "the discovery tool is always visible")
             check(len(visible) < len(everything),

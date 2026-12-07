@@ -401,8 +401,13 @@ in behaviour is a change in the regexes, not in the mood of a model.
         fb, workdir = load_staged()
         try:
             cfg = fb.CONFIG["agent"]
-            check(cfg.get("digest_enabled") is True and cfg.get("digest_min_chars") == 1200,
-                  "digest config keys exist with the shipped defaults")
+            check(cfg.get("digest_enabled") is False
+                  and cfg.get("digest_min_chars") == 1200,
+                  "digest ships OFF (a capable model reads the output whole) with its "
+                  "window settings intact")
+            # The mechanism still exists for the boxes that need it; grade it with the
+            # lever on, which is how every check below was written.
+            cfg["digest_enabled"] = True
 
             # ---- digestion -----------------------------------------------------
             small = fb.digest_output("shell", {"command": "ls"}, SMALL)
@@ -877,9 +882,19 @@ file, and a gate that refuses to re-buy a settled question while citing its verd
             check("an unknown id names the way to list the ids",
                   out.startswith("ERROR") and "action=index" in out, out[:120])
 
-            # ---- Item D: on-demand by default to save ~350 tokens/turn ---------------
-            check("the experiment tool is available on-demand",
-                  "experiment" in fb.hidden_tools(None))
+            # ---- Item D: on-demand disclosure hides it to save ~350 tokens/turn -------
+            # tool_disclosure ships OFF since 2026-12-07, so every tool is in the payload
+            # and nothing is hidden; the saving this item bought still holds in the
+            # disclosing build, so grade both arms.
+            _disc = fb.CONFIG["agent"].get("tool_disclosure")
+            try:
+                check("with disclosure off every tool rides the payload",
+                      fb.hidden_tools(None) == [])
+                fb.CONFIG["agent"]["tool_disclosure"] = True
+                check("the experiment tool is available on-demand when disclosing",
+                      "experiment" in fb.hidden_tools(None))
+            finally:
+                fb.CONFIG["agent"]["tool_disclosure"] = _disc
             exp_s = [s for s in fb.REGISTRY.openai_schemas()
                      if s["function"]["name"] == "experiment"][0]
             check("and its schema is inside the per-tool cap",

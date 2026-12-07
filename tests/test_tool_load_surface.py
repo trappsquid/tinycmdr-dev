@@ -809,6 +809,10 @@ capability is told so instead of being guessed at.
     fb = importlib.util.module_from_spec(spec)
     sys.modules["tinycmdr_discovery_under_test"] = fb
     spec.loader.exec_module(fb)
+    # tool_disclosure ships OFF since 2026-12-07, and this suite grades the discovery
+    # surface that only exists while it is on. The default itself is pinned in
+    # tests/test_safety_surface.py.
+    fb.CONFIG["agent"]["tool_disclosure"] = True
 
     PASSES = []
     FAILS = []

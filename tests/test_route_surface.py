@@ -431,6 +431,10 @@ Falsify: point it at a build without route_hint() (the checks go through getattr
 
 
     hint = getattr(fb, "route_hint", lambda *a, **k: "")
+    # tool_disclosure ships OFF since 2026-12-07, and this hint only exists in a
+    # disclosing build: with every schema in the payload there is nothing to teach.
+    # Grade the mechanism as it used to ship; the "off" arm is pinned below.
+    fb.CONFIG["agent"]["tool_disclosure"] = True
 
     # The exact command a live install spent 4.5 minutes on.
     DRIVE_CMD = ('Select-String -Path C:\\tinycmdr\\tinycmdr.py -Pattern "atomic_write_text" '
@@ -674,6 +678,12 @@ Falsify: point it at a build without route_hint() (the checks go through getattr
           fb.lookup_question("which port does your web UI listen on?") is True
           and fb.lookup_question("restart the tower computer over ssh") is False
           and fb.lookup_question("where is the token file") is True)
+    # The nudge ships OFF since 2026-12-07 (a frontier model spends a turn deciding
+    # whether the fact is durable); the lever and the mechanism are graded with it on.
+    check("the nudge is a config lever, off by default",
+          fb.DEFAULT_CONFIG["agent"].get("remember_nudge") is False)
+    _nudge_saved = fb.CONFIG["agent"].get("remember_nudge")
+    fb.CONFIG["agent"]["remember_nudge"] = True
     fb.run_state("nudge-1", create=True)["order_is_lookup"] = 1
     _nudge = fb.remember_nudge("read_file", {"path": "config.json"}, {"session_key": "nudge-1"})
     check("the result that answered the lookup carries one memory nudge",
@@ -687,8 +697,10 @@ Falsify: point it at a build without route_hint() (the checks go through getattr
           fb.remember_nudge("shell", {}, {"session_key": "nudge-2"}) == "")
     check("no nudge when the order was not a lookup",
           fb.remember_nudge("shell", {}, {"session_key": "nudge-3"}) == "")
-    check("the nudge is a config lever",
-          fb.DEFAULT_CONFIG["agent"].get("remember_nudge") is True)
+    check("no nudge at all when the lever is off",
+          fb.remember_nudge("read_file", {"path": "config.json"},
+                            {"session_key": "nudge-1"}) == "")
+    fb.CONFIG["agent"]["remember_nudge"] = _nudge_saved
     _st9 = fb.run_state("mintline-1", create=True)
     check("no report-time invitation without a fired census",
           fb.mint_offer_line("mintline-1") == "")

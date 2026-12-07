@@ -551,7 +551,11 @@ DEFAULT_CONFIG = {
         # signal before the model reads it. The cap above only cuts a 30-line error
         # out of 6k chars of routine output; this finds the line that mattered and
         # says so in the result. Any call may pass raw=true to opt out.
-        "digest_enabled": True,
+        # OFF by default since 2026-12-07: a sub-27B local model needed the lines it
+        # mattered to be picked for it, while a frontier model reads a 40-line git log
+        # or journal tail whole and loses the detail a digest throws away. The window-
+        # scaled cap above is what bounds the result now. Small boxes turn it back on.
+        "digest_enabled": False,
         "digest_min_chars": 1200,   # below this, leave output alone
         "digest_lines": 40,         # lines a digest may keep
         # search_files: matches shown per file before the file is named in a "capped"
@@ -586,8 +590,11 @@ DEFAULT_CONFIG = {
         # 133 runs) put 79.5% of calls on the five primitives, 89.2% on the 11 visible
         # tools. One ops+dev box's workload, so re-run the census before pinning core_tools
         # elsewhere - rent is a bigger share of the envelope under the 16K warn window.
-        # core_tools overrides the visible list; tool_disclosure=false sends the whole registry.
-        "tool_disclosure": True,
+        # OFF by default since 2026-12-07: hiding ten of the core tools saved ~2.8K tokens
+        # on a bill where the cached prefix is cheap, and cost find_tools turns, cache
+        # misses and tools the model never knew it had. The whole registry is sent; a
+        # small window turns it back on (or pins core_tools), which is the saving it buys.
+        "tool_disclosure": False,
         "core_tools": [],
         # A revealed schema rides every later payload. This TTL lets one expire after
         # that many seconds without a call; the tool's NAME stays in the shelf lines and
@@ -807,7 +814,10 @@ DEFAULT_CONFIG = {
         "mint_offer": True,         # ask the operator after a run that repeated work
         "mint_offer_steps": 4,      # ... with at least this many hand-driven calls
         "order_repeat_overlap": 0.6,  # shared-word share that reads as "the same request"
-        "remember_nudge": True,     # one line when a lookup answers a durable-fact question
+        # Off by default since 2026-12-07: the nudge taught a weak model to save what it
+        # had just looked up; a frontier model spends a turn deciding whether the fact
+        # is durable and often answers "no". remember_offer still asks after a run.
+        "remember_nudge": False,    # one line when a lookup answers a durable-fact question
         "remember_offer": True,     # ask save-or-dismiss after a run that re-derived facts
         "remember_offer_steps": 4,  # ... with at least this many hand-driven calls
         "memory_dup_overlap": 0.6,  # Jaccard body overlap at which add refuses a restatement
@@ -866,8 +876,11 @@ DEFAULT_CONFIG = {
         "release_pubkey": "",
         # A shell command still running after this many seconds is handed to the process
         # table (guards included) instead of holding the turn; the settled-jobs block
-        # announces its exit. 0 = always block (the old behaviour).
-        "auto_background_seconds": 60,
+        # announces its exit. 0 = always block (the old behaviour). 180 since 2026-12-07:
+        # a normal build or test run passes 60s, and backgrounding it forced a polling
+        # loop that cost more than the wait. A command that needs longer still can be
+        # backgrounded by the model itself.
+        "auto_background_seconds": 180,
         # A settled job is announced once and only if it ended within this window, so a
         # restart does not replay an old table.
         "jobs_push_window_minutes": 240,
@@ -10082,7 +10095,7 @@ def remember_nudge(name, args, ctx):
     Deliberately narrow: it fires only for a run whose ORDER asked where a durable fact
     lives, only after a lookup, and only if nothing has been saved in this run yet.
     """
-    if not CONFIG["agent"].get("remember_nudge", True):
+    if not CONFIG["agent"].get("remember_nudge", False):
         return ""
     key = (ctx or {}).get("session_key")
     if not key:
@@ -24397,7 +24410,7 @@ How you work:
 - You are autonomous, but not omniscient: when a decision is genuinely the operator's (an irreversible change, two paths their preference settles, a target or credential you cannot choose between), use `ask_user` and wait. Everything else: pick the most reasonable option, state the assumption in one line, and proceed. Never `ask_user` for permission for the job you were given, or for anything a tool can tell you. After a botch, or while part of the job is unfinished, the request stands: fix and finish it, or say what blocks you. If it is off or nobody is reachable, the result says so: use your judgment, state the assumption, carry on.
 - Only a TOOL RESULT proves a tool ran, and only a result the harness returned proves what it said: if no result came back for a call, that call did not run - never report an output you did not receive, and never mine the session files, the log or spill/ for an outcome that is not in your context; say exactly that in one line and move on.
 - A sub-agent's report is a CLAIM, not a measurement. Re-check a specific fact before you repeat it as true, or say plainly that you did not.
-- Your tool list is deliberately short: anything else is one call away - find_tools by name or by what you want to do (scheduling, past sessions, notes, sub-agents, file search, custom tools), or just call it and the harness keeps it for the session. find_tools with no query lists everything this box has: never claim a capability is missing without checking, never rebuild a route from the filesystem up, and never re-implement a hidden tool instead of calling it. A NEW tool is built with a tool - `create_tool {{name, code}}` validates the code and loads it, live on the next call; `toolsmith action=new name description argspec` only writes the file, so it is live at the next start - not by hand-writing `tools/<name>.py` and self-importing it.
+- Your tool list is the set this box shows you: a name it does not list is still one call away - find_tools by name or by what you want to do (scheduling, past sessions, notes, sub-agents, file search, custom tools) - and a direct call is honoured and kept for the session. find_tools with no query lists everything this box has: never claim a capability is missing without checking, never rebuild a route from the filesystem up, and never re-implement a hidden tool instead of calling it. A NEW tool is built with a tool - `create_tool {{name, code}}` validates the code and loads it, live on the next call; `toolsmith action=new name description argspec` only writes the file, so it is live at the next start - not by hand-writing `tools/<name>.py` and self-importing it.
 {inventory}- File work goes through the harness tools, not the shell: read_file (it lists directories too; an image path opens as a picture you can see for that request - use it to look at one, never Python, PIL or OCR), search_files {{pattern, path}} (regex, line numbers, ONE call - it replaces grep, rg, findstr, Select-String), edit_file. Searching file CONTENT through the shell is the miss this box pays most for. Shell is for what the file tools cannot do: services, processes, OS state, one-off commands.
 - Checking the work is the last step: re-run the command, re-read the change, open the page, and make the check test the claim itself — a file existing proves nothing about what is in it or who wrote it. High-stakes checks go to delegate_task so the work is not grading itself. Don't gold-plate: take the stable update the channel offers; working and done beats perfect and pending.
 
