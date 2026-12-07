@@ -12,6 +12,7 @@ pattern deleted - a gate that cannot fail grades nothing.
 
     python tests/test_config_example.py
 """
+import ast
 import importlib.util
 import json
 import shutil
@@ -49,6 +50,60 @@ spec.loader.exec_module(bp)
 
 probs = bp.tier_drift()
 check("the shipped config.example.json matches DEFAULT_CONFIG's tiers", probs == [], probs)
+
+# The tier check above only compared three guard lists. Every key a host needs is the
+# installers' file; four read keys were missing from it for releases without a suite
+# noticing. llm.max_call_seconds is deliberately absent (the harness owns the value and
+# an update must be able to move it).
+_tree = ast.parse((BASE / "tinycmdr.py").read_text(encoding="utf-8"))
+_default = None
+
+
+def _keys_of(node):
+    if not isinstance(node, ast.Dict):
+        return set()
+    return {k.value for k in node.keys
+            if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+
+
+for _node in _tree.body:
+    if (isinstance(_node, ast.Assign)
+            and any(getattr(_t, "id", None) == "DEFAULT_CONFIG"
+                    for _t in _node.targets)
+            and isinstance(_node.value, ast.Dict)):
+        _default = {}
+        for _k, _v in zip(_node.value.keys, _node.value.values):
+            if isinstance(_k, ast.Constant) and isinstance(_k.value, str):
+                _default[_k.value] = _keys_of(_v)
+        break
+check("DEFAULT_CONFIG keys can be read from the tree", isinstance(_default, dict))
+_example = json.loads((BASE / "config.example.json").read_text(encoding="utf-8"))
+_omitted = {("llm", "max_call_seconds")}
+_missing = []
+for _sec, _vals in (_default or {}).items():
+    for _key in _vals:
+        if _key.startswith("_") or (_sec, _key) in _omitted:
+            continue
+        if _key not in (_example.get(_sec) or {}):
+            _missing.append("%s.%s" % (_sec, _key))
+check("every DEFAULT_CONFIG key is in the example", not _missing, _missing)
+_dynamic = {
+    # Read by the harness but intentionally not a shipped default.
+    "announce_restart", "ask_question_ttl_hours", "blocked_patterns_extra",
+    "confirm_content_patterns_extra", "confirm_patterns_extra", "debug_dump_dir",
+    "shell", "profiles", "prompt_cache_key", "reasoning_flags",
+    "window_presets", "window_profiles",
+}
+_extra = []
+for _sec, _vals in _example.items():
+    if not isinstance(_vals, dict):
+        continue
+    for _key in _vals:
+        if _key.startswith("_") or _key in _dynamic:
+            continue
+        if _key not in ((_default or {}).get(_sec) or set()):
+            _extra.append("%s.%s" % (_sec, _key))
+check("the example has no unread non-default key", not _extra, _extra)
 
 work = Path(tempfile.mkdtemp(prefix="fbcfg-"))
 try:
