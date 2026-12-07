@@ -644,6 +644,47 @@ def write_stock_manifest(stage_dir):
     return len(rows)
 
 
+def verify_stock_manifest(stage_dir):
+    """Problems with the written tools-stock.sha256; [] is the good answer.
+
+    Every updater reads this file to tell a stock tools/ copy from the agent's own, so
+    the manifest must (a) list the bytes it is shipping for every starter tool and
+    (b) name only files the package ships. Both were ungraded: the file was written and
+    never read back, so a manifest missing the current hash would keep every stock copy
+    in place for ever, silently (audit 2026-12-06, 4.1d). The historical lines are
+    deliberate - a host on any earlier stock version is still "never edited" - so the
+    check is that the CURRENT hash is among them, not that every line matches the file.
+    """
+    problems = []
+    try:
+        text = (stage_dir / TOOLS_STOCK).read_text(encoding="utf-8")
+    except OSError as e:
+        return ["%s could not be read back (%s) - the updaters would leave every "
+                "stock tool alone" % (TOOLS_STOCK, e)]
+    listed = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+            problems.append("%s has a malformed line: %r" % (TOOLS_STOCK, line))
+            continue
+        listed.setdefault(parts[1], set()).add(parts[0])
+    shipped = sorted(r for r in SHIP if r.startswith("tools/"))
+    for rel in shipped:
+        src = stage_dir / rel
+        if not src.is_file():
+            continue
+        want = hashlib.sha256(src.read_bytes()).hexdigest()
+        if want not in listed.get(rel, set()):
+            problems.append("%s does not list the shipped %s (the updaters would leave "
+                            "every copy of it alone)" % (TOOLS_STOCK, rel))
+    known = set(shipped)
+    for rel in sorted(listed):
+        if rel not in known:
+            problems.append("%s lists %s, which the package does not ship"
+                            % (TOOLS_STOCK, rel))
+    return problems
+
+
 # Secrets and personal ids get replaced rather than dropped: the docs stay
 # useful on the new host, without carrying this box's credentials or ids.
 PLACEHOLDER = {
@@ -1095,9 +1136,18 @@ def main():
 
         # The starter tools are host-owned, so a fixed default reached only new installs
         # until the updaters learned to tell stock bytes from the agent's own. The
-        # manifest is written last: its current hashes are the bytes that ship.
+        # manifest is written last: its current hashes are the bytes that ship - and it
+        # is read back here, because nothing else grades it and a manifest that misses
+        # the bytes it ships silently stops every refresh (audit 2026-12-06, 4.1d).
         n_stock = write_stock_manifest(stage_dir)
-        print(f"stock tools: {n_stock} version hash(es) for the updaters")
+        stock_problems = verify_stock_manifest(stage_dir)
+        if stock_problems:
+            print("\nBUILD REFUSED - the stock-tool manifest does not match the package:")
+            for p in stock_problems:
+                print(f"  ! {p}")
+            return 2
+        print(f"stock tools: {n_stock} version hash(es) for the updaters, every shipped "
+              f"starter tool's current bytes among them")
 
         # These hashes are PRINTED as a build receipt, next to the one manifest the
         # updaters DO read (tools-stock.sha256, above).

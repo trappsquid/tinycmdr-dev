@@ -50288,6 +50288,22 @@ def _verb_doctor():
     else:
         print("  host files: ok")
 
+    # The stock-tool manifest is what lets an update refresh a starter tool nobody
+    # edited. Nothing verified it in the package or on the host, so a missing or empty
+    # copy meant every fix to tools/ stopped at new installs, silently (audit
+    # 2026-12-06, 4.1d). One line: how many starter versions the updaters know, and how
+    # this host's copies read against them.
+    _known, _stock_n, _edited_n = stock_tool_state()
+    if not _known:
+        print("  stock tools: no tools-stock.sha256 - an update cannot tell a stock "
+              "starter tool from an edited one and leaves tools/ alone")
+        notes.append("this install has no readable tools-stock.sha256, so `update` cannot "
+                     "refresh a starter tool you never edited; re-run the installer or "
+                     "copy the file from the release")
+    else:
+        print("  stock tools: %d starter tool(s) known to the updaters; this host: "
+              "%d stock, %d edited" % (len(_known), _stock_n, _edited_n))
+
     _cands = field_note_candidates(limit=3)
     if _cands:
         print("  fieldnotes: %d recurring failure signature(s) have no note entry; the "
@@ -51378,6 +51394,29 @@ def _stock_tools(root):
         if key.startswith("tools/"):
             out.setdefault(key, set()).add(parts[0].lower())
     return out
+
+
+def stock_tool_state():
+    """(known, stock, edited) for this host's starter tools, from tools-stock.sha256.
+
+    `known` is {rel: {hashes}}: the starter tools the updaters can recognise. A tools/
+    file whose bytes are one of them is STOCK - an update may refresh it. Anything else
+    under a known name is a copy the agent edited, which an update leaves alone (that is
+    the whole point of the manifest). A file the manifest never names is the agent's own
+    tool, not this question.
+    """
+    known = _stock_tools(BASE_DIR)
+    stock_n = edited_n = 0
+    for rel in sorted(known):
+        try:
+            h = hashlib.sha256((BASE_DIR / rel).read_bytes()).hexdigest()
+        except OSError:
+            continue
+        if h in known[rel]:
+            stock_n += 1
+        else:
+            edited_n += 1
+    return known, stock_n, edited_n
 
 
 def _disk_version():

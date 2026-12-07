@@ -613,6 +613,32 @@ def _body():
               "page      : on, port" in out
               and "no token yet - the next start mints one" in out, out[-500:])
 
+        # The stock-tool manifest: doctor must say whether an update can recognise a
+        # starter tool the agent never edited. Nothing verified it in the package or on
+        # the host before (audit 2026-12-06, 4.1d).
+        import hashlib as _hashlib
+        _tools_dir = Path(fb.BASE_DIR) / "tools"
+        _tools_dir.mkdir(parents=True, exist_ok=True)
+        (_tools_dir / "process.py").write_text("stock copy\n", encoding="utf-8")
+        (_tools_dir / "mine.py").write_text("edited copy\n", encoding="utf-8")
+        _manifest = Path(fb.BASE_DIR) / "tools-stock.sha256"
+        _manifest.write_text(
+            "%s  tools/process.py\n%s  tools/process.py\n%s  tools/mine.py\n"
+            % (_hashlib.sha256(b"stock copy\n").hexdigest(), "0" * 64,
+               _hashlib.sha256(b"an older stock copy\n").hexdigest()), encoding="utf-8")
+        rc, out, err = call(fb, ["doctor"])
+        check("doctor reads the stock-tool manifest against this host's tools/",
+              rc == 0 and "stock tools:" in out
+              and "2 starter tool(s) known" in out and "1 stock, 1 edited" in out,
+              out[-500:])
+        _text = _manifest.read_text(encoding="utf-8")
+        _manifest.unlink()
+        rc, out, err = call(fb, ["doctor"])
+        check("...and says plainly when the manifest is missing",
+              "no tools-stock.sha256" in out
+              and "cannot tell a stock starter tool" in out, out[-500:])
+        _manifest.write_text(_text, encoding="utf-8")
+
         # ---- the page probe uses the address the page is BOUND to --------------
         # A page bound to a specific LAN address does not answer on 127.0.0.1; the
         # old probe called it dark while the page was live (measured 2026-10-21:
