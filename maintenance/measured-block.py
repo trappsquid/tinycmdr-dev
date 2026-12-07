@@ -250,7 +250,7 @@ def render(name, f):
             "                    web UI) or a terminal session (`tinycmdr cli` / `--cli`\n"
             "                    inline cards, `--app` full-screen); a host with no chat\n"
             "                    token still gets the page and the console\n"
-            "core tools          %d, of which %d are always-on; the rest answer by name (section 2)\n"
+            "core tools          %d, %s\n"
             "custom tools        %d example tools ship in ./tools/ (native .py, register-style .py,\n"
             "                    <name>.tool.json); a working box's own drop-ins load from the same\n"
             "                    folder, and the agent writes its own with create_tool\n"
@@ -265,7 +265,12 @@ def render(name, f):
             "                    notes.md (legacy, still read), jobs.json (cron), uploads/, logs"
             % (f"{f['lines']:,}", f["mb"],
                len(req), ", ".join(req), len(op), len(f["deps"]),
-               f["core"], f["always_on"], f["shipped_tools"],
+               f["core"], (("all always-on - the whole registry rides every "
+                            "request (section 2)")
+                           if f["always_on"] >= f["core"] else
+                           ("%d of them always-on; the rest answer by name "
+                            "(section 2)" % f["always_on"])),
+               f["shipped_tools"],
                f["cli_verbs"], f["chat_verbs"], skills,
                f["suites"], f"{f['test_lines']:,}", f"{f['checks']:,}", f["graded"],
                f["support"], len(f["blocks"]), cfg_keys))
