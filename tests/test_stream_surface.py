@@ -575,6 +575,10 @@ other suites stub it.
 
     # ---------------------------------------------------------------- a 400 naming stream_options is retried
     def test_a_400_naming_stream_options_is_retried_without_it():
+        # A prior test on the same host may have learned this field is refused; this
+        # check grades the FIRST attempt, so start from a fresh endpoint ledger.
+        fb._ENDPOINT_FACTS["loaded"] = True
+        fb._ENDPOINT_FACTS["data"] = {}
         saved = json.loads(json.dumps(fb.CONFIG["llm"]))
         try:
             import requests as _rq
