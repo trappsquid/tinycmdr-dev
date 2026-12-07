@@ -133,8 +133,19 @@ def main():
         names = ("submit_done", "run_tests", "changes", "build_project")
         check(all(n in fb.CORE_TOOLS for n in names),
               "build_tools on registers all four tools")
-        check(all(n in fb.hidden_tools(None) for n in names),
-              "...as hidden tools (a name on a shelf, schema on reveal)")
+        # The hidden shelf only exists while tool disclosure is on; it ships off since
+        # 2026-12-07, so grade the shelf with the lever on and the shipped default as
+        # the arm that carries the schemas instead.
+        _saved_disc = fb.CONFIG["agent"].get("tool_disclosure")
+        try:
+            fb.CONFIG["agent"]["tool_disclosure"] = True
+            check(all(n in fb.hidden_tools(None) for n in names),
+                  "...as hidden tools (a name on a shelf, schema on reveal)")
+        finally:
+            fb.CONFIG["agent"]["tool_disclosure"] = _saved_disc
+        _sent = {s["function"]["name"] for s in fb.select_tool_schemas("s-build")}
+        check(all(n in _sent for n in names),
+              "...and with the shipped default their schemas ride the payload")
     finally:
         shutil.rmtree(wd, ignore_errors=True)
 
