@@ -871,6 +871,20 @@ def test_the_never_tier_reads_tokens_not_spellings():
         check("not never-tier: %s" % c, fb.is_blocked(c) is None, fb.is_blocked(c))
 
 
+def test_substitutions_and_backslash_spelling():
+    """A command inside $()/backticks is still a command, and backslash spelling is not a
+    new verb. The old scan stopped at the first inner `)` and the tokenizer kept the
+    backslash, so `echo $(rm -rf /tmp/x)` was never asked and `mkf\s` was not mkfs."""
+    for c in ("echo $(mkfs.ext4 /dev/sdb)", "echo `mkfs.ext4 /dev/sdb`",
+              "echo $(sudo wipefs -a /dev/sdb)", "mkf\\s -t ext4 /dev/sda1"):
+        check("substitution/backslash: %s" % c, fb.is_blocked(c), c)
+    risk = fb.destructive_risk("echo $(rm -rf /tmp/x)")
+    check("a confirm-tier target inside $() is asked",
+          risk is not None and risk[0] == "confirm", risk)
+    check("an ordinary substitution is allowed",
+          fb.destructive_risk("echo $(date)") is None)
+
+
 def test_the_confirm_tier_reads_aliases():
     """A-2026-10-05-77: the pattern named `remove-item`, so `ri -Recurse -Force` ran with
     no question. Every alias and any flag order lands on the same rule now - and a prefix

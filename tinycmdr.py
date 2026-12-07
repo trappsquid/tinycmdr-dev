@@ -5895,6 +5895,42 @@ def _patterns(kind):
 # check.py "rm -rf /"` counts as handing a string to Python. Over-blocking a mention is the
 # direction a seatbelt should err in; refusing a plain search was not.
 _SUBSTITUTION = re.compile(r"\$\([^()]*\)|`[^`]*`")
+
+
+def _substitution_bodies(text):
+    """The bodies of `$(...)`, backticks and nested `$(...)`, balanced.
+
+    The old regex stopped at the first inner `)`, so `$(echo $(rm -rf /tmp/x))` and
+    `"$(rm -rf /tmp/x)"` were not read as commands at all. A guard reads text, not a
+    grammar, but it has to find the command the shell will run.
+    """
+    body = str(text or "")
+    out = []
+    i, n = 0, len(body)
+    while i < n:
+        if body[i] == "`":
+            j = body.find("`", i + 1)
+            if j < 0:
+                break
+            out.append(body[i + 1:j])
+            i = j + 1
+            continue
+        if body.startswith("$(", i):
+            depth, j = 0, i + 1
+            while j < n:
+                if body[j] == "(":
+                    depth += 1
+                elif body[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if j < n:
+                out.append(body[i + 2:j])
+                i = j + 1
+                continue
+        i += 1
+    return out
 _EXECUTORS = (
     # an interpreter asked to run a STRING
     re.compile(r"(?i)\b(?:sh|bash|zsh|dash|ksh|fish|python[0-9.]*|perl|ruby|node|php|lua)"
@@ -5914,7 +5950,7 @@ _EXECUTORS = (
 def _live_text(text):
     """The part of `text` a shell or interpreter would RUN: quotes removed, substitutions kept."""
     body = str(text or "")
-    subs = " ".join(_SUBSTITUTION.findall(body))
+    subs = " ".join(_substitution_bodies(body))
     return _QUOTED_ARG.sub(" ", body) + " " + subs
 
 
@@ -6324,6 +6360,13 @@ def _guard_tokens(command):
                 word += ch
             i += 1
             continue
+        if ch == "\\" and i + 1 < n:
+            # POSIX unquoted backslash: the shell removes it and reads the next byte
+            # literally. `mkf\s` is `mkfs` to the shell, so it must be to the guard.
+            i += 1
+            word += text[i]
+            i += 1
+            continue
         if ch in "'\"":
             quote = ch
             i += 1
@@ -6638,6 +6681,10 @@ def is_blocked(command):
     never = _guard_never_verdict(text)
     if never:
         return never
+    for sub in _substitution_bodies(text):
+        sub_never = _guard_never_verdict(sub)
+        if sub_never:
+            return sub_never
     live = _live_text(text)
     mention = None
     for pat in _patterns("blocked_patterns"):
@@ -11269,6 +11316,10 @@ def destructive_risk(command, _depth=0):
     """
     if _depth > 3:
         return None
+    for sub in _substitution_bodies(command):
+        subrisk = destructive_risk(sub, _depth + 1)
+        if subrisk:
+            return subrisk
     for segment in _SEGMENT_RX.split(_guard_join_continuations(command)):
         # Python's delete spellings ride the same rule (A-2026-10-10-99); the shell verb
         # reads below cannot see them, and the write-and-run proved that gap.
@@ -52240,7 +52291,6 @@ def _env_set(name, value):
         os.chmod(ENV_FILE, 0o600)
     except OSError:
         pass
-    os.environ[name] = value
     try:
         _refresh_secrets()
     except Exception:                                        # noqa: BLE001
