@@ -364,6 +364,9 @@ def read_job_log(log_path, strip_marker=True):
     return text
 
 
+_PROBE_MAX_BYTES = 8 * 1024 * 1024
+
+
 def spawn_probe(argv, shell, env=None):
     """Start a wrapped job with its output held IN MEMORY; nothing touches the tree.
 
@@ -379,11 +382,15 @@ def spawn_probe(argv, shell, env=None):
     The stdin spool lives in the temp dir for the same reason: a probe that never
     becomes a job must not leave a file where jobs live.
     """
-    spool = Path(tempfile.gettempdir()) / ("tinycmdr-probe-%d.in" % os.getpid())
+    # One spool per PROBE, not one per PID. Parallel shell calls in one batch used to
+    # truncate and unlink the same file, breaking stdin for a sibling and for any job
+    # already promoted from it. `process send` appends to the job's own spool.
     state = {"buf": bytearray(), "lock": threading.Lock(), "sink": None,
-             "done": threading.Event(), "spool": None}
+             "done": threading.Event(), "spool": None, "truncated": False}
     try:
-        spool.write_bytes(b"")
+        fd, spool_name = tempfile.mkstemp(prefix="tinycmdr-probe-", suffix=".in")
+        os.close(fd)
+        spool = Path(spool_name)
         _owner_only(spool)
         state["spool"] = str(spool)
     except OSError:
@@ -401,18 +408,32 @@ def spawn_probe(argv, shell, env=None):
                 chunk = proc.stdout.read(4096)
                 if not chunk:
                     break
+                # The sink decision and the write are one critical section: promote_probe
+                # takes the same lock to hand over, so a chunk read on either side of the
+                # handover cannot land in the buffer after it was copied.
                 with state["lock"]:
+                    sink = state["sink"]
                     if sink is None:
-                        sink = state["sink"]
-                if sink is None:
-                    with state["lock"]:
-                        state["buf"].extend(chunk)
-                else:
-                    sink.write(chunk)
+                        room = _PROBE_MAX_BYTES - len(state["buf"])
+                        if room > 0:
+                            state["buf"].extend(chunk[:room])
+                        if len(chunk) > room:
+                            state["truncated"] = True
+                    else:
+                        sink.write(chunk)
         finally:
+            with state["lock"]:
+                sink = state["sink"]
+                state["done"].set()
+            try:
+                proc.stdout.close()
+            except Exception:                                # noqa: BLE001
+                pass
             if sink is not None:
-                sink.close()
-            state["done"].set()
+                try:
+                    sink.close()
+                except Exception:                            # noqa: BLE001
+                    pass
 
     threading.Thread(target=drain, daemon=True, name="job-probe").start()
     return proc, state
@@ -431,11 +452,11 @@ def promote_probe(jid, proc, state, cmd_text):
     _owner_only(log_path)
     fh = open(log_path, "ab", buffering=0)
     with state["lock"]:
-        state["sink"] = fh
-        rest = bytes(state["buf"])
-        state["buf"].clear()
-    if rest:
-        fh.write(rest)
+        if state["done"].is_set():
+            # The reader already hit EOF: no thread is left to close this handle.
+            fh.close()
+        else:
+            state["sink"] = fh
     with _table_lock():
         jobs = _load()
         jobs[jid] = {"pid": proc.pid, "command": cmd_text, "log": str(log_path),

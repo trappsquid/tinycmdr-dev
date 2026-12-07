@@ -606,6 +606,51 @@ below then fail):
             ctx = {"session_key": "jobs-test"}
             py = sys.executable
 
+            # ---- probe ownership: one spool per probe, capped memory --------------
+            # A process-wide PID-keyed spool was shared by every parallel shell call, so a
+            # sibling's spawn truncated it and its discard unlinked a promoted job's stdin.
+            import importlib.util
+            probe_dir = Path(tempfile.mkdtemp(prefix="fbprobe-"))
+            (probe_dir / "tools").mkdir()
+            shutil.copy2(SRC, probe_dir / "tools" / "process.py")
+            pspec = importlib.util.spec_from_file_location(
+                "proc_probe_under_test", probe_dir / "tools" / "process.py")
+            pm = importlib.util.module_from_spec(pspec)
+            pspec.loader.exec_module(pm)
+            p1 = s1 = p2 = s2 = p3 = s3 = None
+            try:
+                p1, s1 = pm.spawn_probe(
+                    [py, "-c", "import time; time.sleep(30)"], False)
+                p2, s2 = pm.spawn_probe(
+                    [py, "-c", "import time; time.sleep(30)"], False)
+                check(bool(s1["spool"]) and s1["spool"] != s2["spool"],
+                      "parallel probes get distinct spools",
+                      (s1["spool"], s2["spool"]))
+                pm.promote_probe("bPROBE1", p1, s1, "probe")
+                pm.discard_probe(s2)
+                check(Path(s1["spool"]).exists(),
+                      "a sibling's discard does not unlink a promoted spool",
+                      s1["spool"])
+                pm._PROBE_MAX_BYTES = 1000
+                p3, s3 = pm.spawn_probe(
+                    [py, "-c", "print('x' * 5000)"], False)
+                s3["done"].wait(timeout=10)
+                check(len(s3["buf"]) <= 1000 and s3["truncated"],
+                      "a probe's in-memory buffer is capped",
+                      (len(s3["buf"]), s3["truncated"]))
+            finally:
+                for _p in (p1, p2, p3):
+                    if _p is not None:
+                        try:
+                            _p.kill()
+                            _p.wait(timeout=5)
+                        except Exception:                    # noqa: BLE001
+                            pass
+                for _s in (s1, s2, s3):
+                    if _s and _s.get("spool"):
+                        Path(_s["spool"]).unlink(missing_ok=True)
+                shutil.rmtree(probe_dir, ignore_errors=True)
+
             # ---- start / wait / real exit code
             out = run_proc({"action": "start",
                             "command": "%s -u -c \"print('UP',flush=True)\"" % py}, ctx)

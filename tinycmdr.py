@@ -8449,6 +8449,20 @@ def _kill_tree(proc):
             pass
 
 
+def _reap_child(proc, timeout=5.0):
+    """Kill a child tree AND reap the direct child, so no `<defunct>` is left behind.
+
+    `_kill_tree` only signals; the background deadline, the timeout answer and the
+    /stop path used to return without `wait()`, and a SIGKILLed child stayed a zombie
+    until Popen was garbage-collected.
+    """
+    _kill_tree(proc)
+    try:
+        proc.wait(timeout=timeout)
+    except Exception:                                        # noqa: BLE001
+        pass
+
+
 # Ceiling on what ONE tool call may pull into this process. The model is free to run a
 # greedy command; the harness is not free to hold all of its output in RAM (see
 # _read_capped for the two OOM kills that wrote this line).
@@ -10463,7 +10477,7 @@ def _autobg_timeout_answer(child, state, command, ctx, discard, limit):
     """The TIMEOUT answer: kill the tree, drain what it wrote, shape it like the
     blocking path. ONE copy, because the ceiling is checked twice now - inside the
     wait and at its exit, which is the tie case (A-2026-10-08-100)."""
-    _kill_tree(child)
+    _reap_child(child)
     state["done"].wait(timeout=2.0)
     with state["lock"]:
         body = bytes(state["buf"]).decode("utf-8", "replace")
@@ -10486,7 +10500,7 @@ def _autobg_reap_at(child, at, jid, limit):
     try:
         time.sleep(max(0.0, at - time.time()))
         if child.poll() is None:
-            _kill_tree(child)
+            _reap_child(child)
             log.info("background job %s hit its %ds ceiling and was killed",
                      jid, int(limit))
     except Exception:                                        # noqa: BLE001
@@ -10552,7 +10566,7 @@ def _shell_autobg(command, ctx, threshold, limit=None):
             # omitted hidden_proc_kwargs() and brought back the console-window flash it
             # exists to prevent, and the copies had drifted from _kill_tree
             # (A-2026-10-08-108).
-            _kill_tree(child)
+            _reap_child(child)
             discard(state)
             return ("STOPPED by the operator (`/tinycmdr stop`): this command and "
                     "everything it started were killed. Do not retry it.")
