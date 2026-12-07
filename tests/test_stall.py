@@ -3650,6 +3650,11 @@ def test_a_backward_wall_clock_step_does_not_stretch_the_run_budget():
     clock = {"t": 1000.0}
 
     def fake_chat(messages, model=None, use_tools=True, **kw):
+        # A real endpoint honours tool_choice="none" and answers the forced wrap-up with
+        # the five-line report. The stub has to do the same or it models an endpoint that
+        # ignores the request, which is the separate fallback path (and its own call).
+        if kw.get("tool_choice") == "none":
+            return {"role": "assistant", "content": "Final: done."}
         if used["n"] >= len(seq):
             raise AssertionError("the run sailed past its time budget")
         r = seq[used["n"]]
@@ -3678,6 +3683,47 @@ def test_a_backward_wall_clock_step_does_not_stretch_the_run_budget():
           "Budget reached" in out, out[:220])
     check("...and the run ended where it stood, it did not sail on", used["n"] <= 2,
           used["n"])
+
+
+def test_a_wrap_up_that_ignores_tool_choice_is_re_asked_without_tools():
+    """The forced wrap-up keeps the tools block so the cached prefix still matches, and
+    asks for no call with tool_choice="none". An endpoint that IGNORES the choice answers
+    with a tool call and no text; an empty report is worse than one more call, so the
+    harness re-asks with no tools block at all - the shape every build before v1.2.0
+    used - and the report still ships."""
+    p = TMP / "wrap_probe.txt"
+    p.write_text("stable\n", encoding="utf-8")
+    call = {"role": "assistant", "content": "",
+            "tool_calls": [{"id": "1", "function": {
+                "name": "read_file", "arguments": json.dumps({"path": str(p)})}}]}
+    saved_chat = fb.AGENT._chat
+    saved = dict(fb.CONFIG["agent"])
+    seen = []
+
+    def fake_chat(messages, model=None, use_tools=True, usage=None, max_tokens=None,
+                  cancel_event=None, on_delta=None, session_key=None, **kw):
+        seen.append((use_tools, kw.get("tool_choice")))
+        if len(seen) == 1:
+            return copy.deepcopy(call)
+        if kw.get("tool_choice") == "none":
+            return copy.deepcopy(call)          # an endpoint that ignored the choice
+        return {"role": "assistant", "content": "ROOT CAUSE: x\nVERIFIED: nothing"}
+
+    fb.AGENT._chat = fake_chat
+    fb.CONFIG["agent"].update(max_steps=1, max_minutes=30, auto_continue=False,
+                              plan_from_request=False, progress_updates=False)
+    try:
+        out = fb.AGENT.run("wrap-choice-session", "read the probe")
+    finally:
+        fb.AGENT._chat = saved_chat
+        fb.CONFIG["agent"].clear()
+        fb.CONFIG["agent"].update(saved)
+
+    check("the wrap-up asks with the tools kept and tool_choice=none",
+          len(seen) >= 2 and seen[1] == (True, "none"), seen)
+    check("...and a call that comes back anyway is re-asked with no tools block",
+          len(seen) >= 3 and seen[2][0] is False, seen)
+    check("...so the report still ships", "VERIFIED" in out, out[:160])
 
 
 def test_the_second_read_of_a_file_leaves_with_its_map():
