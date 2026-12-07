@@ -921,6 +921,22 @@ reasoning parser leaks `<think>...</think>` into `content`, and `reasoning`/
               m.get("content") == "" and m.get("reasoning_content") == "started thinking", m)
 
 
+    def test_leading_whitespace_before_fence_is_thinking():
+        script = (sse(delta(content="\n"), delta(content="<think>plan</think>answer"),
+                      delta(finish="stop")) + [SSE_END])
+        data, _ = run_stream(script, idle_seconds=5, first_byte_seconds=5)
+        m = data["choices"][0]["message"]
+        check("a newline before <think> does not defeat the fence",
+              m.get("content") == "answer" and m.get("reasoning_content") == "plan", m)
+
+
+    def test_non_stream_leading_fence_is_split():
+        m = fb._normalize_assistant_message(
+            {"role": "assistant", "content": "\n<think>plan</think>answer"})
+        check("a non-streamed leading fence is reasoning, not content",
+              m.get("content") == "answer" and m.get("reasoning_content") == "plan", m)
+
+
     def test_plain_angle_bracket_text_is_not_held():
         script = sse(delta(content="<b>hi</b> and < not a fence"), delta(finish="stop")) + [SSE_END]
         data, _ = run_stream(script, idle_seconds=5, first_byte_seconds=5)

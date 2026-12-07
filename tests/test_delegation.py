@@ -56,6 +56,13 @@ def main():
         check("SUB-AGENT" in sub_prompt and "no operator" in sub_prompt.lower()
               or "no operator" in sub_prompt,
               "it says there is no operator", sub_prompt[:200])
+        check("You are a SUB-AGENT" in sub_prompt,
+              "the child identity replaced the main-agent identity", sub_prompt[:260])
+        check("put it in `blockers`" in sub_prompt,
+              "the child gets the blockers contract", sub_prompt[-800:])
+        check("Never `ask_user` for permission" not in sub_prompt,
+              "the parent permission rule did not survive into the child",
+              sub_prompt[-800:])
         check("Narrate as you go" not in sub_prompt,
               "it drops the narration instruction")
         check("use `ask_user` and wait" not in sub_prompt,

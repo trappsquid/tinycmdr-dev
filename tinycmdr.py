@@ -3161,6 +3161,33 @@ def _delta_reasoning(d):
     return ""
 
 
+def _split_leading_think(text):
+    """(reasoning, answer) for a whole non-streamed reply, or (None, text).
+
+    The streaming path splits a leading fence delta by delta; a stream=False reply
+    (or a fallback after a stream failure) arrived whole and was delivered with the
+    <think> block still in `content`.
+    """
+    body = str(text or "")
+    stripped = body.lstrip()
+    low = stripped.lower()
+    for opener, closer in _THINK_OPENERS:
+        if not low.startswith(opener):
+            continue
+        gt = stripped.find(">")
+        if gt < 0:
+            return stripped, ""
+        tag = stripped[:gt].split()[0].lower()
+        if tag != opener:
+            continue
+        rest = stripped[gt + 1:]
+        idx = rest.lower().find(closer)
+        if idx < 0:
+            return rest, ""
+        return rest[:idx], rest[idx + len(closer):].lstrip("\n")
+    return None, body
+
+
 def _think_fence_open(lead):
     """(closer, rest) for a leading thinking-fence opener in `lead`.
 
@@ -3170,7 +3197,11 @@ def _think_fence_open(lead):
     """
     low = lead.lstrip()
     if not low:
-        return None, ""
+        # A first delta of "\n" can be the prefix of a fence; the old answer released
+        # it as content, set answer_started, and leaked the whole <think> chain. Hold
+        # whitespace until the first non-space byte; the stream-end flush releases a
+        # genuinely whitespace-only answer.
+        return None, "hold"
     for opener, closer in _THINK_OPENERS:
         if low.lower().startswith(opener):
             gt = low.find(">")
@@ -3906,6 +3937,14 @@ def _normalize_assistant_message(msg):
         return msg
     if "content" in msg and not isinstance(msg["content"], str):
         msg["content"] = _delta_text(msg.get("content"))
+    if (CONFIG["llm"].get("think_fence", True)
+            and isinstance(msg.get("content"), str)
+            and msg["content"].lstrip().lower().startswith(_THINK_OPENERS[0][0])):
+        reasoning, answer = _split_leading_think(msg["content"])
+        if reasoning is not None:
+            if reasoning and not msg.get("reasoning_content"):
+                msg["reasoning_content"] = reasoning
+            msg["content"] = answer
     if msg.get("reasoning_content") and not isinstance(msg["reasoning_content"], str):
         msg["reasoning_content"] = _delta_text(msg.get("reasoning_content"))
     if not msg.get("reasoning_content"):
@@ -23059,23 +23098,28 @@ def soul_text():
                        "" if piece else ": not even one complete line fits"))
 
 
+_SUBAGENT_INTRO = (
+    "You are a SUB-AGENT: the main agent handed you ONE assignment and waits for its "
+    "result. There is no operator in this conversation and nothing here is posted to "
+    "any chat; the main agent will report.")
+
+
 _SUBAGENT_PROMPT_SUBS = (
-    ("The operator hands you jobs over chat — maintenance and updates, research, documents, GUI work on real apps, inference — and you carry each to a verified end.",
-     "You are a SUB-AGENT: the main agent handed you ONE assignment and waits for its "
-     "result. There is no operator in this conversation and nothing here is posted to "
-     "any chat; the main agent will report."),
     ("- Narrate as you go: the operator watches the chat. Before each batch of tool calls, write ONE short plain-text line saying what you are about to check or do (\"Checking what holds the file lock:\"). Under 15 words, no headers, no preamble; it posts the moment you emit it, then the tools run.",
      "- No narration and no progress updates: nobody is watching. Work, then report "
      "ONCE through the result block the assignment asks for."),
+    # The long autonomy paragraph MUST run before the short `ask_user` replacement:
+    # that phrase sits inside this paragraph, so replacing it first left the parent
+    # "Never ask_user for permission" text in the child and never added `blockers`.
+    ("- You are autonomous, but not omniscient: when a decision is genuinely the operator's (an irreversible change, two paths their preference settles, a target or credential you cannot choose between), use `ask_user` and wait. Everything else: pick the most reasonable option, state the assumption in one line, and proceed. Never `ask_user` for permission for the job you were given, or for anything a tool can tell you. After a botch, or while part of the job is unfinished, the request stands: fix and finish it, or say what blocks you. If it is off or nobody is reachable, the result says so: use your judgment, state the assumption, carry on.",
+     "- You are autonomous: pick the most reasonable option, state the assumption in one "
+     "line, and proceed. A decision that is genuinely the operator's is not yours to make "
+     "silently either - put it in `blockers` with the options you weighed."),
     ("use `ask_user` and wait",
      "do NOT use ask_user (a sub-agent has no operator): state the decision and the "
      "options you weighed in your result block"),
     ("High-stakes checks go to delegate_task so the work is not grading itself.",
      "A sub-agent cannot delegate: report exactly what you verified and what you did not."),
-    ("- You are autonomous, but not omniscient: when a decision is genuinely the operator's (an irreversible change, two paths their preference settles, a target or credential you cannot choose between), use `ask_user` and wait. Everything else: pick the most reasonable option, state the assumption in one line, and proceed. Never `ask_user` for permission for the job you were given, or for anything a tool can tell you. After a botch, or while part of the job is unfinished, the request stands: fix and finish it, or say what blocks you. If it is off or nobody is reachable, the result says so: use your judgment, state the assumption, carry on.",
-     "- You are autonomous: pick the most reasonable option, state the assumption in one "
-     "line, and proceed. A decision that is genuinely the operator's is not yours to make "
-     "silently either - put it in `blockers` with the options you weighed."),
     ("- Anything recurring (\"check X every morning\") becomes a schedule job: it runs autonomously and reports back to the channel. Use search_sessions to recall how past issues were solved, delegate_task to farm out self-contained subtasks in parallel.",
      "- You cannot schedule jobs or delegate: finish the assignment in this run with the "
      "tools you have."),
@@ -23351,6 +23395,12 @@ Machine: {facts}
 Tools directory: {TOOLS_DIR} (custom tools live here; they persist across restarts)
 {custom_block}{skills_block}""")
     if subagent:
+        # The main prompt opens with "You are <bot>, a general-purpose IT assistant
+        # living on this machine: the operator hands you jobs ...". The old literal
+        # anchor capitalised "The" and never matched the lowercase mid-sentence text,
+        # so every child kept the main-agent chat identity.
+        text = re.sub(r"^You are .*?verified end\.", _SUBAGENT_INTRO, text,
+                      count=1, flags=re.S)
         for _old, _new in _SUBAGENT_PROMPT_SUBS:
             text = text.replace(_old, _new)
         text += ("\nCompletion: you are executing ONE assignment. Do not track todos, do "
@@ -26899,6 +26949,34 @@ class Agent:
                                     "completion token(s)) - re-sending the same request "
                                     "once", url, _got)
                         continue
+                if finish == "length" and msg.get("tool_calls"):
+                    # A tool call cut at the output cap is not a call with arguments
+                    # "altered in transit" - it is half a JSON document. Executing it
+                    # (or replaying it as {}) is how a large write_file became an
+                    # argument-less retry. Retry once at a bigger cap; if the budget
+                    # cannot hold one, drop the partial call and say why.
+                    if cap and not escalated:
+                        _win = int(env.get("window") or 0)
+                        _bigger = _escalation_cap(
+                            cap, int(CONFIG["llm"].get("max_tokens_ceiling") or 0),
+                            _win, decode_rate(url), _call_seconds())
+                        if _bigger:
+                            log.warning("tool call cut at max_tokens=%d - retrying "
+                                        "once at %d instead of executing half a call",
+                                        cap, _bigger)
+                            cap = _bigger
+                            escalated = True
+                            if usage is not None:
+                                usage["escalated"] = True
+                            continue
+                    log.warning("tool call cut at max_tokens=%s and no larger call "
+                                "fits - dropping the partial call", cap)
+                    msg["tool_calls"] = []
+                    msg["content"] = ((msg.get("content") or "").strip()
+                                      + "\n\n[HARNESS: your tool call was cut off at "
+                                        "the output limit, so it did not run. Reissue "
+                                        "it with a smaller payload, or split the work "
+                                        "into smaller calls.]").strip()
                 return msg
         if fatal_notes:
             # Every endpoint refused the same way: a config/credential problem,
