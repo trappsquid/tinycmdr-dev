@@ -5,6 +5,26 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-06
+
+### Changed
+- **Cached system prompt migration:** the read-only half of the prompt moves into the cached system prompt to reduce token usage by approximately 1,600 tokens per call (tests/test_envelope.py, tests/test_memory_surface.py).
+- **Compact prompt windowing:** windows at or below 16,384 tokens use a compact prompt and step the reply size down through 2,048, 1,024, and 512 before refusing (tests/test_envelope.py).
+- **Delegated tool schemas:** a delegated child receives only the tool schemas permitted by its capability (tests/test_delegation.py).
+
+### Fixed
+- **Trimmed tool result handling:** tool results trimmed for the context budget retain their original session transcript and spill pointer to allow a single re-run (tests/test_context_surface.py).
+- **Command tier script detection:** the command tier correctly identifies scripts for various interpreters and shell payloads while handling option values and timestamp changes (tests/test_guard_battery.py).
+- **Independent chat lane reporters:** each chat lane registers its own reporter to prevent watchdog notices from crossing between different services (tests/test_telegram.py).
+- **Endpoint capacity sizing:** lanes on different endpoints no longer size each other's caps by resolving window bands per thread under a lock (tests/test_eval_surface.py).
+- **Responses wire events:** the wire honours incomplete, failed, and error terminal events and retries failed responses (tests/test_stream_surface.py).
+- **Non-streaming HTTP closure:** non-streaming HTTP responses are closed on every execution path (tests/test_envelope.py).
+- **Leak gate tag reading:** the leak gate reads annotated tag messages (tests/test_leak_gate.py).
+- **Sh launcher requirements:** the sh launcher requires Python 3.10 and reports the version found (tests/test_verbs.py).
+- **Reasoning verb replay:** the reasoning verb can set replay to either always or off (tests/test_verbs.py).
+- **In-run tool visibility:** tool reveals no longer expire mid-run, submit_done is visible with the done gate on, and forced wrap-up preserves the tools block (tests/test_context_surface.py).
+- **Forced wrap-up re-asking:** the forced wrap-up re-asks without a tools block when the endpoint ignores tool_choice (tests/test_stall.py).
+
 ## [1.1.63] - 2026-12-06
 
 ### Fixed
