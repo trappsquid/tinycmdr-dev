@@ -166,6 +166,105 @@ def _body():
                   _got.returncode == 127 and "no-such-python" in _out, _out[-200:])
             _shutil.rmtree(_shim_dir, ignore_errors=True)
 
+        # ---- the fallback updater is CHECKED before it runs ----------------------
+        # The shim fetched update.sh and ran it with no check: whoever answered the
+        # URL - a proxy, a hijacked name, a mirror - ran code as the operator (audit
+        # 2026-12-06, 2.8). A real old install is staged here and the shim is run
+        # against a release served from a file:// URL, four ways.
+        if os.name == "posix" and _src_shim.exists() \
+                and (_shutil.which("curl") or _shutil.which("wget")) \
+                and _shutil.which("ssh-keygen"):
+            import hashlib as _hashlib
+            _rel = Path(tempfile.mkdtemp(prefix="fbtest-update-rel-"))
+            _inst = Path(tempfile.mkdtemp(prefix="fbtest-update-inst-"))
+            try:
+                _key = _rel / "signing-key"
+                _made = subprocess.run(
+                    ["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C",
+                     "tinycmdr release test", "-f", str(_key)],
+                    capture_output=True, text=True)
+                (_inst / "tinycmdr.py").write_text('VERSION = "0.1.0"\n', encoding="utf-8")
+                (_inst / "release-pubkey.pub").write_text(
+                    Path(str(_key) + ".pub").read_text(encoding="utf-8"), encoding="utf-8")
+
+                def _release(sign_with=None):
+                    """Write the served release: update.sh, SHA256SUMS and its signature."""
+                    (_rel / "update.sh").write_text(
+                        "#!/bin/sh\necho ran > \"$1/update-ran.txt\"\nexit 0\n",
+                        encoding="utf-8")
+                    (_rel / "SHA256SUMS").write_text(
+                        "%s  update.sh\n%s  install.sh\n"
+                        % (_hashlib.sha256((_rel / "update.sh").read_bytes()).hexdigest(),
+                           "0" * 64), encoding="utf-8")
+                    # ssh-keygen will not replace an existing signature file, so a
+                    # re-sign with another key would silently keep the old one.
+                    (_rel / "SHA256SUMS.sig").unlink(missing_ok=True)
+                    subprocess.run(["ssh-keygen", "-Y", "sign", "-q", "-f",
+                                    str(sign_with or _key), "-n", "tinycmdr-release",
+                                    str(_rel / "SHA256SUMS")],
+                                   capture_output=True, text=True)
+
+                def _run_shim():
+                    """(rc, output, did the downloaded updater run)"""
+                    shim = _inst / "tinycmdr"
+                    _shutil.copy2(_src_shim, shim)
+                    shim.chmod(0o755)
+                    mark = _inst / "update-ran.txt"
+                    if mark.exists():
+                        mark.unlink()
+                    got = subprocess.run(
+                        [str(shim), "update"], capture_output=True, text=True,
+                        env=dict(os.environ, TINYCMDR_PYTHON=sys.executable,
+                                 TINYCMDR_UPDATE_URL=_rel.as_uri()),
+                        timeout=180)
+                    return (got.returncode, (got.stdout or "") + (got.stderr or ""),
+                            mark.exists())
+
+                if _made.returncode != 0:
+                    print("  (ssh-keygen could not make a test key: the updater check "
+                          "path is not graded here)")
+                else:
+                    _release()
+                    _rc, _out, _ran = _run_shim()
+                    check("a signed release is verified against the shipped key, then run",
+                          _rc == 0 and _ran and "release signature verified" in _out,
+                          (_rc, _out[-300:]))
+
+                    _release()
+                    with open(_rel / "update.sh", "a", encoding="utf-8") as _fh:
+                        _fh.write("echo tampered >> \"$1/update-ran.txt\"\n")
+                    _rc, _out, _ran = _run_shim()
+                    check("a tampered update.sh is refused and never run",
+                          _rc != 0 and not _ran
+                          and "does not match the published SHA256SUMS" in _out,
+                          (_rc, _out[-300:]))
+                    check("...and the refusal prints the manual command",
+                          "Update by hand instead" in _out and "install.sh" in _out,
+                          _out[-300:])
+
+                    _other = _rel / "other-key"
+                    subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-f",
+                                    str(_other)], capture_output=True, text=True)
+                    _release(sign_with=_other)
+                    _rc, _out, _ran = _run_shim()
+                    check("a signature from the wrong key is refused and never run",
+                          _rc != 0 and not _ran
+                          and "signature did not verify against the release key" in _out,
+                          (_rc, _out[-300:]))
+
+                    (_inst / "release-pubkey.pub").unlink()
+                    _release()
+                    _rc, _out, _ran = _run_shim()
+                    check("with no release key an install still checks the SHA-256",
+                          _rc == 0 and _ran and "no release key" in _out,
+                          (_rc, _out[-300:]))
+            finally:
+                _shutil.rmtree(_rel, ignore_errors=True)
+                _shutil.rmtree(_inst, ignore_errors=True)
+        else:
+            print("  (no sh/curl/wget/ssh-keygen on this host: the fallback updater's "
+                  "check path is not graded here)")
+
         # ---- update prunes the project's kit (and this list DELETES) ------------------
         # `update` used to git-pull the whole repo, so user machines accumulated the test
         # suites, the CI workflow, the docs and the maintenance kit. It now deletes those BY
@@ -2325,13 +2424,28 @@ def _body():
               "update.sh")
         _shim = (BASE / "tinycmdr").read_text(encoding="utf-8")
         check("the unix launcher falls back to the published updater for old installs",
-              "releases/latest/download" in _shim
-              and "releases/latest/download/update.sh" in _shim,
+              "releases/latest/download" in _shim and "update.sh" in _shim
+              and "TINYCMDR_UPDATE_URL" in _shim,
               "shim")
+        check("...and checks what it downloaded before running it",
+              "SHA256SUMS" in _shim and "SHA256SUMS.sig" in _shim
+              and "ssh-keygen -Y verify" in _shim
+              and "release-pubkey.pub" in _shim,
+              "shim")
+        check("...refusing with the manual command when it cannot",
+              "nothing was run" in _shim and "install.sh" in _shim, "shim")
         _cmd = (BASE / "tinycmdr.cmd").read_text(encoding="utf-8")
         check("...and so does the Windows launcher",
-              "releases/latest/download" in _cmd
-              and "releases/latest/download/update.ps1" in _cmd,
+              "releases/latest/download" in _cmd and "update.ps1" in _cmd
+              and "TINYCMDR_UPDATE_URL" in _cmd,
+              "shim")
+        check("...with the same two checks as the unix one",
+              "SHA256SUMS" in _cmd and "SHA256SUMS.sig" in _cmd
+              and "ssh-keygen" in _cmd and "release-pubkey.pub" in _cmd,
+              "shim")
+        check("...a fresh temp name and no install path interpolated into the command",
+              "tc-update.ps1" not in _cmd and "'%HERE%'" not in _cmd
+              and "$env:TC_HERE" in _cmd and "NewGuid" in _cmd,
               "shim")
         check("...and chat can run it, so `/tinycmdr update` works from a channel",
               "update" in fb._CHAT_VERB_SET, sorted(fb._CHAT_VERB_SET))

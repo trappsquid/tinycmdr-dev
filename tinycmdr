@@ -95,20 +95,101 @@ fi
 if [ "${1:-}" = "update" ] && ! grep -q "releases/latest/download" "$HERE/tinycmdr.py" 2>/dev/null; then
     V="$(grep -m1 '^VERSION' "$HERE/tinycmdr.py" 2>/dev/null | sed 's/.*"\(.*\)".*/\1/')"
     echo "tinycmdr: this install (${V:-unknown version}) predates the packaged updater - using the published one"
-    UPD="$(mktemp)"
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "https://github.com/trappsquid/tinycmdr/releases/latest/download/update.sh" -o "$UPD" || { rm -f "$UPD"; echo "tinycmdr: could not fetch the updater" >&2; exit 1; }
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q "https://github.com/trappsquid/tinycmdr/releases/latest/download/update.sh" -O "$UPD" || { rm -f "$UPD"; echo "tinycmdr: could not fetch the updater" >&2; exit 1; }
+    # The download is CHECKED before it runs. This shim used to fetch update.sh and run
+    # it with no check at all: whoever could answer the URL - a proxy, a hijacked DNS
+    # entry, a mirror - ran code as the operator (audit 2026-12-06, 2.8). The rules are
+    # the packaged updater's own (update.sh, and the in-app verb): the digest always, the
+    # release signature when this install has a key, and a refusal that prints the manual
+    # command when either cannot be established.
+    BASE="${TINYCMDR_UPDATE_URL:-https://github.com/trappsquid/tinycmdr/releases/latest/download}"
+    WORK="$(mktemp -d "${TMPDIR:-/tmp}/tinycmdr-update.XXXXXX")" || exit 1
+    trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+    _fetch() {  # <url> <dest>
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL "$1" -o "$2"
+        else
+            wget -q "$1" -O "$2"
+        fi
+    }
+    _sha256() {  # <file>
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print $1}'
+        elif command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 "$1" | awk '{print $1}'
+        elif command -v openssl >/dev/null 2>&1; then
+            openssl dgst -sha256 "$1" | sed 's/.*= //'
+        fi
+    }
+    _manual() {  # <why>: refuse, and print the command that does the job by hand
+        echo "tinycmdr: $*" >&2
+        echo "        nothing was run. Update by hand instead:" >&2
+        echo "          curl -fsSL $BASE/install.sh -o /tmp/tinycmdr-install.sh && sh /tmp/tinycmdr-install.sh" >&2
+        echo "        or download the archive from https://github.com/trappsquid/tinycmdr/releases/latest" >&2
+        echo "        and unpack it over this folder." >&2
+    }
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+        _manual "neither curl nor wget is available to update with."
+        exit 1
+    fi
+    _fetch "$BASE/update.sh" "$WORK/update.sh" \
+        || { _manual "could not fetch the updater."; exit 1; }
+    _fetch "$BASE/SHA256SUMS" "$WORK/SHA256SUMS" \
+        || { _manual "could not fetch SHA256SUMS, so the download cannot be checked."; exit 1; }
+    # The FILENAME field, so both sha256sum spellings match ("<hash>  update.sh" and
+    # "<hash> *update.sh"), the way update.sh matches it.
+    WANT="$(awk -v a="update.sh" '$2 == a || $2 == "*" a {print $1}' "$WORK/SHA256SUMS")"
+    GOT="$(_sha256 "$WORK/update.sh" || true)"
+    if [ -z "$WANT" ] || [ -z "$GOT" ] || [ "$WANT" != "$GOT" ]; then
+        _manual "the downloaded updater does not match the published SHA256SUMS."
+        exit 1
+    fi
+    PUB=""
+    if [ -f "$HERE/config.json" ]; then
+        PUB="$("$PY" -c 'import json,sys
+try:
+    d=json.load(open(sys.argv[1], encoding="utf-8"))
+    print(str((d.get("agent") or {}).get("release_pubkey") or "").strip())
+except Exception:
+    sys.exit(2)' "$HERE/config.json" 2>/dev/null)" || {
+            _manual "config.json could not be read, so the release key cannot be checked."
+            exit 1; }
+    fi
+    if [ -z "$PUB" ] && [ -f "$HERE/release-pubkey.pub" ]; then
+        PUB="$(cat "$HERE/release-pubkey.pub" 2>/dev/null || true)"
+    fi
+    if [ -n "$PUB" ]; then
+        if [ -f "$PUB" ]; then
+            PUB="$(cat "$PUB" 2>/dev/null || true)"
+        fi
+        case "$PUB" in
+            ssh-*|ecdsa-*|sk-*) ;;
+            *) _manual "the release key does not look like an SSH public key."
+               exit 1 ;;
+        esac
+        # A keyed install with no verifier, no signature or a bad one refuses: the
+        # digest proves the transfer, not who wrote the release, so it is not a
+        # substitute once this box has a key to check against.
+        command -v ssh-keygen >/dev/null 2>&1 || {
+            _manual "a release key is configured, but ssh-keygen is not available, so the release signature cannot be checked."
+            exit 1; }
+        _fetch "$BASE/SHA256SUMS.sig" "$WORK/SHA256SUMS.sig" || {
+            _manual "a release key is configured, but SHA256SUMS.sig could not be fetched."
+            exit 1; }
+        printf 'tinycmdr-release %s\n' "$PUB" > "$WORK/allowed_signers"
+        ssh-keygen -Y verify -f "$WORK/allowed_signers" -I tinycmdr-release \
+            -n tinycmdr-release -s "$WORK/SHA256SUMS.sig" < "$WORK/SHA256SUMS" \
+            >/dev/null 2>&1 || {
+            _manual "the release signature did not verify against the release key."
+            exit 1; }
+        echo "tinycmdr: the release signature verified"
     else
-        echo "tinycmdr: neither curl nor wget is available to update with" >&2; exit 1
+        echo "tinycmdr: no release key on this install - checking the SHA-256 only"
     fi
     RC=0
-    # `sh "$UPD"` failing used to exit the script AT this line under set -e (rc 1, the
-    # temp file left behind): the code after it - `RC=$?` and the cleanup - was
-    # unreachable exactly when it was needed.
-    sh "$UPD" "$HERE" || RC=$?
-    rm -f "$UPD"
+    # `sh "$WORK/update.sh"` failing used to exit the script AT this line under set -e
+    # (rc 1, the temp tree left behind): the code after it - `RC=$?` and the cleanup -
+    # was unreachable exactly when it was needed.
+    sh "$WORK/update.sh" "$HERE" || RC=$?
     exit "$RC"
 fi
 

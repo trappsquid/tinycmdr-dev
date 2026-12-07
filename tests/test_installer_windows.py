@@ -793,8 +793,10 @@ def main():
           re.search(r'(?m)^powershell [^\n]+\n *exit /b %ERRORLEVEL%\s*$', shim) is not None
           and re.search(r'(?m)^:tc_update_local\n"%PY%" [^\n]+\n *exit /b %ERRORLEVEL%\s*$',
                         shim) is not None)
+    # The shim's one-line -Command spells the assignment without spaces around `=`.
     check("the shim's fetch of the published updater sets TLS 1.2 explicitly",
-          "SecurityProtocol = [Net.SecurityProtocolType]::Tls12" in shim)
+          re.search(r"SecurityProtocol\s*=\s*\[Net\.SecurityProtocolType\]::Tls12",
+                    shim) is not None)
     check("update.ps1 sets TLS 1.2 before its first fetch",
           "SecurityProtocol = [Net.SecurityProtocolType]::Tls12" in update_ps1
           and 0 <= update_ps1.find("SecurityProtocol") < update_ps1.find("Invoke-WebRequest"))
