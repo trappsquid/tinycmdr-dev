@@ -42006,7 +42006,8 @@ class MattermostDispatcher:
         a fresh worker so the backlog behind it gets served.
         """
         while not self.stop_event.is_set():
-            if self.stop_event.wait(30):
+            time.sleep(30)
+            if self.stop_event.is_set():
                 return
             try:
                 # No cached thresholds: the tick re-reads CONFIG every pass, so an
@@ -42140,7 +42141,8 @@ class MattermostDispatcher:
             except Exception:
                 log.exception("startup catch-up sweep failed")
         while not self.stop_event.is_set():
-            if self.stop_event.wait(every):
+            time.sleep(every)
+            if self.stop_event.is_set():
                 return
             if self.driver:
                 try:

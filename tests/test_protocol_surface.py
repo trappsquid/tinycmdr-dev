@@ -553,6 +553,10 @@ endpoint must not carry either field - not "the server probably ignores it".
 
         # The gate is per ENDPOINT, not per request: one call can walk from a llama.cpp
         # primary to a fallback that is not one, and the fields must not ride along.
+        # Clear the drops learned by the same-host tests above: this check grades what a
+        # FRESH endpoint is asked for.
+        fb._ENDPOINT_FACTS["loaded"] = True
+        fb._ENDPOINT_FACTS["data"] = {}
         restore = with_llm(stream=True, base_url="http://127.0.0.1:1/v1",
                            allow_cloud_fallback=True,
                            fallbacks=[{"base_url": "http://10.0.0.9:9000/v1",
