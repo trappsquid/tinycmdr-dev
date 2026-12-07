@@ -155,17 +155,19 @@ jobs:
           fi
       - name: scan what this change adds, plus the whole tree
         run: |
+          MODE="--range"
           case "${{ github.event_name }}" in
             pull_request) RANGE="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" ;;
             *) BEFORE="${{ github.event.before }}"; AFTER="${{ github.event.after }}"
                if [ -z "${BEFORE//0/}" ] || [ "$BEFORE" = "null" ]; then
-                 RANGE="${AFTER:-HEAD}"      # a new branch: just that commit, not its lineage
+                 MODE="--new-branch"
+                 RANGE="${AFTER:-HEAD}"      # the whole lineage not already on a remote
                else
                  RANGE="$BEFORE..$AFTER"
                fi ;;
           esac
-          echo "range: $RANGE"
-          python maintenance/leak-gate.py --range "$RANGE"
+          echo "range: $MODE $RANGE"
+          python maintenance/leak-gate.py "$MODE" "$RANGE"
 
   # The one loop no suite closes: build the package, install FROM the artifact it produces,
   # and run it. tests/test_installer_*.py install from a tree the suite assembles itself, so

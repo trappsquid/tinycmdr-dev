@@ -14,6 +14,7 @@ so it must stay shape-only.
     python maintenance/leak-gate.py                 # the working tree (default)
     python maintenance/leak-gate.py --history       # every commit + every reachable blob
     python maintenance/leak-gate.py --range A..B    # what one push/release adds (CI, release.sh)
+    python maintenance/leak-gate.py --new-branch R # a new branch: R and everything not on a remote
     python maintenance/leak-gate.py --file <path>   # one published file outside the tree (the release notes)
     python maintenance/leak-gate.py --pre-push      # hook mode: the same check, fed by git
 
@@ -171,41 +172,58 @@ def scan_history() -> list[str]:
     return problems
 
 
-def scan_range(ranges: list[str]) -> list[str]:
+def _scan_objects(rev_args: list[str]) -> list[str]:
+    """Blobs and commit messages reachable from `rev_args`, with their path names.
+
+    `rev-list --objects` also lists commits and trees. `cat-file blob` on a tree yields
+    binary tree bytes and on a commit its raw object, so they were silently skipped;
+    filtering by object type is both honest and cheaper than decoding them. The path
+    map is passed to scan_blobs so a hit names the file, not just the blob id.
+    """
+    problems = []
+    seen: dict[str, list[str]] = {}
+    for line in git("rev-list", "--objects", *rev_args).stdout.split("\n"):
+        if not line.strip():
+            continue
+        sha, _, path = line.partition(" ")
+        seen.setdefault(sha, []).append(path or "(tree)")
+    blobs = [sha for sha in seen
+             if git("cat-file", "-t", sha).stdout.strip() == "blob"]
+    problems += scan_blobs(sorted(blobs), seen)
+    for line in git("log", "--format=%H%x09%s", *rev_args).stdout.split("\n"):
+        if not line.strip():
+            continue
+        sha, _, subject = line.partition("\t")
+        for h in hits(git("log", "-1", "--format=%B", sha).stdout):
+            problems.append(f"commit {sha[:8]} ({subject[:60]}): {h}")
+    return problems
+
+
+def scan_range(ranges: list[str], new_branches: list[str] | None = None) -> list[str]:
     """The gate over what a set of rev ranges ADDS: the tree, their blobs, their messages.
 
-    One implementation for the two callers that ask "is what I am about to publish clean?" -
-    the pre-push hook (ranges parsed from git's stdin) and `--range` (ranges named on the
-    command line, which is what CI and release.sh can supply). It deliberately does not say
-    anything about commits this range does not touch: that is what makes it usable on a repo
-    whose older history is already a closed, documented exposure.
+    One implementation for the callers that ask "is what I am about to publish clean?" -
+    the pre-push hook, `--range` (CI, release.sh) and `--new-branch` (a push whose
+    remote side is all zeros, where the only correct range is the branch's whole lineage
+    that is not already on a remote).
+
+    A bare rev means THAT COMMIT (`rev^!`), not everything it can reach - except a new
+    branch, which is named explicitly because the tip-only range is exactly how a secret
+    added in commit 1 and removed in commit 2 used to pass.
     """
     problems = scan_tree()
-    # A bare rev means THAT COMMIT (`rev^!`), not everything it can reach: a caller that
-    # wants a whole lineage says so with a range. Without this, "scan the tip" walked all of
-    # history, which on a repo with an older, closed exposure is both slow (measured 2m07s)
-    # and noisy, so nobody could arm it on the push path.
     ranges = [r if (".." in r or r.endswith("^!")) else r + "^!" for r in ranges]
-    shas: set[str] = set()
     for rng in ranges:
-        for line in git("rev-list", "--objects", rng).stdout.split("\n"):
-            if line.strip():
-                shas.add(line.split(" ")[0])
-    problems += scan_blobs(sorted(shas))
-    for rng in ranges:
-        for line in git("log", "--format=%H%x09%s", rng).stdout.split("\n"):
-            if not line.strip():
-                continue
-            sha, _, subject = line.partition("\t")
-            for h in hits(git("log", "-1", "--format=%B", sha).stdout):
-                problems.append(f"commit {sha[:8]} ({subject[:60]}): {h}")
+        problems += _scan_objects([rng])
+    for rev in (new_branches or []):
+        problems += _scan_objects([rev, "--not", "--remotes"])
     return problems
 
 
 def scan_pre_push() -> list[str]:
     """Hook mode: scan the commits (messages + blobs) this push would add."""
-    problems = []
     ranges = []
+    new_branches = []
     for line in sys.stdin.read().split("\n"):
         parts = line.split()
         if len(parts) != 4:
@@ -213,11 +231,13 @@ def scan_pre_push() -> list[str]:
         local, remote_sha = parts[1], parts[3]
         if local.count("0") == len(local):        # a deletion: nothing new to scan
             continue
-        ranges.append(remote_sha + ".." + local if remote_sha.count("0") != len(remote_sha)
-                      else local)
-    if not ranges:
+        if remote_sha.count("0") == len(remote_sha):
+            new_branches.append(local)
+        else:
+            ranges.append(remote_sha + ".." + local)
+    if not ranges and not new_branches:
         return scan_tree()
-    return scan_range(ranges)
+    return scan_range(ranges, new_branches)
 
 
 def main() -> int:
@@ -233,6 +253,12 @@ def main() -> int:
                   "refusing to report clean")
             return 2
         where = lambda: scan_range(ranges)                            # noqa: E731
+    elif mode == "--new-branch":
+        revs = [a for a in sys.argv[2:] if a.strip()]
+        if not revs:
+            print("leak-gate --new-branch needs a revision; refusing to report clean")
+            return 2
+        where = lambda: scan_range([], revs)                         # noqa: E731
     elif mode == "--file":
         files = [a for a in sys.argv[2:] if a.strip()]
         if not files:

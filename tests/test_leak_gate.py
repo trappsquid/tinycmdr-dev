@@ -294,6 +294,23 @@ def main():
               past.returncode == 0, (past.returncode, past.stdout[:160]))
         _run(["git", "reset", "-q", "--hard", "HEAD~1"], work)
 
+        # 5. a NEW branch: the remote has no tip to diff against, so the whole lineage
+        # not already on a remote must be scanned. A secret added in commit 1 and removed
+        # in commit 2 is in no tip tree; the old bare-local range scanned only the tip.
+        _run(["git", "checkout", "-q", "-b", "feature"], work)
+        (work / "SECRET.txt").write_text("token: BANANA-TOKEN-9\n", encoding="utf-8")
+        _run(["git", "add", "SECRET.txt"], work)
+        _run(["git", "commit", "-qm", "feature: add the token"], work)
+        (work / "SECRET.txt").unlink()
+        _run(["git", "add", "-A"], work)
+        _run(["git", "commit", "-qm", "feature: remove the token"], work)
+        newbad = _run(["git", "push", "-q", "origin", "feature"], work, rules_env)
+        check("a NEW branch is scanned across its whole lineage",
+              newbad.returncode != 0
+              and "BANANA-TOKEN-9" in (newbad.stdout + newbad.stderr),
+              (newbad.returncode, (newbad.stdout + newbad.stderr).strip()[:240]))
+        _run(["git", "checkout", "-q", "main"], work)
+
     # ---- a tree with no .git must NOT read as clean ----------------------------------
     # Every mode scans through git (`ls-files`, `rev-list`, `log`), so in an rsync export the
     # gate printed "clean (N patterns)" having read no file at all - the one outcome this
