@@ -5910,7 +5910,7 @@ _TOOL_TIERS = {
     # very tools its task needs; they read pages and indexes, they do not change
     # this machine.
     "fetch_url": "read", "web_search": "read",
-    "write_file": "write", "edit_file": "write", "create_tool": "write",
+    "write_file": "write", "edit_file": "write", "create_tool": "exec",
     "memory": "write", "experiment": "write", "render_ui": "read",
     "send_file": "write",
     "shell": "exec", "execute_code": "exec", "schedule": "exec",
@@ -5922,6 +5922,48 @@ _APPROVAL_TIER_SETS = {"auto": ("read", "write", "exec"),
                        "write": ("read", "write"),
                        "ask": ("read",)}
 TIER_RANK = {"read": 0, "write": 1, "exec": 2}
+
+
+def _approval_allows(tier):
+    """Does the configured approval_mode include this tier?
+
+    The dispatch gate uses the same table; a path-specific escalation (a write into
+    ./tools/ is a write that the harness will execute) needs to ask the same question.
+    An unknown mode reads as auto, exactly as resolve_approval does.
+    """
+    mode = str(CONFIG["agent"].get("approval_mode") or "auto").strip().lower()
+    if mode == "yolo":
+        mode = "auto"
+    return tier in _APPROVAL_TIER_SETS.get(mode, _APPROVAL_TIER_SETS["auto"])
+
+
+def _tools_dir_write_gate(path, ctx):
+    """A write into ./tools/ runs code, so it takes the exec tier.
+
+    create_tool is exec-tier as a TOOL; this is the same rule for write_file/edit_file,
+    which can otherwise drop tools/<name>.py and have tools_dir_verdict exec it in this
+    process. A write-only sub-agent never gets it: the ceiling says no commands, and
+    loading a file IS running code.
+    """
+    try:
+        parent = Path(path).expanduser().resolve(strict=False).parent
+        tools = Path(REGISTRY.tools_dir).resolve()
+    except (OSError, RuntimeError):
+        return None
+    if parent != tools:
+        return None
+    cap = str((ctx or {}).get("capabilities") or "full").strip().lower()
+    if cap in ("read", "write"):
+        return ("REFUSED (sub-agent capability %s): a file in ./tools/ is executed by "
+                "the loader, so writing it would run code this sub-agent may not run. "
+                "Report the tool you would write and why; the parent can create it."
+                % cap)
+    if _approval_allows("exec"):
+        return None
+    return endpoint_gate(
+        "write into ./tools/: %s" % Path(path).name,
+        "this file is executable Python the harness loads into its own process",
+        (ctx or {}).get("confirm_cb"))
 
 
 _DROPPABLE_API = {"process": ("spawn_probe", "promote_probe", "discard_probe",
@@ -12447,6 +12489,9 @@ def tool_edit_file(args, ctx):
     refusal = _surface_write_gate(path, "edit_file", ctx)
     if refusal:
         return refusal
+    refusal = _tools_dir_write_gate(path, ctx)
+    if refusal:
+        return refusal
     refusal = _protected_write_gate(path, "edit_file", ctx)
     if refusal:
         return refusal
@@ -13784,6 +13829,9 @@ def tool_write_file(args, ctx):
     if refusal:
         return refusal
     refusal = _surface_write_gate(path, "write_file", ctx)
+    if refusal:
+        return refusal
+    refusal = _tools_dir_write_gate(path, ctx)
     if refusal:
         return refusal
     refusal = _protected_write_gate(path, "write_file", ctx)
@@ -17096,6 +17144,9 @@ def tool_create_tool(args, ctx):
                 f"write. Pass the complete Python source in `code` (NAME, DESCRIPTION, "
                 f"SCHEMA, run(args, ctx)), or write a register()-style file or a "
                 f".tool.json manifest with write_file - shapes: tools/README.md.")
+    refusal = shell_guard(_code, ctx, subject="create_tool %s: " % name)
+    if refusal:
+        return refusal
     refusal = confirm_gate(args.get("code") or "",
                            "create_tool %s" % name, ctx)
     if refusal:

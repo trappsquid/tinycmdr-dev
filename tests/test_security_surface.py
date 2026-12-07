@@ -271,6 +271,38 @@ finally:
 if link is not None:
     link.unlink(missing_ok=True)
 
+# ---------------------------------------------------------- exec tier for ./tools/
+saved_mode = fb.CONFIG["agent"].get("approval_mode")
+tools_py = Path(fb.REGISTRY.tools_dir) / "gate_tier_probe.py"
+try:
+    fb.CONFIG["agent"]["approval_mode"] = "write"
+    asked = []
+    out = fb._tools_dir_write_gate(
+        str(tools_py), {"confirm_cb": lambda q: (asked.append(q), False)[1]})
+    check("a tools write asks the exec question in write mode",
+          bool(asked) and out and out.startswith("DECLINED"), out)
+    tools_py.unlink(missing_ok=True)
+    out = fb.tool_write_file({"path": str(tools_py), "content": "NAME = 'x'\n"},
+                             {"confirm_cb": lambda q: False})
+    check("...and the file does not land without the answer",
+          out.startswith("DECLINED") and not tools_py.exists(), out[:120])
+    out = fb._tools_dir_write_gate(str(tools_py), {"capabilities": "write"})
+    check("a write-only child may not write executable tools",
+          out.startswith("REFUSED"), out[:120])
+    fb.CONFIG["agent"]["approval_mode"] = "auto"
+    check("auto mode still allows a tool write",
+          fb._tools_dir_write_gate(str(tools_py), {}) is None)
+    fb.CONFIG["agent"]["approval_mode"] = "write"
+    check("an ordinary write is not the exec tier",
+          fb._tools_dir_write_gate(str(fb.BASE_DIR / "notes.txt"), {}) is None)
+    out = fb.resolve_approval("create_tool", {"name": "x", "code": "NAME = 'x'"},
+                              {"confirm_cb": lambda q: False})
+    check("create_tool is exec-tier under write mode",
+          out and out.startswith("DECLINED"), out)
+finally:
+    tools_py.unlink(missing_ok=True)
+    fb.CONFIG["agent"]["approval_mode"] = saved_mode
+
 # ---------------------------------------------------------- approval trust root and skills
 if fb._volume_folds_case(str(fb.BASE_DIR)):
     out = fb._surface_write_gate(str(fb.BASE_DIR / "CONFIRM-ALLOW.JSON"), "test", {})
