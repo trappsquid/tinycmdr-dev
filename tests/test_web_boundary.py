@@ -279,8 +279,43 @@ try:
     out, failed = fb._fetch_page_raw("https://decoy.example/redir", 4000)
     check("a redirect to a private host is blocked",
           failed and "BLOCKED" in out and "not allowed" in out, out[:200])
+
+    def _redir_unspecified(*a, **k):
+        return _Resp(b"", status=302, headers={"Location": "http://[::]/"})
+    fb.requests.get = _redir_unspecified
+    out, failed = fb._fetch_page_raw("https://decoy.example/redir", 4000)
+    check("a redirect to the unspecified IPv6 address is blocked",
+          failed and "BLOCKED" in out, out[:200])
 finally:
     fb.requests.get = saved_get
+
+# ------------------------------------------------------------------ SSRF spellings
+check("an octal IPv4 is a private destination",
+      fb._url_may_be_private("http://010.0.0.1:8790/"))
+check("a leading-zero shorthand is a private destination",
+      fb._url_may_be_private("http://0177.0.0.1/"))
+check("CGNAT is a private destination",
+      fb._url_may_be_private("http://100.64.0.1/"))
+check("the unspecified IPv6 address is private",
+      fb._url_may_be_private("http://[::]/"))
+check("a public numeric address is not private",
+      not fb._url_may_be_private("http://93.184.216.34/"))
+saved_gai = fb.socket.getaddrinfo
+try:
+    fb.socket.getaddrinfo = lambda host, port: [
+        (2, 1, 6, "", ("10.0.0.5", 0)),
+        (2, 1, 6, "", ("93.184.216.34", 0))]
+    check("a dual-record name is private when ANY answer is private",
+          fb._url_may_be_private("http://mixed.example/"))
+    fb.socket.getaddrinfo = lambda host, port: [
+        (2, 1, 6, "", ("93.184.216.34", 0))]
+    check("a name with only public answers is not private",
+          not fb._url_may_be_private("http://public.example/"))
+finally:
+    fb.socket.getaddrinfo = saved_gai
+out = fb._web_gate("fetch_url", {"url": "http://010.0.0.1:8790/"}, ctx)
+check("the fetch gate refuses an octal private address",
+      out.startswith("DECLINED"), out[:200])
 
 # ------------------------------------------------------------------ local file
 note = STAGE / "note.md"

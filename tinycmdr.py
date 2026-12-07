@@ -13074,6 +13074,72 @@ def _web_host(url):
         return ""
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _addr_may_be_private(addr):
+    """One resolved address, judged with the SSRF direction in mind (fail closed)."""
+    try:
+        ip = ipaddress.ip_address(str(addr).split("%", 1)[0])
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_unspecified or ip.is_reserved or ip.is_multicast
+                or ip in _CGNAT_NET)
+
+
+def _url_may_be_private(url):
+    """True when a URL may reach this machine, the LAN, CGNAT or a metadata address.
+
+    This is the SSRF classifier, deliberately separate from `_is_local_url`: that one
+    answers "is this endpoint on my LAN?" for cloud-egress blocking, where an unknown
+    answer is treated as remote. Reused for SSRF, the same answer was permissive, so a
+    leading-zero IPv4 (`010.0.0.1`, which macOS resolves as 10.0.0.1) and a dual-record
+    DNS name walked past the private-host gate.
+
+    Numeric spellings we do not understand are private: an attacker does not get to
+    choose which parser the client uses. A normal hostname is resolved once and EVERY
+    answer must be public; the request may resolve again later (rebinding), so the
+    connect path still needs pinning - this is the gate, not the whole defence.
+    """
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+    except ValueError:
+        return True
+    if parts.scheme.lower() not in ("http", "https"):
+        return True
+    host = (parts.hostname or "").strip("[]")
+    if not host:
+        return True
+    low = host.lower()
+    if low in ("localhost", "localhost.localdomain", "ip6-localhost",
+               "metadata.google.internal"):
+        return True
+    if low.endswith((".local", ".lan", ".internal", ".home", ".localhost",
+                     ".localdomain")):
+        return True
+    if ":" in host:
+        return _addr_may_be_private(host)
+    if re.fullmatch(r"[0-9.]+", host):
+        octets = host.split(".")
+        if len(octets) == 4 and all(o.isdigit() for o in octets):
+            if any(o.startswith("0") and o != "0" for o in octets):
+                return True
+            return _addr_may_be_private(host)
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:                                            # noqa: BLE001
+        # A name that does not resolve now cannot be reached by this request; the
+        # request itself will fail. Treating it as private would make every typo ask.
+        return False
+    if not infos:
+        return False
+    return any(_addr_may_be_private(str(info[4][0])) for info in infos)
+
+
 def _web_private_url(url):
     """A page-supplied destination that is this box or a private network.
 
@@ -13344,7 +13410,7 @@ def _web_destination_allowed(url, session_key=None):
         return False
     if host and _web_host_approved(host, session_key):
         return True
-    if _web_private_url(url):
+    if _url_may_be_private(url) or _web_private_url(url):
         return False
     try:
         if _is_local_url(url):
@@ -14409,7 +14475,7 @@ def _fetch_page_raw(url, max_chars, ctx=None):
                 break
             nxt = urllib.parse.urljoin(url, location.strip())
             resp.close()
-            if _is_local_url(nxt):
+            if _url_may_be_private(nxt) or _is_local_url(nxt):
                 try:
                     _next_host = (urllib.parse.urlsplit(nxt).hostname or "").strip("[]")
                 except ValueError:
