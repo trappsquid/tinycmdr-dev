@@ -90,6 +90,10 @@ def measure(n):
     try:
         run_scenario.stage_install(wd, 24000)
         fb = run_scenario.load(wd)
+        # What this suite measures is the DISCLOSING build: a growing tools/ must not
+        # grow the payload's schema block. Disclosure ships off since 2026-12-07, where
+        # the whole registry rides by design, so the gate pins the mode it measures.
+        fb.CONFIG["agent"]["tool_disclosure"] = True
         tools = Path(fb.TOOLS_DIR)
         for f in tools.glob("*.py"):
             f.unlink()                      # measure FROM zero custom tools
