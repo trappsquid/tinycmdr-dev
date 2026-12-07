@@ -17,6 +17,160 @@
   ],
   "items": [
     {
+      "id": "legacy-launcher-security",
+      "title": "legacy launchers lacked verification",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "ff013ce",
+        "expect": "untagged"
+      },
+      "detail": "legacy launchers now verify SHA-256 and release signatures before execution",
+      "gate": "tests/test_verbs.py and tests/test_installer_windows.py check installer verification"
+    },
+    {
+      "id": "web-token-storage",
+      "title": "web page stored access token in localStorage",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "ff527e9",
+        "expect": "untagged"
+      },
+      "detail": "login now uses HttpOnly cookies and avoids localStorage",
+      "gate": "tests/test_webui_page.py checks token storage"
+    },
+    {
+      "id": "a2a-token-leak",
+      "title": "a2a client leaked bearer tokens during agent card fetches",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "837d090",
+        "expect": "untagged"
+      },
+      "detail": "agent card fetches no longer include an Authorization header",
+      "gate": "tests/test_a2_surface.py and tests/test_legion.py check a2a surface"
+    },
+    {
+      "id": "log-filter-scrubbing",
+      "title": "log filter missed tokens in exception objects and tracebacks",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "e3f8d45",
+        "expect": "untagged"
+      },
+      "detail": "filter now scrubs exception arguments, messages, and stack text",
+      "gate": "tests/test_log_config_surface.py checks log scrubbing"
+    },
+    {
+      "id": "credential-guard-refinement",
+      "title": "credential guards blocked benign paths and missed path-separated private keys",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "f1145e6",
+        "expect": "untagged"
+      },
+      "detail": "guards now correctly handle benign paths and catch private keys",
+      "gate": "tests/test_security_surface.py checks security surface"
+    },
+    {
+      "id": "web-ledger-race",
+      "title": "concurrent web ledger saves caused data loss",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "ff3a412",
+        "expect": "untagged"
+      },
+      "detail": "a lock now serializes ledger saves",
+      "gate": "tests/test_web_boundary.py checks web boundary"
+    },
+    {
+      "id": "custom-tool-concurrency",
+      "title": "tool table operations caused dictionary size errors",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "78bb2d4",
+        "expect": "untagged"
+      },
+      "detail": "a reentrant lock and copy-on-iteration protect tool table access",
+      "gate": "tests/test_tool_load_surface.py checks tool loading"
+    },
+    {
+      "id": "command-guard-interpreter",
+      "title": "command guard missed files run via specific python versions or modules",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "22db01e",
+        "expect": "untagged"
+      },
+      "detail": "guard now resolves interpreter families and module paths",
+      "gate": "tests/test_guard_battery.py checks command guard"
+    },
+    {
+      "id": "window-band-caps",
+      "title": "window bands incorrectly shared cap settings across lanes",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "e9b7a04",
+        "expect": "untagged"
+      },
+      "detail": "caps now resolve to the specific request window",
+      "gate": "tests/test_eval_surface.py checks eval surface"
+    },
+    {
+      "id": "windows-updater-quoting",
+      "title": "windows updater failed on paths with spaces",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "eb6a57d",
+        "expect": "untagged"
+      },
+      "detail": "verifier now uses cmd /c for correct argument quoting",
+      "gate": "tests/test_update_script.py checks update script"
+    },
+    {
+      "id": "secret-masking-performance",
+      "title": "secret masking was slow due to redundant URL-encoding",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "05d4c98",
+        "expect": "untagged"
+      },
+      "detail": "masking now uses cached, deduplicated, longest-first spellings",
+      "gate": "tests/test_log_config_surface.py checks log masking"
+    },
+    {
+      "id": "stock-tool-manifest-validation",
+      "title": "stock-tool manifest was never validated against shipped bytes",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "c84328b",
+        "expect": "untagged"
+      },
+      "detail": "build and doctor now verify manifest integrity",
+      "gate": "tests/test_verbs.py checks verb integrity"
+    },
+    {
+      "id": "retired-search-provider-warnings",
+      "title": "config warned twice for retired search provider keys",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "4937687",
+        "expect": "untagged"
+      },
+      "detail": "both keys are now retired to allow a single warning",
+      "gate": "tests/test_fix_config.py checks config fix"
+    },
+    {
+      "id": "system-prompt-cleanup",
+      "title": "system prompt contained redundant incident asides",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "03d15c7",
+        "expect": "untagged"
+      },
+      "detail": "asides are removed from the static prompt",
+      "gate": "tests/test_authority_surface.py checks authority surface"
+    },
+    {
       "id": "static-config-key-table",
       "title": "config-key validation was re-implemented as a static table",
       "state": "shipped",

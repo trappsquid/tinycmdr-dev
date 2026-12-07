@@ -5,6 +5,26 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2026-12-07
+
+### Changed
+- **System prompt:** removed six measurement asides from the static system prompt rules (tests/test_authority_surface.py).
+
+### Fixed
+- **Legacy launchers:** added SHA-256 and SSH signature verification to tinycmdr and tinycmdr.cmd to prevent unverified code execution (tests/test_verbs.py, tests/test_installer_windows.py).
+- **Web UI token:** moved access token from localStorage to an HttpOnly cookie to prevent script access (tests/test_webui_page.py).
+- **A2A client:** removed bearer token from the agent-card.json fetch to prevent unnecessary authorization (tests/test_a2_surface.py, tests/test_legion.py).
+- **Log filter:** added scrubbing for exception arguments, exception messages, tracebacks, and stack text to prevent token leakage (tests/test_log_config_surface.py).
+- **Credential guards:** fixed false positives for benign paths and false negatives for private keys using path separators (tests/test_security_surface.py).
+- **Web ledger:** added a lock to serialize saves and prevent data loss from concurrent worker writes (tests/test_web_boundary.py).
+- **Custom-tool table:** added a reentrant lock and iteration over a copy to prevent dictionary size errors during tool operations (tests/test_tool_load_surface.py).
+- **Command guard:** improved interpreter family detection and module resolution to ensure all executed files are guarded (tests/test_guard_battery.py).
+- **Window bands:** fixed cap resolution to use the request's own window instead of the process config (tests/test_eval_surface.py).
+- **Windows updater:** fixed path quoting in the signature verifier to support directories with spaces (tests/test_update_script.py).
+- **Secret masking:** optimized secret URL-encoding via caching and deduplication to improve performance (tests/test_log_config_surface.py).
+- **Stock-tool manifest:** added manifest validation during build and doctor reporting to ensure manifest integrity (tests/test_verbs.py).
+- **Config warnings:** retired two search provider keys to eliminate redundant warnings (tests/test_fix_config.py).
+
 ## [1.2.1] - 2026-12-07
 
 ### Added
