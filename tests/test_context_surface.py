@@ -523,6 +523,42 @@ is small, otherwise at the idle flush when the cache is cold.
                   (removed, len(small)))
             check(A._drop_oldest_block(small, fb.MARK_COMPACT) is None,
                   "...and None when only the newest exchange is left")
+
+            def _tc(cid, name="read_file"):
+                return {"id": cid, "type": "function",
+                        "function": {"name": name, "arguments": "{}"}}
+
+            single = [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "ORDER"},
+                {"role": "assistant", "content": "", "tool_calls": [_tc("c1")]},
+                {"role": "tool", "tool_call_id": "c1", "content": "T1"},
+                {"role": "assistant", "content": "", "tool_calls": [_tc("c2")]},
+                {"role": "tool", "tool_call_id": "c2", "content": "T2"},
+            ]
+            removed = A._drop_oldest_block(single, fb.MARK_COMPACT)
+            check(isinstance(removed, int) and removed > 0,
+                  "a single-turn run drops an atomic step group", removed)
+            check(any(m.get("content") == "ORDER" for m in single),
+                  "the operator's order survives the single-turn cut", single)
+            check(not any(m.get("tool_call_id") == "c1" for m in single),
+                  "the oldest tool result went with its assistant call", single)
+
+            nudged = [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "ORDER"},
+                {"role": "assistant", "content": "", "tool_calls": [_tc("n1")]},
+                {"role": "tool", "tool_call_id": "n1", "content": "T1"},
+                {"role": "user", "content": "SYSTEM: a synthetic nudge"},
+                {"role": "assistant", "content": "", "tool_calls": [_tc("n2")]},
+                {"role": "tool", "tool_call_id": "n2", "content": "T2"},
+            ]
+            A._drop_oldest_block(nudged, fb.MARK_COMPACT)
+            check(any(m.get("content") == "ORDER" for m in nudged),
+                  "a synthetic nudge is not an exchange boundary", nudged)
+            check(any("synthetic nudge" in str(m.get("content"))
+                      for m in nudged),
+                  "the nudge stays too; only its preceding step is dropped", nudged)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 

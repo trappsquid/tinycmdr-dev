@@ -18316,6 +18316,15 @@ def _shell_has_side_effects(command):
     return False
 
 
+_SHELL_FIX_RX = re.compile(
+    r"(?i)\b(?:git\s+(?:checkout|reset|revert|switch|pull|merge|rebase)|"
+    r"systemctl\s+(?:restart|reload|start|stop|enable|disable)|"
+    r"launchctl\s+(?:load|unload|bootstrap|bootout|kickstart)|"
+    r"sed\s+-i|pip(?:3)?\s+install|npm\s+(?:install|ci)|"
+    r"apt(?:-get)?\s+(?:install|remove|purge)|brew\s+(?:install|upgrade|uninstall)|"
+    r"chmod\s|chown\s|\bmkdir\s|\brm\s|\bmv\s|\bcp\s|\btouch\s|\btee\s)")
+
+
 def _call_is_build_mutation(name, args):
     """Would this call change local state, for build-mode's read-only-until-planned rule?"""
     if name in MUTATING_TOOLS or name == "build_project":
@@ -25937,23 +25946,19 @@ class Agent:
 
     def _drop_oldest_block(self, messages, marker, key=None, reason="compact",
                            save=True):
-        """Delete the oldest whole exchange, leaving `marker` (plus what it covered) behind.
+        """Delete the oldest whole exchange (or the oldest step inside this turn).
 
-        Returns None when there is no whole exchange left to drop; otherwise the NET
-        tokens the cut removed (what was deleted minus the elision note's growth), so a
-        caller can keep a running total instead of re-serializing the conversation after
-        every pass. The marker
-        is REUSED, never re-inserted on every pass: the previous version cut at
-        `messages[1:first_user_message]`, so once the marker sat at index 1 the
-        next cut landed on the marker itself — delete it, re-insert it, repeat,
-        for ever. That hung the run (two tests never returned) and, in
-        `_force_shrink`, hung recovery from a server-side context overflow.
-        Cutting AFTER the marker guarantees progress: each pass deletes a real
-        exchange or gives up.
+        Returns None when there is nothing safe left to drop; otherwise the NET tokens
+        the cut removed. The marker is REUSED, never re-inserted on every pass, and a
+        cut always lands on an atomic assistant+tool group so no orphan tool message
+        is left behind.
 
-        The marker is matched by PREFIX, because it now carries the note from
-        `_elision_note`; on a later pass it is updated in place rather than
-        re-inserted, so the progress guarantee above is unchanged.
+        Two shapes, because a run can be one turn:
+          * an older operator message exists: drop from the marker to the NEXT operator
+            message. Synthetic `SYSTEM:` nudges and the marker are not boundaries.
+          * there is only the current operator message: drop one assistant step after
+            it, with its tool results. The current prompt and the newest exchange are
+            pinned.
         """
         if len(messages) < 4:
             return None
@@ -25963,43 +25968,71 @@ class Agent:
             start = 2                  # keep the marker already in place
         if start >= len(messages):
             return None
-        if messages[start].get("role") != "user":
-            start = next((i for i in range(start, len(messages))
-                          if messages[i].get("role") == "user"), None)
-            if start is None:
-                return None
-        cut = next((i for i in range(start + 1, len(messages))
-                    if messages[i].get("role") == "user"), None)
-        if cut is None:
-            return None               # only the newest exchange is left
-        dropped = messages[start:cut]
+
+        def _operator_at(i):
+            return _operator_user(messages[i]) if isinstance(messages[i], dict) else False
+
+        # The current operator prompt is the one thing a compaction must never evict.
+        current = next((i for i in range(len(messages) - 1, start - 1, -1)
+                        if _operator_at(i)), None)
+        if current is None:
+            return None
+
+        drop_start = drop_end = None
+        # 1) an older operator exchange: cut at the next operator message after start.
+        ops = [i for i in range(start, len(messages)) if _operator_at(i)]
+        if ops:
+            if ops[0] == start:
+                if len(ops) > 1:
+                    drop_start, drop_end = start, ops[1]
+            else:
+                drop_start, drop_end = start, ops[0]
+        # 2) single-turn (or the current turn only): drop one atomic step group.
+        if drop_start is None:
+            for i in range(start, len(messages) - 1):
+                m = messages[i]
+                if not isinstance(m, dict) or m.get("role") != "assistant":
+                    continue
+                end = i + 1
+                if m.get("tool_calls"):
+                    while end < len(messages) and isinstance(messages[end], dict) \
+                            and messages[end].get("role") == "tool":
+                        end += 1
+                # Never take the newest assistant/tool exchange: leave the model its
+                # immediately previous turn to continue from.
+                if end >= len(messages) - 1:
+                    return None
+                drop_start, drop_end = i, end
+                break
+        if drop_start is None or drop_end is None:
+            return None
+
+        dropped = messages[drop_start:drop_end]
+        if not dropped:
+            return None
         # The copy precedes the cut, and it is exactly this span: the transcript must not
-        # Duplicate what stays live. `save=False` is for a caller that
-        # cut a COPY for one request (_fit_payload): those blocks are not lost, and the
-        # real compaction that eventually evicts them writes them then.
+        # duplicate what stays live. `save=False` is for _fit_payload's per-request copy.
         if save:
             self._save_transcript(key, dropped, reason)
         dropped_tokens = sum(est_tokens(json.dumps(m)) for m in dropped)
-        # Remember WHICH calls lost their results: a later repeat of one of them is not the
-        # "nothing has changed" case the refusal is for (see _elided_note).
         for _m in dropped:
             for _tc in ((_m.get("tool_calls") or []) if isinstance(_m, dict) else []):
                 _fn = (_tc.get("function") or {})
                 if _fn.get("name"):
                     _remember_elided(key, _call_sig(_fn.get("name"),
                                                     _fn.get("arguments") or ""))
-        prev = str(messages[1].get("content") or "") if start != 1 else ""
-        del messages[start:cut]
+        _marker_at = (len(messages) > 1 and isinstance(messages[1], dict)
+                      and str(messages[1].get("content") or "").startswith(
+                          ELISION_MARKERS))
+        prev = str(messages[1].get("content") or "") if _marker_at else ""
+        del messages[drop_start:drop_end]
         note = self._elision_note(marker, dropped, prev, key)
-        if start == 1:
-            messages.insert(1, {"role": "user", "content": note})
-        else:
+        if _marker_at:
             messages[1]["content"] = note
+        else:
+            messages.insert(1, {"role": "user", "content": note})
         if save and key:
             self._sync_history_after_cut(key, dropped, note)
-        # The NET cost, not just what was deleted: the elision note re-inserted above
-        # rides every later request, and the callers keep a running total to avoid
-        # re-serializing the whole conversation on every pass (that was O(N^2)).
         return dropped_tokens - (est_tokens(note) - est_tokens(prev))
 
     def _sync_history_after_cut(self, key, dropped, note):
@@ -28684,14 +28717,20 @@ class Agent:
                                 _run.get("shell_mutations") or 0) + 1
                             _run["last_mutation_call"] = calls
                             _run["done_ok"] = None
-                            # A shell mutation is a write for the repeat guards too:
+                            # A FIX-shaped shell command invalidates a cached result:
                             # `git checkout`, `systemctl restart`, `pip install` and
-                            # `sed -i` used to leave the pre-fix result cached, so the
-                            # verify-after-fix retry was refused as "identical".
-                            with dedupe_lock:
-                                executed.clear()
-                            repeated.clear()
-                            _restated = 0
+                            # `sed -i` used to leave the pre-fix output cached, so the
+                            # verify-after-fix retry was refused as "identical". A plain
+                            # append/echo stays deduped - otherwise every mutating shell
+                            # command would defeat the loop guard.
+                            _cmd = str((args or {}).get("command")
+                                       or (args or {}).get("code") or "")
+                            if name in ("changes", "build_project") \
+                                    or _SHELL_FIX_RX.search(_cmd):
+                                with dedupe_lock:
+                                    executed.clear()
+                                repeated.clear()
+                                _restated = 0
                         log.info("[%s] %s(%s) -> %d chars",
                                  session_key, name,
                                  json.dumps(args)[:120], len(output))
@@ -28758,10 +28797,6 @@ class Agent:
                             _run["idle_turns"] = int(_run.get("idle_turns") or 0) + 1
                         else:
                             _run["idle_turns"] = 0
-                            # New tool results are progress even when the narration
-                            # opens the same way; the restate guard is about a run
-                            # that is standing still, not one that is working.
-                            _restated = 0
                         _idle_n = int(_run.get("idle_turns") or 0)
                         _iv = CONFIG["agent"].get("idle_turn_nudge")
                         _idle_after = 4 if _iv is None else max(0, int(_iv))
