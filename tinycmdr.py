@@ -17314,8 +17314,9 @@ def _annotate_evidence(answer, muts, calls):
     """Append the machine's own view of what the run did, or return unchanged."""
     notes = []
     claim = _unquoted(answer)
-    if calls == 0 and (_CHANGE_CLAIM_RE.search(claim)
-                       or _RESULT_CLAIM_RX.search(claim)):
+    if (calls == 0 and not _CLAIM_CALLOUT_RX.match(claim)
+            and (_CHANGE_CLAIM_RE.search(claim)
+                 or _RESULT_CLAIM_RX.search(claim))):
         notes.append("this report claims work or a measured value but the run "
                      "made no tool call at all — nothing here was checked "
                      "against the box")
@@ -20226,11 +20227,12 @@ CORE_TOOLS = {
     "search_files": {
         "fn": tool_search_files,
         "schema": _schema(
-                                                    "Search files by name glob and/or content regex under a "
-            "directory: pattern to locate, content to grep, or both.",
-            {"path": {"type": "string", "description": "Directory to search (default: bot dir)"},
-             "pattern": {"type": "string", "description": "Filename glob, e.g. '*.log'"},
-             "content": {"type": "string", "description": "Regex to match inside files"},
+                                                    "Search files by content regex and/or filename glob under a "
+            "directory. `pattern` is the content regex (a name glob also matches); "
+            "`content` optionally scopes the grep to files whose names match `pattern`.",
+            {"path": {"type": "string", "description": "Directory or file to search (default: bot dir)"},
+             "pattern": {"type": "string", "description": "Content regex; a filename glob also matches"},
+             "content": {"type": "string", "description": "Optional regex to match inside files"},
              "max_results": {"type": "integer"},
              "max_count_per_file": {"type": "integer",
                                     "description": "Matches shown per file (default 5)"}},
@@ -20294,9 +20296,8 @@ CORE_TOOLS = {
             "address or a JSON array of up to five. Use after a web "
             "search to read the best results. Addresses off this LAN need the "
             "operator's egress allowance, like search.",
-            {"url": {"type": "string",
-                     "description": "The URL, or a JSON array of up "
-                                    "to 5 URLs"},
+            {"url": {"type": ["string", "array"], "items": {"type": "string"},
+                     "description": "The URL, or an array of up to 5 URLs"},
              "max_chars": {"type": "integer"}},
             ["url"]),
     },
@@ -20313,7 +20314,7 @@ CORE_TOOLS = {
             "command the way the shell tool does, and ctx carries config, "
             "cancel_event (check it in anything long), send_file, report, "
             "ask_door, render_ui and the session key - tools/README.md is the "
-            "Set module-level "
+            "reference. Set module-level "
             "MUTATES = True if it changes local state. Handle errors; return "
             "clear text. tools/ also loads register()-style tool files and "
             "<name>.tool.json manifests (write those with write_file; the "
@@ -20337,7 +20338,7 @@ CORE_TOOLS = {
             {"action": {"type": "string",
                         "enum": ["set", "show", "doing", "done", "blocked", "drop",
                                  "note", "clear"]},
-             "steps": {"type": ["string", "array"],
+             "steps": {"type": ["string", "array"], "items": {"type": "string"},
                        "description": "set: the steps, one per line (or a list)"},
              "id": {"type": "integer", "description": "step id to update"},
              "note": {"type": "string",
@@ -20446,7 +20447,9 @@ CORE_TOOLS = {
         "schema": _schema(
             "Durable memory (OKF bundle, memory/): add, update, deprecate, forget, "
             "verify, read, search, list. Never store secrets.",
-            {"action": {"type": "string"},
+            {"action": {"type": "string",
+                        "enum": ["list", "read", "search", "add", "update",
+                                 "deprecate", "forget", "verify"]},
              "id": {"type": "string"},
              "title": {"type": "string"},
              "body": {"type": "string"},
@@ -23629,6 +23632,8 @@ _ABNORMAL_END_MARKERS = (
 # A report that follows real tool work is never touched. The cost of a false positive is
 # one model call; the cost of a miss is an invented measurement delivered as fact.
 _RESULT_CLAIM_MAX_CHARS = 1200
+_CLAIM_CALLOUT_RX = re.compile(
+    r"(?is)^\s*(?:NOTE|WARNING|SUMMARY|CAUTION|TIP|IMPORTANT):")
 _RESULT_CLAIM_RX = re.compile(
     # (a) a filled-in label dump - "FILES: 5 4", "READBACK: alphabeta", "EXIT: 1".
     #     ALL-CAPS is the tell: it is a form's field name, not a sentence.
@@ -23912,8 +23917,35 @@ def _log_turn_facts(session_key, step, calls_in_run, prompt_tok, peak_prompt,
 # These reach the harness as prose with zero structured calls, and the generic promise
 # nudge does not name the mistake, so the retry names it.
 _TEXT_CALL_RX = re.compile(
-    r"(?i)(`{3,}\s*(?:json|python|tool_code)|<tool_call>|</?tool_code>|"
-    r"default_api\s*[:(.\[]|call:\s*default_api)")
+    r"(?i)(<tool_call>|</?tool_code>|default_api\s*[:(.\[]|call:\s*default_api)")
+_TEXT_FENCE_RX = re.compile(r"```(?:json|python|tool_code)?\s*(.*?)```",
+                            re.S | re.I)
+
+
+def _looks_like_text_tool_call(text):
+    """A prose turn that wrote a TOOL CALL, not a code example.
+
+    The old test treated every ```json/```python fence as a tool call. A model asked
+    for a snippet was told three times that it "wrote a tool call as TEXT" and then
+    stamped "stopped short". A generic fence now has to carry a tool-call shape
+    (`"name"` plus `"arguments"`/`"args"`) to count.
+    """
+    body = str(text or "")
+    if _TEXT_CALL_RX.search(body):
+        return True
+    for m in _TEXT_FENCE_RX.finditer(body):
+        fenced = m.group(1).strip()
+        if not fenced or '"name"' not in fenced:
+            continue
+        if '"arguments"' not in fenced and '"args"' not in fenced:
+            continue
+        try:
+            parsed = json.loads(fenced)
+        except Exception:                                    # noqa: BLE001
+            return True
+        if isinstance(parsed, dict) and str(parsed.get("name") or "").strip():
+            return True
+    return False
 
 MARK_COMPACT = ("[earlier investigation context removed to fit context "
                 "window]")
@@ -27926,13 +27958,14 @@ class Agent:
                         # never fetched. No promise, no change claim - just measured
                         # values with nothing behind them (see _RESULT_CLAIM_RX).
                         _claimed = (not _promised and not _fragmented and calls == 0
+                                    and not _CLAIM_CALLOUT_RX.match(_promise)
                                     and bool(_RESULT_CLAIM_RX.search(_promise)))
                         # A call written as TEXT (a fence, tool_code, default_api:...)
                         # arrives as prose with zero structured calls: name the exact
                         # mistake once instead of letting the generic nudge cover it.
                         _textcall = (not _promised and not _fragmented and not _claimed
                                      and calls == 0
-                                     and bool(_TEXT_CALL_RX.search(_promise)))
+                                     and _looks_like_text_tool_call(_promise))
                         if (_no_call_used < _nudge_cap and calls == 0 and not spun
                                 and not _cut_pieces
                                 and len(_promise) <= (_INTENT_MAX_CHARS if _promised
@@ -28642,6 +28675,14 @@ class Agent:
                                 _run.get("shell_mutations") or 0) + 1
                             _run["last_mutation_call"] = calls
                             _run["done_ok"] = None
+                            # A shell mutation is a write for the repeat guards too:
+                            # `git checkout`, `systemctl restart`, `pip install` and
+                            # `sed -i` used to leave the pre-fix result cached, so the
+                            # verify-after-fix retry was refused as "identical".
+                            with dedupe_lock:
+                                executed.clear()
+                            repeated.clear()
+                            _restated = 0
                         log.info("[%s] %s(%s) -> %d chars",
                                  session_key, name,
                                  json.dumps(args)[:120], len(output))
@@ -28708,6 +28749,10 @@ class Agent:
                             _run["idle_turns"] = int(_run.get("idle_turns") or 0) + 1
                         else:
                             _run["idle_turns"] = 0
+                            # New tool results are progress even when the narration
+                            # opens the same way; the restate guard is about a run
+                            # that is standing still, not one that is working.
+                            _restated = 0
                         _idle_n = int(_run.get("idle_turns") or 0)
                         _iv = CONFIG["agent"].get("idle_turn_nudge")
                         _idle_after = 4 if _iv is None else max(0, int(_iv))
@@ -28873,7 +28918,7 @@ class Agent:
                         messages.append({"role": "user", "content": (
                             _wrap_line + " Do NOT "
                             "call any more tools. Answer with exactly these "
-                            "four lines, one per line, each starting with its "
+                            "five lines, one per line, each starting with its "
                             "label, a terse value after the label and "
                             "`unknown` where you genuinely do not know:\n"
                             "ROOT CAUSE: <why it was broken>\n"

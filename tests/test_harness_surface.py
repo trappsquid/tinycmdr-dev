@@ -74,12 +74,24 @@ produces on a real box.
             ctx = {"session_key": "extras"}
 
             # ---------------------------------------------------------- text tool calls
-            check(bool(fb._TEXT_CALL_RX.search('```json\n{"command": "ls"}\n```')),
-                  "a fenced json call is detected")
-            check(bool(fb._TEXT_CALL_RX.search("print(default_api.shell(command='ls'))")),
+            # The old test treated every fenced josn/python block as a call; a model
+            # asked for a snippet was then told three times it had written a call as
+            # text. A generic fence now has to carry a tool-call shape.
+            _looks = getattr(fb, "_looks_like_text_tool_call",
+                             lambda t: bool(fb._TEXT_CALL_RX.search(t)))
+            check(_looks('```json\n{"name": "shell", "arguments": {"command": "ls"}}\n```'),
+                  "a fenced tool-call object is detected")
+            check(_looks("print(default_api.shell(command='ls'))"),
                   "the default_api transcription is detected")
-            check(not fb._TEXT_CALL_RX.search("I will check the logs now."),
+            check(not _looks('```python\nprint("hello")\n```'),
+                  "a code example is not a tool call")
+            check(not _looks("I will check the logs now."),
                   "ordinary prose is not")
+            # A factual callout is not a fabricated measurement.
+            _note = "NOTE: the file is 3 lines"
+            check(fb._annotate_evidence(_note, [], 0) == _note,
+                  "a NOTE callout is not stamped as an unverified claim",
+                  fb._annotate_evidence(_note, [], 0)[-120:])
             check("# In this prompt: NEVER = do not" in fb.build_system_prompt()
                   or "NEVER = do not" in fb.build_system_prompt(),
                   "the prompt defines its own vocabulary")
