@@ -149,6 +149,40 @@ so an except around super().emit() would be dead code (A-2026-10-08-141).
                   and "--- Logging error ---" not in captured2.getvalue(),
                   captured2.getvalue()[:200])
 
+            # -- a secret inside an exception or a traceback ---------------------------
+            # The filter scrubbed str messages and str args only, so the two shapes that
+            # carry a URL into the file - an exception OBJECT as an argument, and the
+            # traceback logging formats from one - wrote a bot token to the log anyway
+            # (audit 2026-12-06, 2.8). The agent reads that file back.
+            secret = "bot-token-in-a-url-0123456789"
+            fb._SECRETS.add(secret)
+            sink = io.StringIO()
+            probe = logging.StreamHandler(sink)
+            probe.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+            probe.addFilter(fb._ScrubFilter())
+            scrub_log = logging.getLogger("tinycmdr-scrub-probe")
+            scrub_log.handlers = [probe]
+            scrub_log.propagate = False
+            scrub_log.setLevel(logging.DEBUG)
+            try:
+                try:
+                    raise RuntimeError("POST https://chat/api/v4/x?token=" + secret)
+                except RuntimeError as err:
+                    scrub_log.warning("a failed call: %s", err)     # exception ARG
+                    scrub_log.error(err)                            # exception as message
+                    scrub_log.exception("while sending")            # formatted traceback
+            finally:
+                scrub_log.handlers = []
+                fb._SECRETS.discard(secret)
+            got = sink.getvalue()
+            check("a secret inside an exception argument is scrubbed",
+                  secret not in got, got[:200])
+            check("...and inside a traceback the filter formats itself",
+                  "Traceback (most recent call last)" in got and secret not in got,
+                  got[-200:])
+            check("...in every one of the three shapes",
+                  got.count("«redacted»") == 3, got)
+
             # A short-lived door (a verb, a scheduled run, --once) exits with records still
             # in the queue, and the listener thread is a daemon: the interpreter used to
             # tear it down mid-write, so the tail never reached the file - measured

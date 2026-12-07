@@ -5456,21 +5456,52 @@ def scrub(text):
     return text
 
 
+def _scrub_arg(value):
+    """One log argument, scrubbed: a string or an exception, which is what a `%s` over a
+    failed request really formats. `log.warning("...: %s", e)` handed the exception
+    object straight to the formatter, so a requests error whose URL carried a bot token
+    reached tinycmdr.log with the token intact."""
+    if isinstance(value, str):
+        return scrub(value)
+    if isinstance(value, BaseException):
+        return scrub(str(value))
+    return value
+
+
 class _ScrubFilter(logging.Filter):
     """Keeps secrets out of the log file — the agent reads that file back, so a
-    leaked key there is one injected instruction away from the cloud."""
+    leaked key there is one injected instruction away from the cloud.
+
+    Four shapes reach a record and the filter scrubs all of them: the message, the
+    arguments (exceptions included), the formatted traceback (`exc_text`, whose last
+    line quotes the exception), and a stack's source text. Scrubbing only the two string
+    shapes let `log.error("...: %s", err)` and `log.exception(...)` write a token to the
+    log anyway (audit 2026-12-06, 2.8).
+    """
 
     def filter(self, record):
         try:
             if isinstance(record.msg, str):
                 record.msg = scrub(record.msg)
+            elif record.msg is not None and not record.args:
+                # getMessage() returns str(msg) when there is nothing to format into it
+                # (`log.error(exc)` with no args), so scrub that string now.
+                record.msg = scrub(str(record.msg))
             if record.args:
                 if isinstance(record.args, dict):
-                    record.args = {k: scrub(v) if isinstance(v, str) else v
+                    record.args = {k: _scrub_arg(v)
                                    for k, v in record.args.items()}
                 else:
-                    record.args = tuple(scrub(a) if isinstance(a, str) else a
-                                        for a in record.args)
+                    record.args = tuple(_scrub_arg(a) for a in record.args)
+            # Format the traceback HERE and cache it on the record: logging uses a set
+            # exc_text verbatim, so every handler prints the scrubbed text.
+            if record.exc_info and not record.exc_text:
+                record.exc_text = scrub(
+                    logging.Formatter().formatException(record.exc_info))
+            elif record.exc_text:
+                record.exc_text = scrub(record.exc_text)
+            if record.stack_info:
+                record.stack_info = scrub(record.stack_info)
         except Exception:
             pass
         return True
