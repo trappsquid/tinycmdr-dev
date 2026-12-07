@@ -9,7 +9,7 @@
     "had shipped in 1.0.37. Nothing was lying on purpose - the record was prose, and prose has no",
     "way to disagree with the repository. So every item here carries an anchor git can check.",
     "",
-    "state:  open | blocked | wish | shipped | closed",
+    "state:  open | blocked | wish | unreleased | shipped | closed",
     "anchor: {file: <path>}                      the work is a gap in this file",
     "        {commit: <sha>, expect: tagged}     must be reachable from a tag (it shipped)",
     "        {commit: <sha>, expect: untagged}   must be reachable from NO tag (it has not).\n                                           release.sh promotes these once its tag exists -\n                                           maintenance/ledger-tag.py, written after the 1.0.39\n                                           release commit went red on exactly this claim\n        {commit: <sha>}                    no claim at all: merged, not described as released",
@@ -1213,12 +1213,12 @@
     {
       "id": "small-model-eval",
       "title": "the 'built for weak local models' claim has no small-model measurement",
-      "state": "wish",
+      "state": "closed",
       "anchor": {
         "file": "tests/eval_tasks.py"
       },
-      "detail": "No eval arm has run against a small window or a small model - every number in the baseline came from a large budget against one endpoint. That is the differentiator the README advertises and the one claim without evidence behind it. Blocked on infrastructure, not code: no small model on a small window is served anywhere this box can reach, so the two arms cannot run yet.",
-      "gate": "two arms - same build, a small model on a small window, sampling pinned - scored against the graded set"
+      "detail": "Closed 2026-12-07: the arm measured a claim about a small model on a small window, and I no longer run or maintain for a sub-27B model, so there is nothing left to measure; the task set stays for a future comparison.",
+      "gate": "none - closed as a decision, no code changes"
     },
     {
       "id": "caps-from-window",
@@ -5166,6 +5166,105 @@
       },
       "detail": "The carry block sits before the current request, its size and index scale with the window, the memory index keeps every concept compactly, theme precedence is restored, and provider field refusals are remembered.",
       "gate": "tests/test_spill_state_surface.py, tests/test_memory_surface.py, tests/test_theme_surface.py, tests/test_envelope.py and tests/test_retry_surface.py grade the pieces."
+    },
+    {
+      "id": "config-lost-update",
+      "title": "config.json no longer loses an update",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "d6eb64d",
+        "expect": "untagged"
+      },
+      "detail": "I implemented snapshot reads and a config lock to prevent data loss during concurrent writes, verified by interleaving two doors in tests/test_verbs.py.",
+      "gate": "tests/test_verbs.py grades the two interleaved doors."
+    },
+    {
+      "id": "cloud-endpoint-slots",
+      "title": "cloud endpoints are sized, not serialized",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "4c68fda",
+        "expect": "untagged"
+      },
+      "detail": "I enabled parallel cloud execution by setting llm.cloud_slots and BATCH_MAX_WORKERS to 8, replacing a single-worker bottleneck, verified by tests/test_endpoint_surface.py.",
+      "gate": "tests/test_endpoint_surface.py grades the cloud width and the local fan-out."
+    },
+    {
+      "id": "cloud-stream-usage",
+      "title": "cloud streams carry their usage",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "4c68fda",
+        "expect": "untagged"
+      },
+      "detail": "I added stream_options.include_usage to all cloud calls to capture token and cache metrics, verified by tests/test_stream_surface.py.",
+      "gate": "tests/test_stream_surface.py grades the usage request on a cloud stream."
+    },
+    {
+      "id": "result-caps-window",
+      "title": "result caps follow the window",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "a9a7033",
+        "expect": "untagged"
+      },
+      "detail": "I increased the tool-result ceiling to 120,000 characters and adjusted sub-agent trimming, verified by tests/test_envelope.py and tests/test_agent_surface.py.",
+      "gate": "tests/test_envelope.py grades the ceiling and tests/test_agent_surface.py the sub-agent cap."
+    },
+    {
+      "id": "history-token-budget",
+      "title": "history ceiling is the token budget",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "32ae364",
+        "expect": "untagged"
+      },
+      "detail": "I increased the history limit from 20 to 100 exchanges to prevent unnecessary prefix cache invalidation, verified by tests/test_envelope.py.",
+      "gate": "tests/test_envelope.py grades the ceiling and the window scaling."
+    },
+    {
+      "id": "sub27b-defaults-reversed",
+      "title": "sub-27B defaults reversed",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "7dea580",
+        "expect": "untagged"
+      },
+      "detail": "Four local model defaults now ship reversed, though keys remain for local reconfiguration, with validation provided by tests/test_safety_surface.py, tests/test_instrument_surface.py, tests/test_route_surface.py, and tests/test_tool_load_surface.py.",
+      "gate": "tests/test_safety_surface.py, tests/test_instrument_surface.py, tests/test_route_surface.py and tests/test_tool_load_surface.py grade the levers."
+    },
+    {
+      "id": "prompt-cadence",
+      "title": "prompt cadence is conditional",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "411a571",
+        "expect": "untagged"
+      },
+      "detail": "Updated system prompt logic for narration and fact checking, with corresponding tests in tests/test_delegation.py, tests/test_tool_args_surface.py, and tests/test_tool_load_surface.py.",
+      "gate": "tests/test_delegation.py, tests/test_tool_args_surface.py and tests/test_tool_load_surface.py grade the wording."
+    },
+    {
+      "id": "edit-file-multi",
+      "title": "edit_file takes several edits",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "4340cb6",
+        "expect": "untagged"
+      },
+      "detail": "I implemented an edits array to apply multiple {old_string, new_string} changes to a single snapshot, verified by tests/test_harness_surface.py.",
+      "gate": "tests/test_harness_surface.py grades the batch, its refusal and the both-shapes refusal."
+    },
+    {
+      "id": "reasoning-thinking-shape",
+      "title": "reasoning takes a thinking switch",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "30d4ac0",
+        "expect": "untagged"
+      },
+      "detail": "I added the thinking shape to llm.reasoning_mode to support binary type switches for DeepSeek-class endpoints, verified by tests/test_protocol_surface.py.",
+      "gate": "tests/test_protocol_surface.py grades the enabled and disabled shapes."
     }
   ]
 }
