@@ -30772,13 +30772,8 @@ def _theme_parse(text):
     return out
 
 
-def resolve_theme_name():
-    """Which theme to use: --theme, then TINYCMDR_THEME, then config, then `roman-night`.
-
-    The designer's order (2026-10-03): a flag beats the environment, the environment beats
-    the config file, and the built-in name is the floor - so a box can be rethemed for one
-    run without editing anything, and a host that says nothing gets the brand palette.
-    """
+def _explicit_theme_name():
+    """--theme, then TINYCMDR_THEME, then config; "" when nobody chose one."""
     argv = sys.argv[1:]
     for i, arg in enumerate(argv):
         if arg == "--theme" and i + 1 < len(argv):
@@ -30790,9 +30785,17 @@ def resolve_theme_name():
         return env
     for holder in (CONFIG, CONFIG.get("agent") or {}):
         name = str((holder or {}).get("theme") or "").strip().lower()
-        if name:
+        if name and name != "roman-night":
+            # `roman-night` is the SHIPPED default, not a choice: letting it through
+            # here put it above the theme file's own `default`, which is the bug this
+            # function exists to fix.
             return name
-    return "roman-night"
+    return ""
+
+
+def resolve_theme_name():
+    """The theme name for display: an explicit choice, else the brand default."""
+    return _explicit_theme_name() or "roman-night"
 
 
 def theme_palette(path=None, palette=None, name=None):
@@ -30811,8 +30814,11 @@ def theme_palette(path=None, palette=None, name=None):
     except Exception as e:
         log.warning("theme: %s - using the built-in palette" % e)
         return base
-    # The file's own `default` is only consulted when nobody above it chose a name.
-    want = (name or (parsed.get("") or {}).get("default") or resolve_theme_name())
+    # Precedence: the caller's name, then --theme/env/config, then the file's own
+    # `default`, then the built-in. The previous order put the FILE DEFAULT above the
+    # flag and environment, so a stock theme.toml made --theme/TINYCMDR_THEME dead.
+    want = (name or _explicit_theme_name()
+            or (parsed.get("") or {}).get("default") or "roman-night")
     want = str(want).strip().lower()
     themes = {k.split(".", 1)[1]: v for k, v in parsed.items()
               if k.startswith("themes.") and "." not in k.split(".", 1)[1]}
