@@ -2973,13 +2973,35 @@ def mem_limit_num(key, default, per_window, floor):
     return max(int(floor), min(configured, window // int(per_window)))
 
 
-# The window band in force, and the caps that band overrode, so a later band can put
-# them back. See apply_window_profile.
-_WINDOW_PROFILE_APPLIED = {}
-# Two lanes can compute envelopes at the same moment on different endpoints: without this
-# lock their apply/restore pairs interleaved and CONFIG ended up with a band's value and
-# no record of what it replaced.
-_WINDOW_PROFILE_LOCK = threading.Lock()
+# The caps a WINDOW BAND may set. Each one's reader asks `_band_override` for the
+# REQUEST's own window, so a lane on a different endpoint reads its own band; a key
+# outside this set would only work by mutating CONFIG for the whole process, which is
+# the cross-talk this exists to end. A band is a budget statement - not a general
+# config override - and an unknown key is named once and ignored.
+_WINDOW_BAND_KEYS = frozenset({
+    "tool_carry", "tool_carry_chars",
+    "history_exchanges", "digest_lines",
+    "notes_max_chars", "memory_concept_max_chars", "memory_index_max_chars",
+    "skills_index_max_chars", "atlas_max_chars",
+    "tool_output_max_chars", "fetch_max_chars", "ui_payload_max_chars",
+})
+# The last band reported, only so the "band applies" line is not printed on every
+# envelope. No restore state: the band never touches CONFIG any more.
+_WINDOW_PROFILE_LAST = {"band": None}
+
+
+def _band_value(key, default):
+    """One band-capable value for THIS request's window, else the configured one.
+
+    The direct readers the mem_limit_* helpers do not cover (tool_carry's switch,
+    atlas_max_chars) go through here, so every cap a band may set is resolved the same
+    way: by the window the calling lane is building for.
+    """
+    window = _active_env()[0]
+    override = _band_override(key, window) if window > 0 else None
+    if override is not None:
+        return override
+    return CONFIG["agent"].get(key, default)
 
 
 def apply_window_profile(window):
@@ -2992,60 +3014,44 @@ def apply_window_profile(window):
     the SMALLEST band at least as large as the window wins, so a box serving 12288 takes
     the 16384 entry instead of falling through to nothing.
 
-    Only keys the harness already reads are accepted (the same rule as llm.profiles), and
-    whatever a band sets is undone when a later band takes over (a restart into a smaller
-    slot count), so only the last band applied is in force. Empty by default: the
-    window-scaled defaults in mem_limit_chars already shrink every cap on a small window;
-    this is the operator's way to override that per band, for a model the name cannot
-    describe.
+    The band is SELECTED here and READ per window by the cap helpers (`_band_override`,
+    `_band_value`), never written into CONFIG. It used to mutate CONFIG["agent"] and
+    restore it on the next band, which serialized two lanes but left whichever band was
+    applied last sizing BOTH lanes' caps - a small-window band on a big-window run, or
+    the reverse (audit 2026-12-06, 3.5b). Only the caps in `_WINDOW_BAND_KEYS` can be
+    banded; anything else is named in the log and ignored, because it would only work by
+    the process-wide mutation this replaces. Empty by default: the window-scaled defaults
+    in mem_limit_chars already shrink every cap on a small window.
     """
-    with _WINDOW_PROFILE_LOCK:
-        return _apply_window_profile(window)
-
-
-def _apply_window_profile(window):
-    """The body of apply_window_profile, under its lock."""
     bands = CONFIG["llm"].get("window_profiles")
-    state = _WINDOW_PROFILE_APPLIED
     chosen = None
-    if isinstance(bands, dict) and bands:
-        try:
-            want = int(window or 0)
-        except (TypeError, ValueError):
-            want = 0
-        if want > 0:
-            for key, over in bands.items():
-                try:
-                    band = int(str(key).strip())
-                except (TypeError, ValueError):
-                    continue
-                if (band >= want and isinstance(over, dict)
-                        and (chosen is None or band < chosen[0])):
-                    chosen = (band, str(key), over)
-    band = chosen[0] if chosen else None
-    if state.get("band") == band:
-        return state.get("applied") if chosen else None
-    # The band in force is not this one, or there is no band at all: put its values back
-    # FIRST, so removing the bands - or a restart into a window no band covers - leaves
-    # the CONFIGURED values, never the last band's overrides.
-    for k, v in (state.get("restore") or {}).items():
-        CONFIG.setdefault("agent", {})[k] = v
-    state.clear()
+    try:
+        want = int(window or 0)
+    except (TypeError, ValueError):
+        want = 0
+    if isinstance(bands, dict) and bands and want > 0:
+        for key, over in bands.items():
+            try:
+                band = int(str(key).strip())
+            except (TypeError, ValueError):
+                continue
+            if (band >= want and isinstance(over, dict)
+                    and (chosen is None or band < chosen[0])):
+                chosen = (band, str(key), over)
     if chosen is None:
+        _WINDOW_PROFILE_LAST["band"] = None
         return None
     band, name, over = chosen
-    restore, applied = {}, {}
-    for k, v in over.items():
-        if k in CONFIG.get("agent", {}):
-            restore[k] = CONFIG["agent"][k]
-            CONFIG["agent"][k] = v
-            applied[k] = v
-    state.update({"band": band, "restore": restore, "applied": applied})
-    if applied:
+    applied = {k: v for k, v in over.items() if k in _WINDOW_BAND_KEYS}
+    for k in sorted(set(over) - _WINDOW_BAND_KEYS):
+        log.warning("llm.window_profiles band %s sets %r, which is not a budget cap a "
+                    "band can set - ignored (see _WINDOW_BAND_KEYS)", name, k)
+    if _WINDOW_PROFILE_LAST.get("band") != band and applied:
         log.info("llm.window_profiles band %s applies to this %d-token window: %s",
-                 name, int(window or 0),
-                 ", ".join("%s=%s" % kv for kv in sorted(applied.items())))
+                 name, want, ", ".join("%s=%s" % kv for kv in sorted(applied.items())))
+    _WINDOW_PROFILE_LAST["band"] = band
     return {"profile": name, "applied": applied}
+
 
 
 # How long a detected endpoint window / context budget is trusted (seconds). It is
@@ -8069,7 +8075,7 @@ def render_atlas(cap=None):
     d = atlas()
     if not (d["host"] or d["layout"] or d["notes"]):
         return ""
-    limit = int(cap or CONFIG["agent"].get("atlas_max_chars") or 2000)
+    limit = int(cap or _band_value("atlas_max_chars", 2000) or 2000)
     # A known file that EXISTS but is missing from the parsed atlas is named here anyway.
     # Measured reason: the map below is written a fraction of a second AFTER the draft
     # atlas, so a fresh install's atlas can never advertise it, and an existing hand-edited
@@ -8206,7 +8212,7 @@ def ensure_atlas(path=None, force=False):
         purposes = ["%s  %s" % (n, why) for n, why in _ATLAS_KNOWN_FILES
                     if (root / n.rstrip("/")).exists()]
         extras = [e for e in entries if e.split("  ")[0].rstrip("/") not in known]
-        cap = int(CONFIG["agent"].get("atlas_max_chars") or 2000)
+        cap = int(_band_value("atlas_max_chars", 2000) or 2000)
         host = [
             "host: %s" % (socket.gethostname() or "unknown"),
             "os: %s %s (%s)" % (platform.system(), platform.release(), platform.machine()),
@@ -22450,7 +22456,7 @@ def _carry_stale(entry):
 def record_tool_result(ctx, name, args, out):
     """Keep a bounded copy of what a tool returned, for the next run of this session."""
     try:
-        if not CONFIG["agent"].get("tool_carry", True):
+        if not _band_value("tool_carry", True):
             return
         key = (ctx or {}).get("session_key")
         if not key or name in _CARRY_SKIP or not isinstance(out, str) or not out.strip():
@@ -22492,7 +22498,7 @@ def _carry_record_locked(key, name, args, out):
 
 def tool_carry_block(key):
     """The carried block for the run that is starting, or "" when there is nothing yet."""
-    if not key or not CONFIG["agent"].get("tool_carry", True):
+    if not key or not _band_value("tool_carry", True):
         return ""
     # Load rather than assume: a fresh process must render the same block the last one
     # would have, and a caller that never ran tool_carry_begin still gets the truth.
@@ -22549,7 +22555,7 @@ def tool_carry_begin(key):
     copy is older must not REWIND it: measured 8 -> 2 in one session, where "run 2"
     read as a fresh start to a model that had already run 8.
     """
-    if not key or not CONFIG["agent"].get("tool_carry", True):
+    if not key or not _band_value("tool_carry", True):
         return ""
     with _CARRY_LOCK:
         st = _carry_load(key)

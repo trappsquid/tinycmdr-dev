@@ -139,33 +139,70 @@ Five claims, each one a group here (review 2026-09-28, section 2):
             fb = run_scenario.load(workdir)
 
             # ---- 1. window bands -------------------------------------------------
+            # The band is resolved for the REQUEST's window and read by the cap helpers;
+            # it is never written into CONFIG. The old apply/restore pair serialized two
+            # lanes but left whichever band ran last sizing both (audit 2026-12-06, 3.5b).
             base_hist = fb.CONFIG["agent"]["history_exchanges"]
             check(at_window(fb, 16384)["window_profile"] is None,
                   "no window_profiles configured means nothing is applied")
 
             fb.CONFIG["llm"]["window_profiles"] = BANDS
-            fb._WINDOW_PROFILE_APPLIED.clear()
             env = at_window(fb, 12288)
             check((env["window_profile"] or {}).get("profile") == "16384",
                   "a 12288-token window takes the smallest band at least as large (16384)")
-            check(fb.CONFIG["agent"]["history_exchanges"] == 8, "and that band's caps apply")
-            check(fb.CONFIG["agent"]["digest_lines"] == 24, "  the kept-lines cap too")
-            check("not_a_real_key" not in fb.CONFIG["agent"],
-                  "  a key the harness does not read is dropped, as with llm.profiles")
+            check(fb._band_override("history_exchanges", 12288) == 8,
+                  "the band is read for that window")
+            check(fb._band_override("digest_lines", 12288) == 24,
+                  "  the kept-lines cap too")
+            check("not_a_real_key" not in (env["window_profile"] or {}).get("applied", {}),
+                  "  a key that is not a budget cap is not applied")
+            check(fb.CONFIG["agent"]["history_exchanges"] == base_hist,
+                  "and nothing is written into the process config")
 
             env = at_window(fb, 32768)
             check((env["window_profile"] or {}).get("profile") == "32768",
                   "a bigger window moves to its own band")
-            check(fb.CONFIG["agent"]["history_exchanges"] == 12, "  and its caps apply")
-
-            env = at_window(fb, 16384)
-            check(fb.CONFIG["agent"]["history_exchanges"] == 8,
-                  "coming back down restores the band, not a union of the two")
+            check(fb._band_override("history_exchanges", 32768) == 12, "  and its caps")
+            check(fb._band_override("history_exchanges", 16384) == 8,
+                  "a different window still resolves its own band (no restore needed)")
+            check(fb.CONFIG["agent"]["history_exchanges"] == base_hist,
+                  "...still without touching the process config")
 
             fb.CONFIG["llm"]["window_profiles"] = {}
-            at_window(fb, 16384)
+            check((at_window(fb, 16384)["window_profile"] or None) is None,
+                  "removing the bands applies nothing")
+            check(fb._band_override("history_exchanges", 16384) is None,
+                  "  and every window falls back to the configured cap")
             check(fb.CONFIG["agent"]["history_exchanges"] == base_hist,
-                  "  and the band's overrides are undone when the bands are removed")
+                  "  which was never overwritten in the first place")
+
+            # ---- 1a. two lanes, two windows, at the same moment -------------------
+            # The whole point: each lane reads ITS band. Pre-fix the last apply wrote
+            # CONFIG and the other lane read it (the band that fixes small models sized
+            # the big-window lane's caps too). The keys here are the ones read outside
+            # the mem_limit_* helpers - the ones that were still process-wide.
+            DUAL = {"8192": {"tool_carry": False, "atlas_max_chars": 1200},
+                    "32768": {"tool_carry": True, "atlas_max_chars": 6000}}
+            fb.CONFIG["llm"]["window_profiles"] = DUAL
+            fb.AGENT._envelope_cache = None
+            import threading as _threading
+            gate = _threading.Barrier(2)
+            seen = {}
+
+            def _lane(win):
+                at_window(fb, win)          # this thread's envelope and window marker
+                gate.wait()                  # both lanes have applied their band
+                seen[win] = (fb._band_value("tool_carry", True),
+                             int(fb._band_value("atlas_max_chars", 2000) or 0))
+
+            lanes = [_threading.Thread(target=_lane, args=(w,)) for w in (32768, 8192)]
+            for _t in lanes:
+                _t.start()
+            for _t in lanes:
+                _t.join()
+            check(seen.get(32768) == (True, 6000) and seen.get(8192) == (False, 1200),
+                  f"two lanes on different windows each read their own band ({seen})")
+            fb.CONFIG["llm"]["window_profiles"] = {}
 
             # ---- 1b. the window scalers, which are the floor under all of this ---
             fb.AGENT._envelope_cache = {"window": 8192}
