@@ -18247,7 +18247,8 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
                                source=sub_src,
                                cancel_event=ctx.get("cancel_event"),
                                system_prompt=build_system_prompt(
-                                   subagent=True, compact=AGENT._prompt_profile()),
+                                   subagent=True,
+                                   compact=AGENT._prompt_profile(probe=False)),
                                max_seconds=(cap or None),
                                capabilities=capabilities,
                                **_relay_callbacks(ctx, sub_src))
@@ -26141,7 +26142,7 @@ class Agent:
         self._window_at = now
         return value
 
-    def _prompt_profile(self):
+    def _prompt_profile(self, probe=True):
         """True when this box's endpoint gets the COMPACT static prompt.
 
         One decision, shared by the payload this run sends and the envelope that sizes
@@ -26149,7 +26150,15 @@ class Agent:
         is in the request (a mismatch would size the conversation against a block that
         is not there). A box with no detected window keeps the full profile - the
         assumed-window path is the status/banner case, not a small endpoint.
+
+        `probe=False` is for a path that must stay instant - a delegated child's prompt,
+        built before its cancel event is read: the answer comes from the window this
+        thread already has, and no metadata request is made. (The child's own _chat
+        asks for the envelope anyway, so nothing is lost.)
         """
+        win, _src = _active_env()
+        if win > 0 or not probe:
+            return bool(win and win <= COMPACT_PROMPT_WINDOW)
         try:
             window = int(self._endpoint_window() or 0)
         except Exception:                   # noqa: BLE001 - a metadata probe never breaks a run

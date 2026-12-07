@@ -100,6 +100,20 @@ def main():
               "the child still gets the hidden-name inventory",
               "the inventory line is gone")
 
+        # ---- a child prompt makes no metadata request -----------------------------
+        # The child's prompt is built BEFORE its cancel event is read. A probe there made a
+        # stopped child wait for the endpoint's connect timeout (Windows CI: 17.7s against a
+        # 5s check), so the profile comes from the window this thread already has.
+        _probes = []
+        _real_win = A._endpoint_window
+        A._endpoint_window = lambda *a, **k: (_probes.append(1), 0)[1]
+        try:
+            fb.build_system_prompt(subagent=True, compact=A._prompt_profile(probe=False))
+            _probed = bool(_probes)
+        finally:
+            A._endpoint_window = _real_win
+        check(not _probed, "a child prompt is built without a metadata request", _probes)
+
         # ---- the child's TOOL LIST follows the ceiling it was minted under -------
         # A read-only child received every core schema and had the command refused at
         # call time: a wasted turn, and a list that advertised what it may not do.
