@@ -16590,10 +16590,22 @@ def _mcp_open(name, ctx=None):
                 # above), and the window that answers the next call from memory has
                 # passed: this one is wedged. Reap the direct child and spawn fresh
                 # below instead of re-paying the handshake against a corpse for ever.
+                # A wedged server may ignore SIGTERM. Kill the tree, close the pipes
+                # and reap it before dropping the only reference, or the child stays
+                # alive with three open descriptors.
                 try:
-                    ent["proc"].terminate()
+                    _kill_tree(ent["proc"])
+                except Exception:                            # noqa: BLE001
+                    pass
+                for _pipe in (ent["proc"].stdin, ent["proc"].stdout,
+                              ent["proc"].stderr):
+                    try:
+                        _pipe.close()
+                    except Exception:                        # noqa: BLE001
+                        pass
+                try:
                     ent["proc"].wait(timeout=2)
-                except Exception:                                # noqa: BLE001
+                except Exception:                            # noqa: BLE001
                     pass
                 _MCP_PROCS.pop(name, None)
             else:
@@ -16612,16 +16624,22 @@ def _mcp_open(name, ctx=None):
             # (cp1252 on a Windows service), so one UTF-8 line from a server killed the
             # reader thread and every later call timed out against a live process; and
             # under pythonw a console child pops a visible window without the flag.
+            _mcp_kw = dict(hidden_proc_kwargs())
+            if os.name != "nt":
+                # _kill_tree uses killpg; without its own session a wedged MCP server
+                # shares the bot's process group and the kill would take the bot down.
+                _mcp_kw["start_new_session"] = True
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, bufsize=1,
                                     env=env, encoding="utf-8", errors="replace",
-                                    **hidden_proc_kwargs())
+                                    **_mcp_kw)
         except Exception as e:                                   # noqa: BLE001
             return None, "ERROR: could not start %r: %s" % (name, e)
         q = queue.Queue()
         ent = {"proc": proc, "q": q, "seq": 0, "modern": None, "tools": None,
                "err": [], "err_done": False, "parked": {},
-               "fail_until": 0.0, "fail_reason": "", "stdin_closed": False}
+               "fail_until": 0.0, "fail_reason": "", "stdin_closed": False,
+               "rpc_lock": threading.RLock()}
 
         def _pump(p=proc, q=q):
             try:
@@ -16659,7 +16677,18 @@ def _mcp_exit_reason(ent):
 
 
 def _mcp_rpc(ent, method, params, timeout, modern):
-    """(result, error) for one newline-delimited JSON-RPC round trip."""
+    """(result, error) for one JSON-RPC round trip, serialized per server.
+
+    Two tool calls can run in one ThreadPoolExecutor batch. They used to race
+    `ent["seq"] += 1` and interleave writes on `proc.stdin`, corrupting the frame;
+    the per-entry lock makes each request and its reply one transaction.
+    """
+    with ent["rpc_lock"]:
+        return _mcp_rpc_locked(ent, method, params, timeout, modern)
+
+
+def _mcp_rpc_locked(ent, method, params, timeout, modern):
+    """The body of _mcp_rpc, called with the server's rpc_lock held."""
     proc = ent["proc"]
     if proc.poll() is not None:
         return None, _mcp_exit_reason(ent)

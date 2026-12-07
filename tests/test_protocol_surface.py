@@ -867,6 +867,8 @@ for line in sys.stdin:
               "spill/" in long_out and "mcp result" in long_out, long_out[:200])
         ent = ON._MCP_PROCS["stub"]
         check("the stateless revision was detected", ent["modern"] is True, ent["modern"])
+        check("the server entry carries a per-server rpc lock",
+              hasattr(ent.get("rpc_lock"), "acquire"), sorted(ent))
         pid = ent["proc"].pid
         ON.tool_mcp({"action": "call", "server": "stub", "tool": "echo",
                      "arguments": {"text": "again"}}, {})
