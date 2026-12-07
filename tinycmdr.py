@@ -17983,7 +17983,7 @@ def _delete_custom_tool(args, ctx):
     if _src and Path(_src).exists():
         path = Path(_src)
     if path is None:
-        for _t, _v in REGISTRY.custom.items():
+        for _t, _v in _custom_tools_snapshot().items():
             _s = _v.get("source")
             if _s and Path(_s).name == f"{name}.py" and Path(_s).exists():
                 path = Path(_s)
@@ -18004,14 +18004,15 @@ def _delete_custom_tool(args, ctx):
     if not _inside:
         return (f"ERROR: refusing to delete {path} - it is outside tools/. Remove it by "
                 f"hand if that is really what you want.")
-    registered = sorted(t for t, v in REGISTRY.custom.items()
+    registered = sorted(t for t, v in _custom_tools_snapshot().items()
                         if v.get("source") and Path(v["source"]) == path)
     try:
         path.unlink()
     except OSError as e:
         return f"ERROR: could not delete tools/{path.name}: {e}"
-    for t in registered:
-        REGISTRY.custom.pop(t, None)
+    with _CUSTOM_LOCK:
+        for t in registered:
+            REGISTRY.custom.pop(t, None)
     return (f"OK: deleted tools/{path.name}"
             + (f", which registered the tool(s): {', '.join(registered)}. " if registered
                else ". ")
@@ -18090,16 +18091,17 @@ def tool_create_tool(args, ctx):
         # will call `name` and find nothing, so reject it and let the model fix
         # the mismatch. (Several tools in one file are fine - what matters is
         # that ONE of them answers to `name`.)
-        loaded_as = [t for t, v in REGISTRY.custom.items()
+        loaded_as = [t for t, v in _custom_tools_snapshot().items()
                      if v.get("source") == path]
-        for t in loaded_as:
-            REGISTRY.custom.pop(t, None)
+        with _CUSTOM_LOCK:
+            for t in loaded_as:
+                REGISTRY.custom.pop(t, None)
         path.unlink()
         return (f"ERROR: this tool registered as {loaded_as!r} and not as "
                 f"{name!r}. The name you pass to create_tool must be one of "
                 f"the tool names in the file, or the tool is unreachable. "
                 f"Fix and retry.")
-    extras = [t for t, v in REGISTRY.custom.items()
+    extras = [t for t, v in _custom_tools_snapshot().items()
               if v.get("source") == path and t != name]
     # It is callable AND now visible: a created tool used to be callable-by-name only, so
     # the run that had just built it still reached for python to check its own work
@@ -19785,7 +19787,7 @@ def tool_skill(args, ctx):
                    "as text; the tools it names do not. If a step above needs a tool that "
                    "is not in that list, this runbook was written for another build: say "
                    "so instead of hand-running its steps.]"
-                   % ", ".join(sorted(set(CORE_TOOLS) | set(REGISTRY.custom))))
+                   % ", ".join(sorted(set(CORE_TOOLS) | set(_custom_tools_snapshot()))))
         if match[0].get("hide"):
             surface += ("\n[HARNESS: operator-only runbook, opened because the operator "
                         "named it in this session's order.]")
@@ -21674,6 +21676,15 @@ def probe_tool(path):
             "schema": True}
 
 
+# The custom-tool table is read and written from more than one lane's thread: the
+# first `custom` read loads tools/, `create_tool` registers one, a delete unregisters
+# several, and listings/schema builds walk the table. One lock covers the walk against a
+# size change - "dictionary changed size during iteration" used to come out of a tool
+# call as a traceback (audit 2026-12-06, 3.5j). Reentrant: the loader itself reads the
+# table it holds the lock for.
+_CUSTOM_LOCK = threading.RLock()
+
+
 class ToolRegistry:
     """Core tools + whatever drops into ./tools/ (three shapes)."""
 
@@ -21691,7 +21702,13 @@ class ToolRegistry:
     @property
     def custom(self):
         if not self._tools_loaded:
-            self.load_all()
+            # ONE loader: two lanes reading the tool list at the same moment each ran
+            # the whole directory (and the second one walked the table the first was
+            # still writing). The lock makes first use load once, and a reader that
+            # arrives mid-load waits for a complete table.
+            with _CUSTOM_LOCK:
+                if not self._tools_loaded:
+                    self.load_all()
         return self._custom
 
     def _tool_files(self):
@@ -21782,6 +21799,14 @@ class ToolRegistry:
         return False, f"no tools/{name}.py or tools/{name}.tool.json to load"
 
     def _load_path(self, path):
+        # One lock across the reload: the old registration is dropped, the file is
+        # imported, and the new entries land - a reader never sees the table half-swapped,
+        # and a walk cannot meet a size change (audit 2026-12-06, 3.5j). Reentrant, so a
+        # tool file that itself reads the registry does not deadlock.
+        with _CUSTOM_LOCK:
+            return self._load_path_locked(path)
+
+    def _load_path_locked(self, path):
         # Drop anything this same file registered before: a tool's NAME can be
         # edited between reloads, and the old registration would otherwise stay
         # in the tool list (callable, but pointing at stale code).
@@ -21870,6 +21895,24 @@ _PROVENANCE_DONE = False   # ToolRegistry.note_provenance() runs once per proces
 
 
 REGISTRY = ToolRegistry(TOOLS_DIR)
+
+
+def _custom_tools_snapshot():
+    """A COPY of the custom-tool table, for iterating.
+
+    A drop-in registered at load time, `create_tool`, or another lane's delete can add
+    to or remove from REGISTRY.custom while a listing, a schema build or a delete walks
+    it. A dict that changes size mid-iteration raises "dictionary changed size during
+    iteration", so a tool call failed with a traceback instead of an answer (audit
+    2026-12-06, 3.5j). The copy is taken under the registry lock, so a writer waits for
+    it rather than racing the copy itself.
+    """
+    try:
+        with _CUSTOM_LOCK:
+            return dict(REGISTRY.custom or {})
+    except Exception:                                        # noqa: BLE001
+        return {}
+
 
 
 # Run state: the plan the harness holds, and the runway
@@ -22816,7 +22859,7 @@ def core_tool_names():
         # tool the payload did not carry. The gate is opt-in, so the schema rides only
         # the boxes that asked for it.
         names = names + ["submit_done"]
-    known = set(CORE_TOOLS) | set(REGISTRY.custom)
+    known = set(CORE_TOOLS) | set(_custom_tools_snapshot())
     return [n for n in names if n in known]
 
 
@@ -22833,7 +22876,7 @@ def pinned_core_tools_missing():
     pinned = [n for n in (CONFIG["agent"].get("core_tools") or []) if n]
     if not pinned:
         return []
-    known = set(CORE_TOOLS) | set(REGISTRY.custom)
+    known = set(CORE_TOOLS) | set(_custom_tools_snapshot())
     return [n for n in _DEFAULT_CORE if n not in pinned and n in known]
 
 
@@ -22908,7 +22951,7 @@ def revealed_tools(session_key):
 
 
 def visible_tool_names(session_key=None):
-    everything = set(CORE_TOOLS) | set(REGISTRY.custom)
+    everything = set(CORE_TOOLS) | set(_custom_tools_snapshot())
     if not disclosure_on():
         return everything
     return set(core_tool_names()) | revealed_tools(session_key)
@@ -22985,7 +23028,7 @@ def note_schema_transition(session_key, schemas):
 
 
 def hidden_tools(session_key=None):
-    return sorted((set(CORE_TOOLS) | set(REGISTRY.custom))
+    return sorted((set(CORE_TOOLS) | set(_custom_tools_snapshot()))
                   - visible_tool_names(session_key))
 
 
@@ -23208,7 +23251,7 @@ _CATEGORY_ANSWER_MAX = 24      # lines one category answer may carry; bounded li
 
 
 def _category_names(label):
-    everything = set(CORE_TOOLS) | set(REGISTRY.custom)
+    everything = set(CORE_TOOLS) | set(_custom_tools_snapshot())
     return sorted(n for n in everything if _tool_category(n) == label)
 
 
@@ -23221,7 +23264,7 @@ def _category_answer(cat, session_key):
     category with 40 tools renders like every other answer on this surface.
     """
     known = [label for label, _rx in _TOOL_BUCKETS] + [_TOOL_CATEGORY_OTHER]
-    known += sorted({_tool_category(n) for n in (set(CORE_TOOLS) | set(REGISTRY.custom))}
+    known += sorted({_tool_category(n) for n in (set(CORE_TOOLS) | set(_custom_tools_snapshot()))}
                     - set(known))
     want = str(cat or "").strip().lower()
     hit = (next((l for l in known if l.lower() == want), None)
@@ -23255,7 +23298,7 @@ def _tool_read_answer(name, session):
     name is the same intent as a query hit - and answers the miss with the closest names
     and the remaining surface rather than a bare "no".
     """
-    everything = set(CORE_TOOLS) | set(REGISTRY.custom)
+    everything = set(CORE_TOOLS) | set(_custom_tools_snapshot())
     hit = next((n for n in sorted(everything) if n == name), None)
     if hit is None:
         low = name.lower()
@@ -36570,7 +36613,7 @@ def web_inventory():
         log.warning("could not read the skill index for the panel: %s", e)
         skills = []
     try:
-        tools = sorted(REGISTRY.custom)
+        tools = sorted(_custom_tools_snapshot())
     except Exception:
         tools = []
     spill = {"files": 0, "bytes": 0}

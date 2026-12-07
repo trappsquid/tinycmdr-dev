@@ -297,6 +297,58 @@ in a temp tree, no network and no Mattermost connection.
             fb.TOOLS_DIR, fb.REGISTRY = saved_dir, saved_reg
 
 
+    def test_a_walk_of_the_tool_table_survives_a_registration():
+        """A listing walks REGISTRY.custom while another lane's create_tool can add to it.
+
+        A dict that changed size mid-walk raised "dictionary changed size during
+        iteration" out of a tool call - a traceback instead of an answer (audit
+        2026-12-06, 3.5j). Readers copy the table under the registry lock, so a
+        registration during a walk is a missed row at worst, and two lanes reaching the
+        lazy first load at once run it once.
+        """
+        import threading
+        saved_dir, saved_reg = fb.TOOLS_DIR, fb.REGISTRY
+        d = tool_files_dir("registry-walk")
+        fb.REGISTRY = type(saved_reg)(d)
+        try:
+            fb.REGISTRY.custom                      # the lazy first load
+            snapshot = fb._custom_tools_snapshot()
+            check("the listing is a copy, not the live table",
+                  snapshot is not fb.REGISTRY.custom)
+            with fb._CUSTOM_LOCK:
+                fb.REGISTRY._custom["zz_probe_snapshot"] = {"schema": {}, "source": ""}
+            check("...so a registration after it is not in the earlier copy",
+                  "zz_probe_snapshot" not in snapshot)
+            stop = threading.Event()
+
+            def churn():
+                n = 0
+                while not stop.is_set():
+                    k = "zz_churn_%d" % (n % 7)
+                    with fb._CUSTOM_LOCK:
+                        fb.REGISTRY._custom[k] = {"schema": {}, "source": ""}
+                        if n % 3 == 0:
+                            fb.REGISTRY._custom.pop(k, None)
+                    n += 1
+
+            th = threading.Thread(target=churn, daemon=True)
+            th.start()
+            err = ""
+            try:
+                for _ in range(300):
+                    len(fb._custom_tools_snapshot())
+                    fb.REGISTRY.custom_summary()
+                    fb.REGISTRY.openai_schemas()
+            except Exception as e:                                   # noqa: BLE001
+                err = "%s: %s" % (type(e).__name__, e)
+            finally:
+                stop.set()
+                th.join(2)
+            check("300 walks during a registration storm raise nothing", not err, err)
+        finally:
+            fb.TOOLS_DIR, fb.REGISTRY = saved_dir, saved_reg
+
+
     def test_registry_loads_all_three_shapes():
         d = tool_files_dir("all")
         shutil.copy(BASE / "tools" / "patch.py", d / "patch.py")
