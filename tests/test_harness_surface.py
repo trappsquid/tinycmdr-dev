@@ -521,6 +521,49 @@ produces on a real box.
             check(latin.read_bytes() == b"caf\xe9 grounds\nSECOND LINE\n",
                   "...and its non-UTF-8 bytes survive the round-trip", latin.read_bytes())
 
+            # ---- multi-edit: several replacements in ONE call (2026-12-07) ----------
+            # A frontier model emits five related edits to one file in one turn; the
+            # tool took one pair per call, so that cost five round-trips and five
+            # backups. The whole batch is applied to one snapshot and written once,
+            # and a failed anchor refuses ALL of it rather than half-landing.
+            multi = workdir / "multi.txt"
+            multi.write_text("one\ntwo\nthree\n", encoding="utf-8")
+
+            def edit_multi(**kw):
+                # A build without `edits` raises on the missing old_string; that must
+                # FAIL these checks, not kill the suite (falsification).
+                try:
+                    return fb.tool_edit_file(kw, dict(ctx))
+                except Exception as e:                            # noqa: BLE001
+                    return "RAISED %s: %s" % (type(e).__name__, e)
+
+            out = edit_multi(path=str(multi), edits=[
+                {"old_string": "one", "new_string": "ONE"},
+                {"old_string": "two", "new_string": "TWO"},
+                {"old_string": "three", "new_string": "THREE"}])
+            check(out.startswith("OK") and "replaced 3 occurrence(s)" in out,
+                  "three edits land in one call", out[:180])
+            check(multi.read_text(encoding="utf-8") == "ONE\nTWO\nTHREE\n",
+                  "...all three are on disk", multi.read_text(encoding="utf-8"))
+            multi.write_text("one\ntwo\n", encoding="utf-8")
+            out = edit_multi(path=str(multi), edits=[
+                {"old_string": "one", "new_string": "ONE"},
+                {"old_string": "missing", "new_string": "X"}])
+            check(out.startswith("ERROR") and "edit 2/2" in out
+                  and "No edit was written" in out,
+                  "a failed anchor refuses the WHOLE batch", out[:200])
+            check(multi.read_text(encoding="utf-8") == "one\ntwo\n",
+                  "...and nothing was written", multi.read_text(encoding="utf-8"))
+            out = edit_multi(path=str(multi), edits=[
+                {"old_string": "one", "new_string": "one"}])
+            check(out.startswith("ERROR") and "byte-identical" in out,
+                  "a byte-identical entry is refused, not reported OK", out[:200])
+            out = edit_multi(path=str(multi), old_string="one",
+                             new_string="ONE",
+                             edits=[{"old_string": "two", "new_string": "TWO"}])
+            check(out.startswith("ERROR") and "not both" in out,
+                  "edits and old_string together are refused", out[:180])
+
             # ---- A-2026-10-08-99: a PowerShell 5.1 `>` redirect is UTF-16
             # Decoded as UTF-8 with errors="replace" it read as NUL-interleaved text and
             # never matched a content search.

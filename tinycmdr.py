@@ -13207,6 +13207,72 @@ def _tool_path(raw):
     return Path(_win_long_path(p))
 
 
+def _edit_apply_one(lf_text, lf_old, lf_new, replace_all):
+    """Apply ONE replacement to the LF view of a file.
+
+    Returns (text, count, strategy, problem): `text` is the new LF document, `strategy`
+    is "exact" or the fuzzy window that matched, and `problem` is None or a
+    (kind, detail) pair - "notfound", "ambiguous" or "multiple". Split out of
+    tool_edit_file when one call could carry several edits (2026-12-07); the refusal
+    wording is the caller's, so a single edit reads exactly as it always did.
+    """
+    # ---- 1. exact, on the LF view (so a CRLF old_string from a read still matches)
+    count = lf_text.count(lf_old)
+    strategy = "exact"
+    if count == 0:
+        # ---- 2. line-window match, ignoring indentation and edge whitespace
+        lines = lf_text.split("\n")
+        idx, why = _edit_find_fuzzy(lines, lf_old.split("\n"))
+        if idx is None:
+            return lf_text, 0, strategy, ("notfound", why)
+        if why.startswith("ambiguous") and not replace_all:
+            return lf_text, 0, strategy, ("ambiguous", why)
+        old_lines = lf_old.split("\n")
+        new_lines = lf_new.split("\n") if lf_new else []
+        # A fuzzy match means the disk's indentation differs from the anchor's, and the
+        # new block belongs at the DISK's depth: spliced as typed, a 4-space block landed
+        # inside an 8-space method - a Python/YAML syntax error paid with a repair turn
+        # (A-2026-10-14-39).
+        if new_lines:
+            _disk_ind = _indent_of(lines[idx:idx + len(old_lines)])
+            _old_ind = _indent_of(old_lines)
+            if _disk_ind != _old_ind:
+                new_lines = [_reindent_line(_l, _old_ind, _disk_ind)
+                             for _l in new_lines]
+        lines = lines[:idx] + new_lines + lines[idx + len(old_lines):]
+        return "\n".join(lines), 1, why, None
+    if count > 1 and not replace_all:
+        return lf_text, count, strategy, ("multiple", count)
+    if lf_new == "" and not lf_old.endswith("\n"):
+        if "\n" not in lf_old:
+            pat = r"(?m)^[ \t]*" + re.escape(lf_old) + r"[ \t]*\n?"
+            whole = len(re.findall(pat, lf_text))
+            if whole and whole == count:
+                # The whole-line shape is right only when EVERY occurrence is a
+                # whole line. Taken with a substring occurrence elsewhere (a line
+                # `foobar = 1` beside a line `  foo`), it deleted the line and left
+                # the substring, while the reply still claimed every occurrence was
+                # replaced (A-2026-10-14-51).
+                cnt = 0 if replace_all else 1
+                new_lf = re.sub(pat, "", lf_text, count=cnt)
+            else:
+                new_lf = (lf_text.replace(lf_old, "") if replace_all
+                          else lf_text.replace(lf_old, "", 1))
+        else:
+            target = "\n" + lf_old + "\n"
+            wrapped = "\n" + lf_text + "\n"
+            if target in wrapped:
+                new_lf = (wrapped.replace(target, "\n")[1:-1] if replace_all
+                          else wrapped.replace(target, "\n", 1)[1:-1])
+            else:
+                new_lf = (lf_text.replace(lf_old, "") if replace_all
+                          else lf_text.replace(lf_old, "", 1))
+    else:
+        new_lf = (lf_text.replace(lf_old, lf_new) if replace_all
+                  else lf_text.replace(lf_old, lf_new, 1))
+    return new_lf, count, strategy, None
+
+
 @serialized_by_path
 def tool_edit_file(args, ctx):
     """Surgical string replacement in a file (the predecessor harness's patch equivalent).
@@ -13215,6 +13281,11 @@ def tool_edit_file(args, ctx):
     match that ignores per-line whitespace, then a clear refusal. The file's own newline
     convention is preserved, the write is atomic, and the result carries a diff so a wrong
     edit is visible at the moment it happens.
+
+    ONE edit or a LIST of them. `edits: [{old_string, new_string}, ...]` applies each
+    pair in order to the same snapshot and writes ONCE: five edits to one file cost one
+    turn and one backup instead of five, and a failed anchor refuses the whole call, so
+    no half-applied batch ever reaches the disk.
     """
     path = _tool_path(args["path"])
     if _secret_path(path):
@@ -13222,11 +13293,36 @@ def tool_edit_file(args, ctx):
                 "the operator sets them with the token/config doors." % path)
     if not path.exists():
         return f"ERROR: {path} does not exist"
-    refusal = confirm_gate(args.get("new_string") or "",
-                           "edit_file %s" % path, ctx)
+    edits = args.get("edits")
+    if edits is not None:
+        if not isinstance(edits, list) or not edits:
+            return ("ERROR: `edits` must be a non-empty list of {old_string, new_string} "
+                    "objects. For one edit give old_string/new_string instead.")
+        pairs = []
+        for i, entry in enumerate(edits):
+            if (not isinstance(entry, dict)
+                    or not isinstance(entry.get("old_string"), str)
+                    or not isinstance(entry.get("new_string"), str)):
+                return ("ERROR: edits[%d] needs `old_string` and `new_string` strings."
+                        % i)
+            pairs.append((entry["old_string"], entry["new_string"],
+                          bool(entry.get("replace_all"))))
+        if args.get("old_string") not in (None, ""):
+            return ("ERROR: give `edits` OR old_string/new_string, not both - the list "
+                    "already carries every replacement.")
+    else:
+        if (not isinstance(args.get("old_string"), str)
+                or not isinstance(args.get("new_string"), str)):
+            return ("ERROR: edit_file needs `old_string` and `new_string`, or an `edits` "
+                    "list of {old_string, new_string} objects.")
+        pairs = [(args["old_string"], args["new_string"],
+                  bool(args.get("replace_all")))]
+    joined_new = "\n".join(p[1] for p in pairs)
+    joined_old = "\n".join(p[0] for p in pairs)
+    refusal = confirm_gate(joined_new, "edit_file %s" % path, ctx)
     if refusal:
         return refusal
-    refusal = _script_write_gate(path, args.get("new_string") or "",
+    refusal = _script_write_gate(path, joined_new,
                                  "edit_file %s" % path, ctx)
     if refusal:
         return refusal
@@ -13255,85 +13351,47 @@ def tool_edit_file(args, ctx):
     # every line to CRLF and turn a one-line edit into a whole-file diff
     # (A-2026-10-14-54).
     nl = "\r\n" if text.count("\r\n") > text.count("\n") / 2 else "\n"
-    old, new = args["old_string"], args["new_string"]
-    replace_all = bool(args.get("replace_all"))
     lf_text = text.replace("\r\n", "\n")
-    lf_old = old.replace("\r\n", "\n")
-    lf_new = new.replace("\r\n", "\n")
     # What the model SAW vs what is on disk now: appended to every exit of this tool, so
     # "anchor wrong" and "file moved under you" stop reading the same.
     stale = _receipt_note(path, lf_text, ctx)
 
-    # ---- 1. exact, on the LF view (so a CRLF old_string from a read still matches)
-    count = lf_text.count(lf_old)
-    strategy = "exact"
-    if count == 0:
-        # ---- 2. line-window match, ignoring indentation and edge whitespace
-        lines = lf_text.split("\n")
-        idx, why = _edit_find_fuzzy(lines, lf_old.split("\n"))
-        if idx is None:
-            return (f"ERROR: old_string not found ({why}). Read the exact section with "
-                    f"read_file and copy it verbatim, or use a shorter unique anchor "
-                    f"with the lines around it." + stale)
-        if why.startswith("ambiguous") and not replace_all:
-            return (f"ERROR: {why} after whitespace normalisation. Include more "
-                    f"surrounding lines to make it unique, or set replace_all." + stale)
-        old_lines = lf_old.split("\n")
-        new_lines = lf_new.split("\n") if lf_new else []
-        # A fuzzy match means the disk's indentation differs from the anchor's, and the
-        # new block belongs at the DISK's depth: spliced as typed, a 4-space block landed
-        # inside an 8-space method - a Python/YAML syntax error paid with a repair turn
-        # (A-2026-10-14-39).
-        if new_lines:
-            _disk_ind = _indent_of(lines[idx:idx + len(old_lines)])
-            _old_ind = _indent_of(old_lines)
-            if _disk_ind != _old_ind:
-                new_lines = [_reindent_line(_l, _old_ind, _disk_ind)
-                             for _l in new_lines]
-        lines = lines[:idx] + new_lines + lines[idx + len(old_lines):]
-        new_lf = "\n".join(lines)
-        strategy = why
-        count = 1
-    else:
-        if count > 1 and not replace_all:
-            return (f"ERROR: old_string occurs {count} times. Include more "
-                    f"surrounding context to make it unique, or set replace_all." + stale)
-        if lf_new == "" and not lf_old.endswith("\n"):
-            if "\n" not in lf_old:
-                pat = r"(?m)^[ \t]*" + re.escape(lf_old) + r"[ \t]*\n?"
-                whole = len(re.findall(pat, lf_text))
-                if whole and whole == count:
-                    # The whole-line shape is right only when EVERY occurrence is a
-                    # whole line. Taken with a substring occurrence elsewhere (a line
-                    # `foobar = 1` beside a line `  foo`), it deleted the line and left
-                    # the substring, while the reply still claimed every occurrence was
-                    # replaced (A-2026-10-14-51).
-                    cnt = 0 if replace_all else 1
-                    new_lf = re.sub(pat, "", lf_text, count=cnt)
-                else:
-                    new_lf = (lf_text.replace(lf_old, "") if replace_all
-                              else lf_text.replace(lf_old, "", 1))
-            else:
-                target = "\n" + lf_old + "\n"
-                wrapped = "\n" + lf_text + "\n"
-                if target in wrapped:
-                    new_lf = (wrapped.replace(target, "\n")[1:-1] if replace_all
-                              else wrapped.replace(target, "\n", 1)[1:-1])
-                else:
-                    new_lf = (lf_text.replace(lf_old, "") if replace_all
-                              else lf_text.replace(lf_old, "", 1))
-        else:
-            new_lf = (lf_text.replace(lf_old, lf_new) if replace_all
-                      else lf_text.replace(lf_old, lf_new, 1))
-
-    # ---- 2b. a byte-identical apply is not a successful edit: refuse it with the
-    # distinction that matters (already on disk vs wrong anchor) instead of writing the
-    # same bytes back and reporting OK over an empty diff.
-    if new_lf == lf_text:
-        return _edit_noop_note(path, old, new, ctx) + stale
+    work, total, strategies = lf_text, 0, []
+    for i, (old, new, replace_all) in enumerate(pairs):
+        lf_old = old.replace("\r\n", "\n")
+        lf_new = new.replace("\r\n", "\n")
+        out, count, strategy, problem = _edit_apply_one(work, lf_old, lf_new,
+                                                        replace_all)
+        where = ("edit %d/%d: " % (i + 1, len(pairs))) if len(pairs) > 1 else ""
+        if problem:
+            kind, detail = problem
+            if kind == "notfound":
+                return (f"ERROR: {where}old_string not found ({detail}). Read the exact "
+                        f"section with read_file and copy it verbatim, or use a shorter "
+                        f"unique anchor with the lines around it."
+                        + (" No edit was written." if where else "") + stale)
+            if kind == "ambiguous":
+                return (f"ERROR: {where}{detail} after whitespace normalisation. Include "
+                        f"more surrounding lines to make it unique, or set replace_all."
+                        + (" No edit was written." if where else "") + stale)
+            return (f"ERROR: {where}old_string occurs {detail} times. Include more "
+                    f"surrounding context to make it unique, or set replace_all."
+                    + (" No edit was written." if where else "") + stale)
+        if out == work:
+            # A byte-identical apply is not a successful edit: refuse it with the
+            # distinction that matters (already on disk vs wrong anchor) instead of
+            # writing the same bytes back and reporting OK over an empty diff.
+            if where:
+                return (f"ERROR: {where}new_string is byte-identical to the text at the "
+                        f"anchor, so that entry changes nothing. No edit was written."
+                        + stale)
+            return _edit_noop_note(path, old, new, ctx) + stale
+        work = out
+        total += count if replace_all else 1
+        strategies.append(strategy)
 
     # ---- 3. write back atomically, in the file's own newline convention
-    out = new_lf.replace("\n", nl) if nl != "\n" else new_lf
+    out = work.replace("\n", nl) if nl != "\n" else work
     backup = path.with_suffix(path.suffix + ".bak")
     try:
         backup = _keep_backup(path, raw_bytes)
@@ -13350,17 +13408,17 @@ def tool_edit_file(args, ctx):
     # Recorded only after the bytes landed: a failed write is not a change.
     _changes_capture(path, "edit_file", ctx, raw_bytes, existed=True)
     _edit_noop_clear(path, ctx)
-    _receipt_record(path, new_lf, ctx)
-    diff = _edit_diff(lf_text, new_lf, path)
+    _receipt_record(path, work, ctx)
+    diff = _edit_diff(lf_text, work, path)
     _v = verify_note(path)
     if "verify FAILED" in _v:
         # Localize the breakage: the region around the reported line, plus the SAME
         # region from the pre-image (the .bak already holds it): showing the model what
         # it just broke instead of sending it back to re-read.
         _v += _verify_region_note(path, raw_bytes, _v)
-    return (f"OK: replaced {count if replace_all else 1} occurrence(s) in {path} "
-            f"[strategy: {strategy}] (backup: {backup.name})\n--- diff ---\n{diff}"
-            + _v + stale)
+    return (f"OK: replaced {total} occurrence(s) in {path} "
+            f"[strategy: {', '.join(strategies)}] (backup: {backup.name})\n"
+            f"--- diff ---\n{diff}" + _v + stale)
 
 
 def tool_search_files(args, ctx):
@@ -21065,14 +21123,24 @@ CORE_TOOLS = {
     "edit_file": {
         "fn": tool_edit_file,
         "schema": _schema(
-                                                    "Edit a file by replacing an exact string; prefer this over "
-            "write_file. old_string must match exactly (read the section "
-            "first). A .bak backup is automatic.",
+                                                    "Edit a file by replacing exact strings; prefer this over "
+            "write_file. old_string must match exactly (read the section first). "
+            "Give `edits` to apply several edits in ONE call, or one "
+            "old_string/new_string pair. A .bak backup is automatic.",
             {"path": {"type": "string"},
-             "old_string": {"type": "string"},
-             "new_string": {"type": "string"},
-             "replace_all": {"type": "boolean"}},
-            ["path", "old_string", "new_string"]),
+             "old_string": {"type": "string", "description": "The exact text to replace (one edit)"},
+             "new_string": {"type": "string", "description": "What replaces it"},
+             "replace_all": {"type": "boolean"},
+             "edits": {"type": "array",
+                       "description": "Several edits in one call, applied in order; "
+                                      "each is {old_string, new_string, replace_all?}. "
+                                      "Give this or old_string/new_string.",
+                       "items": {"type": "object",
+                                 "properties": {"old_string": {"type": "string"},
+                                                "new_string": {"type": "string"},
+                                                "replace_all": {"type": "boolean"}},
+                                 "required": ["old_string", "new_string"]}}},
+            ["path"]),
     },
     "search_files": {
         "fn": tool_search_files,
