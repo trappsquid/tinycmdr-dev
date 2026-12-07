@@ -28584,6 +28584,7 @@ class Agent:
                                      session_key, endpoint_slots(self.llm_url) or "?",
                                      _workers, len(tool_calls))
                         ex = ThreadPoolExecutor(max_workers=_workers)
+                        _batch_timed_out = False
                         try:
                             futures = [ex.submit(work, i, tc,
                                                  ctx_override=_batch_ctx)
@@ -28591,24 +28592,29 @@ class Agent:
                             try:
                                 for _fut in as_completed(futures, timeout=_batch_timeout):
                                     _fut.result()
-                            except Exception as e:
+                            except TimeoutError:
+                                _batch_timed_out = True
                                 _left = [i for i, fut in enumerate(futures)
                                          if not fut.done()]
-                                if _left:
-                                    _batch_cancel.set()
-                                    log.warning(
-                                        "[%s] tool batch timed out after %.0fs; %d of %d "
-                                        "call(s) never returned (%s) - answering them as "
-                                        "failures", session_key, _batch_timeout,
-                                        len(_left), len(futures),
-                                        ", ".join(str(tool_calls[i].get("function", {})
-                                                      .get("name")) for i in _left))
-                                else:
-                                    log.debug("a tool future raised: %s", e)
+                                _batch_cancel.set()
+                                log.warning(
+                                    "[%s] tool batch timed out after %.0fs; %d of %d "
+                                    "call(s) never returned (%s) - answering them as "
+                                    "failures", session_key, _batch_timeout,
+                                    len(_left), len(futures),
+                                    ", ".join(str(tool_calls[i].get("function", {})
+                                                  .get("name")) for i in _left))
+                            except Exception as e:
+                                # One tool raised; that is not a reason to cancel the
+                                # sibling calls that are still working. Its own result
+                                # slot stays None and is answered as a failed call below.
+                                log.warning("[%s] a tool future raised; the rest of the "
+                                            "batch keeps running: %s", session_key, e)
                         finally:
                             # Never join the batch: one hung tool must not hold the run, and a
-                            # non-daemon worker would hold process exit too.
-                            ex.shutdown(wait=False, cancel_futures=True)
+                            # non-daemon worker would hold process exit too. Only a real
+                            # timeout cancels healthy siblings.
+                            ex.shutdown(wait=False, cancel_futures=_batch_timed_out)
                     else:
                         work(0, tool_calls[0])
                     nudges = []
