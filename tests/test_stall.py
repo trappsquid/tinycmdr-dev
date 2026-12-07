@@ -4444,6 +4444,36 @@ def test_a_write_clears_the_restatement_count():
           f"model calls: {calls}")
 
 
+def test_a_successful_read_stretch_clears_the_restatement_count():
+    """A read-only run that is LEARNING something is not a stuck status.
+
+    The guard reset only on a mutation, so six successful `echo` reads under one
+    unchanged narration tripped a stop of 3 - the measured stuck run was failing every
+    call while it restated, and a failure still counts. Each successful, non-duplicate
+    result clears the count.
+    """
+    status = "Checking the download queue on this box"
+    scripted = []
+    for i in range(6):
+        scripted.append({"role": "assistant", "content": f"{status} (still 3 in it)",
+                         "tool_calls": [{"id": f"e{i}", "function": {
+                             "name": "shell",
+                             "arguments": json.dumps(
+                                 {"command": f"echo queue-probe-{i}"})}}]})
+    scripted.append({"role": "assistant",
+                     "content": "Done: the queue holds three, nothing else to do."})
+    fb.CONFIG["agent"]["restate_nudge_after"] = 2
+    fb.CONFIG["agent"]["restate_stop_after"] = 3
+    fb.CONFIG["agent"]["max_steps"] = 60
+    fb.CONFIG["agent"]["max_minutes"] = 20
+    out, calls, payloads = _scripted_run(scripted)
+    check("read-only progress: no restatement stop", "Stopped a loop" not in out, out[:300])
+    check("read-only progress: the run ends with its own answer",
+          "the queue holds three" in out, out[:200])
+    check("read-only progress: every scripted turn was used", calls == 7,
+          f"model calls: {calls}")
+
+
 def test_the_restatement_nudge_is_queued_with_the_batch():
     """Source shape, because the failure it prevents is a 400 from a strict
     provider: a user message landing between the tool results of a batched turn.

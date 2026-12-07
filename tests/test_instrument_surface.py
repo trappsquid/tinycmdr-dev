@@ -444,6 +444,22 @@ in behaviour is a change in the regexes, not in the mood of a model.
             check("[HARNESS: digested `process list` output" in p, "a process list is recognised")
             check("line(s) omitted" in p, "a process list is head/tail trimmed")
 
+            # What a digest drops is on disk, not gone: a git diff/show or a grep
+            # result used to be cut with only "re-run it with raw=true" as recovery,
+            # and a re-run against a changed tree is not the same text.
+            GIT = "exit_code=0\n" + "\n".join(
+                "+ line %03d of the diff" % i for i in range(200))
+            g2 = fb.digest_output("shell", {"command": "git diff"}, GIT,
+                                  session="digest-spill")
+            check("spill/" in g2 and "raw=true" in g2,
+                  "a digested git diff names the spilled full output")
+            _rel = next((tok for tok in g2.replace("`", " ").split()
+                         if tok.startswith("spill/")), "")
+            _full = ((Path(fb.BASE_DIR) / _rel).read_text(encoding="utf-8")
+                     if _rel else "")
+            check("line 000" in _full and "line 199" in _full,
+                  "...and the spill holds every line the digest dropped")
+
             # A read_file is NOT digested, whatever the file is called. The subject used to be the
             # PATH, so a document was shaped by its FILENAME: measured 2026-09-29 by probing the
             # shape list, `.txt` chapters of a rewrite came back as "log file" (gutted to their

@@ -7281,13 +7281,18 @@ def _digest_subject(name, args):
     return ""
 
 
-def digest_output(name, args, text):
+def digest_output(name, args, text, session=None):
     """Render a known command shape down to its signal.
 
     Called by the tool itself, BEFORE the output cap, so the selection sees the
     whole result rather than what survived the scissors. Returns the text unchanged
     when there is nothing to gain (small output, unknown shape, or raw=true), which
     keeps the feature inert on ordinary results.
+
+    What the selection drops is WRITTEN TO SPILL first, so a `git diff`, `git show` or
+    a grep result is never lossy: the header names the full file, and raw=true is the
+    second route rather than the only one. (A re-run is not free, and a diff against a
+    tree that moved since is not the same text.)
     """
     if not CONFIG["agent"].get("digest_enabled", True) or not isinstance(text, str):
         return text
@@ -7305,9 +7310,33 @@ def digest_output(name, args, text):
     kept, rule = _digest_lines(lines, mode, keep)
     if len(kept) >= len(lines):
         return text
+    recovery = "Re-run the same command with raw=true for the full output."
+    if CONFIG["agent"].get("spill_output", True):
+        try:
+            max_bytes = int(CONFIG["agent"].get("spill_max_bytes") or 8 * 1024 * 1024)
+            encoded = text.encode("utf-8", "replace")
+            # Over the spill cap, leave the text whole: cap_output spills it with its
+            # own bounded head/tail and the same pointer, and a second capped copy here
+            # would be a second, worse record of the same bytes.
+            if len(encoded) <= max_bytes:
+                safe = scrub(text)
+                digest = hashlib.sha1(encoded).hexdigest()[:16]
+                path = _spill_dir() / f"{digest}.txt"
+                if not path.exists() or path.stat().st_size != len(
+                        safe.encode("utf-8", "replace")):
+                    atomic_write_text(path, safe)
+                _spill_rotate(int(CONFIG["agent"].get("spill_keep") or 50))
+                rel = f"spill/{path.name}"
+                _spill_record(name, rel, safe, session)
+                recovery = ("The FULL output was written to %s - read it with "
+                            "`read_file {\"path\": \"%s\", \"offset\": N, "
+                            "\"limit\": M}` or search it with search_files; do NOT "
+                            "re-run the command to see the middle (raw=true also "
+                            "returns it whole)." % (rel, rel))
+        except Exception as e:                                # noqa: BLE001
+            log.warning("digest spill failed (%s) - naming raw=true instead", e)
     head = (f"[HARNESS: digested `{label}` output — {len(lines)} lines / "
-            f"{len(text)} chars -> {len(kept)} lines. Rule: {rule}. "
-            f"Re-run the same command with raw=true for the full output.]")
+            f"{len(text)} chars -> {len(kept)} lines. Rule: {rule}. {recovery}]")
     out = head + "\n" + "\n".join(kept)
     return out if len(out) < len(text) else text
 
@@ -10786,7 +10815,8 @@ def _autobg_timeout_answer(child, state, command, ctx, discard, limit):
         body = bytes(state["buf"]).decode("utf-8", "replace")
     discard(state)
     body = re.sub(r"\n?__EXIT__-?\d+\s*$", "", body).strip()
-    body = digest_output("shell", {"command": command}, body)
+    body = digest_output("shell", {"command": command}, body,
+                              session=(ctx or {}).get("session_key"))
     body = body + verify_shell_writes(command)
     body = cap_output("shell", body, "command output",
                       session=(ctx or {}).get("session_key"))
@@ -10881,7 +10911,8 @@ def _shell_autobg(command, ctx, threshold, limit=None):
             body = re.sub(r"\n?__EXIT__-?\d+\s*$", "", body).strip()
             # Same shape as the blocking path, so nothing downstream can tell: digest,
             # then verify verdicts, then the cap, then the same warnings/hints.
-            body = digest_output("shell", {"command": command}, body)
+            body = digest_output("shell", {"command": command}, body,
+                                 session=(ctx or {}).get("session_key"))
             body = body + verify_shell_writes(command)
             body = cap_output("shell", body, "command output",
                               session=(ctx or {}).get("session_key"))
@@ -11031,7 +11062,8 @@ def tool_shell(args, ctx):
         out = out.strip() or "(no output)"
         # Digest first, then append verdicts, so a verdict can never be filtered out by
         # the digest's own signal selection.
-        out = digest_output("shell", args, out)
+        out = digest_output("shell", args, out,
+                            session=(ctx or {}).get("session_key"))
         out = out + verify_shell_writes(command)
         out = cap_output("shell", out, "command output",
                          limit=args.get("_output_limit"),
@@ -25224,8 +25256,14 @@ def responses_payload(model, messages, tools=None, max_output_tokens=None, strea
                           "output": _delta_text(m.get("content"))})
             continue
         if role == "assistant":
-            # The calls go BEFORE the text: the Responses API pairs each call with its
-            # output, and the assistant's own prose reads after the call it announced.
+            # The text goes BEFORE the calls, which is the order the Responses API
+            # produces them in (a message item, then the function_call items it
+            # announces). Emitting the call first read as the model calling and then
+            # narrating after the fact.
+            text = _delta_text(m.get("content"))
+            if text:
+                items.append({"role": "assistant",
+                              "content": [{"type": "output_text", "text": text}]})
             for tc in (m.get("tool_calls") or []):
                 fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
                 args = fn.get("arguments")
@@ -25235,10 +25273,6 @@ def responses_payload(model, messages, tools=None, max_output_tokens=None, strea
                               "call_id": (tc.get("id") if isinstance(tc, dict) else "") or "",
                               "name": fn.get("name") or "",
                               "arguments": args})
-            text = _delta_text(m.get("content"))
-            if text:
-                items.append({"role": "assistant",
-                              "content": [{"type": "output_text", "text": text}]})
             continue
         content = m.get("content")
         if isinstance(content, list):
@@ -29411,10 +29445,19 @@ class Agent:
                                 executed[key] = [1, _cmp]
                             elif ent:
                                 repeat_no = ent[0]
+                        _outcome = _event_outcome(name, output)
                         if not refused and not _dup:
                             # A result this run has not seen for this call is progress -
                             # first-time failures included: the failure IS the news.
                             _idle_turn = False
+                            # The restatement guard reset only on a MUTATION, so a long
+                            # read-only stretch that was answering questions read as a
+                            # stuck status (measured 2026-12-06 in review). A call that
+                            # came back OK and is not an identical repeat clears the
+                            # count; a FAILED call does not, because the run this guard
+                            # was built for was failing every call while restating.
+                            if _outcome["ok"]:
+                                _restated = 0
                         body = scrub(output)
                         if repeat_no >= 2:
                             with dedupe_lock:
@@ -29492,8 +29535,7 @@ class Agent:
                         _digest, _alen, _aargs = _event_args(args)
                         event("tool.call", session_key=session_key, name=name,
                               args=_aargs, args_digest=_digest, args_len=_alen)
-                        event("tool.result", session_key=session_key,
-                              **_event_outcome(name, output))
+                        event("tool.result", session_key=session_key, **_outcome)
                         # Loop guard: identical call + identical result is the
                         # signature of a stuck agent (typo'd path retried 30x,
                         # re-reading the same log, ...). The execution counter is
@@ -29588,7 +29630,13 @@ class Agent:
                         # advertisement said "250 tool calls" while llm.max_turns=100).
                         _st["turn"] = _turn_no
                         _drift = int(CONFIG["agent"].get("plan_drift_after") or 8)
-                        if (_st["plan"]
+                        # A DERIVED plan is the harness's own parse of the operator's
+                        # numbered request: the model never chose it, may not even have
+                        # the `plan` tool visible, and the trailing block already says
+                        # the steps were parsed (run_block). Nagging it every 8 calls to
+                        # mark a step done asked it to maintain state it did not set
+                        # (measured 2026-12-06 in review).
+                        if (_st["plan"] and not _st.get("derived")
                                 and _st["calls"] - _st["progress_at"] >= _drift):
                             _st["progress_at"] = _st["calls"]
                             _st["nudges"] += 1

@@ -267,6 +267,26 @@ ends up in the REQUEST BODY, and only an end-to-end run can prove those.
             st = fb.run_state("s1")
             check(st["nudges"] >= 1, f"the drift nudge was counted ({st['nudges']})")
 
+            # A plan the HARNESS derived from the request is not the model's to
+            # maintain: it never set it, the tool may not be visible, and the trailing
+            # block already says the steps were parsed. The drift nudge must not fire
+            # for it (it fired on every derived plan, asking for an impossible edit).
+            fb.set_derived_plan("s-derived", ["check the free space",
+                                              "restart the service", "verify the port"])
+            seen_d = []
+            install_stub(fb, seen_d,
+                         lambda i, p: (tool_call_reply("shell",
+                                                       {"command": f"echo filler-{i}"},
+                                                       f"d{i}")
+                                       if i < 10 else text_reply("done")))
+            fb.AGENT.run("s-derived", "do the derived multi-step thing")
+            blobs_d = [payload_blob(p) for p in seen_d]
+            check(any("Plan for this run" in b for b in blobs_d),
+                  "a derived plan is still re-sent in the request body")
+            check(not any("tool calls have run since any plan step moved" in b
+                          for b in blobs_d),
+                  "derived plan: the drift nudge does not ask the model to maintain it")
+
             # ---- end to end: the cap reports what is still open ----------------
             fb.tool_plan({"action": "set", "steps": "step one\nstep two\nstep three"}, ctx)
             fb.CONFIG["agent"]["max_steps"] = 3

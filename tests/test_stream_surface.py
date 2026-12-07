@@ -1133,13 +1133,13 @@ On the pre-fix build these helpers do not exist, so every check must come back r
                     {"type": "text", "text": "just words"}]}])["input"][0]["content"],
                 lambda v: v == [{"type": "input_text", "text": "just words"}])
             got("an assistant tool_call becomes a function_call item",
-                lambda: p["input"][1],
+                lambda: p["input"][2],
                 lambda v: v == {"type": "function_call", "call_id": "call_1",
                                 "name": "echo", "arguments": '{"x":1}'})
-            got("...and the call item precedes the assistant's own text",
-                lambda: (p["input"][1]["type"], p["input"][2]["content"][0]),
-                lambda v: v == ("function_call",
-                                {"type": "output_text", "text": "calling"}))
+            got("...and the assistant's own text precedes the call item",
+                lambda: (p["input"][1]["content"][0], p["input"][2]["type"]),
+                lambda v: v == ({"type": "output_text", "text": "calling"},
+                                "function_call"))
             got("a tool result becomes a function_call_output item",
                 lambda: p["input"][3],
                 lambda v: v == {"type": "function_call_output", "call_id": "call_1",
