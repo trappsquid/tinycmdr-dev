@@ -41068,6 +41068,8 @@ class MattermostDispatcher:
         self.steering_lock = threading.Lock()
         self.paused = None         # None or pause-reason string
         self.seen = deque(maxlen=5000)  # message ids already handled
+        self.stop_event = threading.Event()
+        self._threads_started = False
         self.driver = None
         self.bot_username = None
         # Listener liveness. The vendor's websocket object is rebuilt per connect and its
@@ -41269,6 +41271,10 @@ class MattermostDispatcher:
                          daemon=True).start()
         return gen
 
+    def stop(self):
+        """Tell the catch-up and stall daemons to leave; called when the lane ends."""
+        self.stop_event.set()
+
     def attach(self, driver, bot_username):
         self.driver = driver
         self._ws_attach_time = time.time()
@@ -41279,10 +41285,12 @@ class MattermostDispatcher:
             self.bot_user_id = me.get("id")
         except Exception as e:
             log.debug("could not resolve my own user id: %s", e)
-        if int(CONFIG["agent"].get("catch_up_seconds") or 0) > 0:
-            threading.Thread(target=self._catch_up_loop, daemon=True).start()
-        if self._stall_warn_minutes() or self._stall_abandon_minutes():
-            threading.Thread(target=self._stall_loop, daemon=True).start()
+        if not self._threads_started:
+            self._threads_started = True
+            if int(CONFIG["agent"].get("catch_up_seconds") or 0) > 0:
+                threading.Thread(target=self._catch_up_loop, daemon=True).start()
+            if self._stall_warn_minutes() or self._stall_abandon_minutes():
+                threading.Thread(target=self._stall_loop, daemon=True).start()
 
     # -- posting helpers ----------------------------------------------------
     @staticmethod
@@ -41800,8 +41808,9 @@ class MattermostDispatcher:
         it is alive. Warn visibly, then abandon the run and hand the channel to
         a fresh worker so the backlog behind it gets served.
         """
-        while True:
-            time.sleep(30)
+        while not self.stop_event.is_set():
+            if self.stop_event.wait(30):
+                return
             try:
                 # No cached thresholds: the tick re-reads CONFIG every pass, so an
                 # operator shortening stall_*_minutes during a live wedged run (the
@@ -41933,8 +41942,9 @@ class MattermostDispatcher:
                              "(posted while this process was down)", recovered)
             except Exception:
                 log.exception("startup catch-up sweep failed")
-        while True:
-            time.sleep(every)
+        while not self.stop_event.is_set():
+            if self.stop_event.wait(every):
+                return
             if self.driver:
                 try:
                     self._catch_up_once()
@@ -42975,6 +42985,66 @@ def lanes_snapshot():
     return out
 
 
+def _patch_mattermost_websocket():
+    """Cancel the driver's heartbeat task and stop pongs refreshing its silence clock.
+
+    mattermostautodriver 2.3.0's `_start_loop` creates `_do_heartbeats` with no
+    try/finally, so every close or receive timeout leaks the task; it then pongs the
+    closed socket and logs "Task exception was never retrieved". `_do_heartbeats` also
+    writes `_last_msg` after each outbound pong, so the 900s deaf probe never fires
+    while TCP writes still buffer. Patch the class once, before mmpy_bot builds a
+    websocket. The call is best-effort: a future driver that fixes this itself still
+    works, and an import failure leaves the lane exactly as it was.
+    """
+    try:
+        import asyncio
+        import aiohttp
+        from aiohttp.client_exceptions import WSMessageTypeError
+        from mattermostautodriver.websocket import Websocket
+    except Exception:                                        # noqa: BLE001
+        return False
+    if getattr(Websocket, "_tinycmdr_patched", False):
+        return True
+
+    async def _start_loop(self, websocket, event_handler):
+        # A new connection starts the silence clock. `_last_msg` is inbound-only now;
+        # without this a fresh socket that never receives a message reads as 0, which
+        # the deaf probe treats as "no data yet" for ever.
+        self._last_msg = time.time()
+        keep_alive = asyncio.create_task(self._do_heartbeats(websocket))
+        try:
+            while self._alive:
+                message = await websocket.receive_str()
+                self._last_msg = time.time()
+                await event_handler(message)
+        except (WSMessageTypeError, asyncio.TimeoutError):
+            # A close frame or an idle receive is a normal reconnect, not a crash.
+            # Give the outer connect loop its delay, then let it retry cleanly.
+            await asyncio.sleep(float(self.options.get("keepalive_delay") or 5))
+            raise aiohttp.ClientError("websocket closed")
+        finally:
+            keep_alive.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await keep_alive
+
+    async def _do_heartbeats(self, websocket):
+        timeout = self.options["timeout"]
+        while True:
+            since = time.time() - self._last_msg
+            wait = timeout - since if since <= timeout else timeout
+            await asyncio.sleep(max(0.1, wait))
+            if time.time() - self._last_msg >= timeout:
+                await websocket.pong()
+                # deliberately NOT self._last_msg = now: outbound traffic is not
+                # evidence that the listener can still hear.
+
+    Websocket._start_loop = _start_loop
+    Websocket._do_heartbeats = _do_heartbeats
+    Websocket._tinycmdr_patched = True
+    log.info("mattermost: patched the driver's heartbeat task for clean reconnects")
+    return True
+
+
 def run_bot():
     global REPORTER
     import asyncio
@@ -43002,6 +43072,7 @@ def run_bot():
         sys.exit(2)
 
     dispatcher = MattermostDispatcher()
+    _patch_mattermost_websocket()
     mm = CONFIG["mattermost"]
     if not mm.get("token") or mm["token"] == "PASTE_BOT_TOKEN_HERE":
         # .env holds TINYCMDR_MM_TOKEN now; a missing one used to fail silently
@@ -43066,7 +43137,10 @@ def run_bot():
     bot.driver.options["request_timeout"] = 60
     # Heartbeat and receive timeout detect dead sockets within 30-60s
     # instead of blocking indefinitely.
-    bot.driver.options["websocket_kw_args"] = {"heartbeat": 30.0, "receive_timeout": 60.0}
+    # heartbeat detects a dead socket. receive_timeout=60 made an idle channel raise
+    # TimeoutError from receive_str (a TypeError-shaped reconnect) every minute; the
+    # audio of that is in the live log's 81 WSMessageTypeError events.
+    bot.driver.options["websocket_kw_args"] = {"heartbeat": 30.0}
     dispatcher.attach(bot.driver, bot.driver.users.get_user("me")["username"])
     SCHEDULER.dispatcher = dispatcher    # so long jobs can report progress too
     SCHEDULER.dispatchers["mattermost"] = dispatcher   # the pair process needs both lanes
@@ -43080,7 +43154,10 @@ def run_bot():
     log.info("registered %d message listener(s): %s",
              sum(len(v) for v in bot.plugin_manager.message_listeners.values()),
              sorted(p.pattern for p in bot.plugin_manager.message_listeners))
-    bot.run()
+    try:
+        bot.run()
+    finally:
+        dispatcher.stop()
 
 
 # CLI mode (test + terminal use, no Mattermost needed)
