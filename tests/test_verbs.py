@@ -622,10 +622,14 @@ def _body():
         (_tools_dir / "process.py").write_text("stock copy\n", encoding="utf-8")
         (_tools_dir / "mine.py").write_text("edited copy\n", encoding="utf-8")
         _manifest = Path(fb.BASE_DIR) / "tools-stock.sha256"
+        # Hash the bytes ON DISK, not the string written: text mode turns "\n" into
+        # "\r\n" on Windows, and a manifest hashed from the literal made the stock copy
+        # read as edited there (the Windows tier caught it, 2026-12-07).
         _manifest.write_text(
             "%s  tools/process.py\n%s  tools/process.py\n%s  tools/mine.py\n"
-            % (_hashlib.sha256(b"stock copy\n").hexdigest(), "0" * 64,
-               _hashlib.sha256(b"an older stock copy\n").hexdigest()), encoding="utf-8")
+            % (_hashlib.sha256((_tools_dir / "process.py").read_bytes()).hexdigest(),
+               "0" * 64, _hashlib.sha256(b"an older stock copy\n").hexdigest()),
+            encoding="utf-8")
         rc, out, err = call(fb, ["doctor"])
         check("doctor reads the stock-tool manifest against this host's tools/",
               rc == 0 and "stock tools:" in out
