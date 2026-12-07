@@ -8710,6 +8710,30 @@ def _run_dir():
     return path
 
 
+_CHILD_ENV_SECRET_WORDS = ("TOKEN", "API_KEY", "SECRET", "PASSWORD",
+                           "CREDENTIAL", "PASSWD")
+
+
+def _child_env():
+    """This process's environment minus the harness's own secrets.
+
+    A shell command is a child process. It inherited TINYCMDR_WEB_TOKEN, the chat tokens
+    and the model key, so `printenv` or a one-line encoder could read them even though
+    the output scrubber only knows the literals. Keep everything else - PATH, HOME and
+    the operator's own tool variables - so ordinary commands still work.
+    """
+    env = {}
+    for key, value in os.environ.items():
+        upper = str(key).upper()
+        if upper.startswith("TINYCMDR_COHORT_"):
+            continue
+        if (upper.startswith("TINYCMDR_")
+                and any(word in upper for word in _CHILD_ENV_SECRET_WORDS)):
+            continue
+        env[key] = value
+    return env
+
+
 def run_capture(argv, timeout, cwd=None, cancel=None, stdin_text=None):
     """Run argv, capture output, and never block past the timeout.
     stdin_text (when given) arrives on the child's stdin from a TEMP FILE, not
@@ -8760,7 +8784,8 @@ def run_capture(argv, timeout, cwd=None, cancel=None, stdin_text=None):
             proc = subprocess.Popen(argv, stdout=fout, stderr=ferr,
                                     stdin=fin if fin is not None
                                     else subprocess.DEVNULL,
-                                    cwd=str(cwd or BASE_DIR), **kwargs)
+                                    cwd=str(cwd or BASE_DIR),
+                                    env=_child_env(), **kwargs)
             deadline = now_mono() + timeout
             stopped = False
             while True:
@@ -10385,7 +10410,14 @@ def _shell_autobg(command, ctx, threshold, limit=None):
     argv = make_argv(command) if make_argv else command
     shell = make_argv is None
     try:
-        child, state = spawn(argv, shell)
+        try:
+            child, state = spawn(argv, shell, env=_child_env())
+        except TypeError:
+            # A host that still carries the pre-2026-12 tools/process.py (an install
+            # update never overwrites tools/): run it the old way rather than losing
+            # auto-background, and say nothing - the missing env scrub is the stale
+            # copy's known gap.
+            child, state = spawn(argv, shell)
     except OSError as e:
         log.debug("auto-background spawn failed (%s); blocking instead", e)
         return None
@@ -10489,6 +10521,9 @@ def tool_shell(args, ctx):
     command = args["command"]
     if IS_WINDOWS:
         command = _unwrap_redundant_powershell(command)
+    refusal = _secret_command_refusal(command)
+    if refusal:
+        return refusal
     requested = int(args.get("timeout") or CONFIG["agent"]["shell_timeout"])
     cost_risk = command_cost_risk(command)
     timeout, allowed, refusal = scan_limits(ctx, requested, cost_risk)
@@ -12396,6 +12431,9 @@ def tool_edit_file(args, ctx):
     edit is visible at the moment it happens.
     """
     path = _tool_path(args["path"])
+    if _secret_path(path):
+        return ("REFUSED: %s is a credential file. The model may not edit secrets; "
+                "the operator sets them with the token/config doors." % path)
     if not path.exists():
         return f"ERROR: {path} does not exist"
     refusal = confirm_gate(args.get("new_string") or "",
@@ -12407,6 +12445,9 @@ def tool_edit_file(args, ctx):
     if refusal:
         return refusal
     refusal = _surface_write_gate(path, "edit_file", ctx)
+    if refusal:
+        return refusal
+    refusal = _protected_write_gate(path, "edit_file", ctx)
     if refusal:
         return refusal
     try:
@@ -13368,13 +13409,59 @@ _SECRET_COMMAND_RX = re.compile(
     r"|/etc/passwd\b|/etc/shadow\b|/proc/[^\s]*/environ\b"
     r"|Get-ChildItem\s+env:|os\.environ\b)")
 _ENV_COMMAND_RX = re.compile(
-    r"(?i)(?:^|[\s;&|])(?:printenv|env)(?:\s|$)|os\.environ\b")
+    r"(?i)(?:^|[;&|]\s*)(?:printenv|env)\b(?:\s|$)"
+    r"|os\.environ\b|Get-ChildItem\s+env:")
 
 
 def _secret_path(path):
-    """A file that holds a credential the model must not read."""
-    norm = "/" + str(path or "").replace("\\", "/").lstrip("/").lower()
+    """A file that holds a credential the model must not read.
+
+    Checked on the path AS GIVEN and on its real target. A symlink with a benign name
+    (`notes.txt -> .env`) passed the old string-only test and was read through.
+    """
+    raw = str(path or "")
+    norm = "/" + raw.replace("\\", "/").lstrip("/").lower()
+    if _SECRET_PATH_RX.search(norm):
+        return True
+    try:
+        real = str(Path(path).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError):
+        return False
+    norm = "/" + real.replace("\\", "/").lstrip("/").lower()
     return bool(_SECRET_PATH_RX.search(norm))
+
+
+def _protected_write_path(path):
+    """The resolved path of a write to credentials or a persistence location, or None.
+
+    The file doors only knew the install's own prompt surfaces; a write to
+    `~/.ssh/authorized_keys`, `~/.bashrc`, a LaunchAgent or `/etc/cron.d` passed every
+    gate. Paths under BASE_DIR are left to _surface_write_gate so the question is asked
+    once, not twice.
+    """
+    try:
+        real = Path(str(path or "")).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+    norm = "/" + str(real).replace("\\", "/").lstrip("/")
+    if not _WEB_PROTECTED_PATH_RX.search(norm):
+        return None
+    try:
+        real.relative_to(Path(BASE_DIR).resolve())
+        return None
+    except (OSError, ValueError):
+        return str(real)
+
+
+def _protected_write_gate(path, subject, ctx):
+    """Confirm a write outside the install that changes how this box starts or trusts."""
+    real = _protected_write_path(path)
+    if not real:
+        return None
+    return endpoint_gate(
+        "%s: %s" % (subject, real),
+        "a write to a credential or persistence path outside the install",
+        (ctx or {}).get("confirm_cb"))
 
 
 def _secret_command_refusal(text):
@@ -13697,6 +13784,9 @@ def tool_write_file(args, ctx):
     if refusal:
         return refusal
     refusal = _surface_write_gate(path, "write_file", ctx)
+    if refusal:
+        return refusal
+    refusal = _protected_write_gate(path, "write_file", ctx)
     if refusal:
         return refusal
     # A write that reached here through the confirm tier was APPROVED by the operator: say
@@ -14096,6 +14186,9 @@ def tool_send_file(args, ctx):
     path = str(args.get("path") or "").strip()
     if not path:
         return "ERROR: send_file needs a path."
+    if _secret_path(_tool_path(path)):
+        return ("REFUSED: %s is a credential file. The model may not send secrets to "
+                "the chat; the operator sets and reads them with the token doors." % path)
     note = " ".join(str(args.get("note") or "").split())
     try:
         return str(door(path, note))
@@ -34121,6 +34214,9 @@ class WebDestination(Destination):
             size = p.stat().st_size
         except OSError:
             size = None
+        if _secret_path(p):
+            return ("NOT SENT: %s is a credential file; the page may not offer it."
+                    % path)
         # A directory (or a FIFO, or a device) stats fine, and the page's download then
         # commits a Content-Length and writes no body at all: the operator's fetch never
         # settles and the handler thread parks on the socket (measured 2026-10-07 - a

@@ -364,7 +364,7 @@ def read_job_log(log_path, strip_marker=True):
     return text
 
 
-def spawn_probe(argv, shell):
+def spawn_probe(argv, shell, env=None):
     """Start a wrapped job with its output held IN MEMORY; nothing touches the tree.
 
     Returns (proc, state). The shell tool probes every command with this: one that
@@ -392,7 +392,7 @@ def spawn_probe(argv, shell):
         [sys.executable, "-c", _WRAPPER, json.dumps(argv), "1" if shell else "0",
          state["spool"] or "", _HIDE_CHILD],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL, cwd=str(BASE), **_hidden())
+        stdin=subprocess.DEVNULL, cwd=str(BASE), env=env, **_hidden())
 
     def drain():
         sink = None

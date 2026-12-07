@@ -223,6 +223,53 @@ check("read_file still reads an ordinary note",
 check("search_files skips the secret file",
       "TINYCMDR_TEST_SECRET" not in fb.tool_search_files(
           {"path": ".", "content": "TINYCMDR_TEST_SECRET"}, {}))
+link = fb.BASE_DIR / "innocent.txt"
+try:
+    if not link.exists():
+        os.symlink(".env", link)
+except OSError:
+    link = None
+if link is not None:
+    check("a symlink to .env is a secret", fb._secret_path(link))
+    check("read_file refuses a symlink to .env",
+          fb.tool_read_file({"path": "innocent.txt"}, {}).startswith("REFUSED"))
+check("edit_file refuses a credential file",
+      fb.tool_edit_file({"path": ".env", "old_string": "a", "new_string": "b"},
+                        {}).startswith("REFUSED"))
+check("send_file refuses a credential file",
+      fb.tool_send_file({"path": ".env"},
+                        {"send_file": lambda p, n: "sent"}).startswith("REFUSED"))
+asked = []
+out = fb._protected_write_gate(
+    str(Path.home() / ".ssh" / "authorized_keys"), "test",
+    {"confirm_cb": lambda q: (asked.append(q), False)[1]})
+check("a write to an outside persistence path asks the operator", asked and out, out)
+check("an ordinary file is not a protected write",
+      fb._protected_write_gate(str(fb.BASE_DIR / "notes.md"), "test", {}) is None)
+check("tool_shell refuses an environment dump",
+      fb.tool_shell({"command": "printenv TINYCMDR_WEB_TOKEN"}, {}).startswith("REFUSED"))
+saved_token = fb.os.environ.get("TINYCMDR_WEB_TOKEN")
+fb.os.environ["TINYCMDR_WEB_TOKEN"] = "suite-secret-value"
+fb.os.environ["TINYCMDR_SUITE_ORDINARY"] = "kept"
+try:
+    env = fb._child_env()
+    check("the child environment drops the web token",
+          "TINYCMDR_WEB_TOKEN" not in env)
+    check("the child environment keeps ordinary variables",
+          env.get("TINYCMDR_SUITE_ORDINARY") == "kept")
+    _rc, _out, _err, _to = fb.run_capture(
+        [sys.executable, "-c",
+         "import os; print(os.environ.get('TINYCMDR_WEB_TOKEN', 'absent'))"],
+        10)
+    check("a child process cannot read the web token", "suite-secret-value" not in _out)
+finally:
+    fb.os.environ.pop("TINYCMDR_SUITE_ORDINARY", None)
+    if saved_token is None:
+        fb.os.environ.pop("TINYCMDR_WEB_TOKEN", None)
+    else:
+        fb.os.environ["TINYCMDR_WEB_TOKEN"] = saved_token
+if link is not None:
+    link.unlink(missing_ok=True)
 
 # ---------------------------------------------------------- approval trust root and skills
 if fb._volume_folds_case(str(fb.BASE_DIR)):
