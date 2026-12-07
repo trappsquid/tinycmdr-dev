@@ -13,7 +13,7 @@ Two trees are worth measuring, and this prints both:
     python maintenance/measure-prompt.py --tokenize http://box:8081/v1
 
 est_tokens is content-aware (4.0 chars/token on prose, 3.0 on dense code) - deliberately
-conservative, and what the 5,400-token gate in tests/test_envelope.py asserts against. The
+conservative, and what the 5,600-token gate in tests/test_envelope.py asserts against. The
 endpoint's /tokenize is what the model really sees; when it answers (it read about 17%
 lower on this material on 2026-09-27) both numbers print, because a number without its
 origin is how this figure went wrong for four releases.

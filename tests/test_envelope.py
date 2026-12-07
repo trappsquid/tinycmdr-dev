@@ -730,11 +730,14 @@ window, which is exactly what the detection probe returns on a real box.
             static = env0["static"]
             check(static > 1000, f"static is MEASURED from the prompt (got {static} tokens)")
             # The ratchet: the review measured 5,322 tokens of static overhead on the installed
-            # box and set the ceiling at 5,400 (that + margin). This asserts against the
-            # staged fixture, so it fails the moment a change makes the static prompt or the
-            # disclosed schema set grow past the ceiling.
-            check(static <= 5400,
-                  f"static overhead is within the 5,400-token ceiling (got {static})")
+            # box and set the ceiling at 5,400 (that + margin). The plan schema joined the
+            # always-visible core on 2026-12-07 (the model does not write a plan it has to
+            # discover), which measured 5,566 on this fixture: the ceiling is 5,600 (that +
+            # margin), the operator's call. This asserts against the staged fixture, so it
+            # fails the moment a change makes the static prompt or the disclosed schema set
+            # grow past the ceiling.
+            check(static <= 5600,
+                  f"static overhead is within the 5,600-token ceiling (got {static})")
 
             # A `#` line inside the prompt f-string is a Python comment that SHIPS. The note about
             # a REVERTED prompt line rode every request on every box - ~130 est-tok of the cached

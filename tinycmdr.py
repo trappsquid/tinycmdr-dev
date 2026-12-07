@@ -22599,9 +22599,13 @@ def annotate_repeat_read(name, args, out, ctx):
 # `tool_disclosure: false` in config.json.
 
 # The five primitives are ~80% of real calls; the rest are the doors the standing
-# instructions name (runbooks, memory, research, and the discovery tool).
+# instructions name (runbooks, memory, research, and the discovery tool). `plan` is one
+# too: a model that must discover it does not write a plan, and the harness parses a
+# request's own steps into one. It joins the core set at a measured cost - 194-229 est
+# tokens of schema - which is why the gate's static ceiling moved from 5,400 to 5,600 on
+# 2026-12-07 (5,566 measured; the operator's call).
 _DEFAULT_CORE = ("shell", "execute_code", "read_file", "search_files",
-                 "write_file", "edit_file",
+                 "write_file", "edit_file", "plan",
                  "skill", "memory", "web_search",
                  "fetch_url", "find_tools", "ask_user")
 

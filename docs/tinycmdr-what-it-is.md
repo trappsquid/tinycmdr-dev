@@ -357,9 +357,9 @@ rode in the rest.
 The endpoint's own tokenizer is what the model actually pays; when this box's endpoint
 answered `POST /tokenize` (2026-09-27) it read about 1.2x lower than the estimator on the
 same text (3,462 real against 4,145 est on the clean unpack). That route now answers 404, so
-only the estimator leg can be re-run here - which is also the leg the 5,400-token gate in
+only the estimator leg can be re-run here - which is also the leg the 5,600-token gate in
 `tests/test_envelope.py` asserts against, on purpose: it is the conservative side of a window
-check. (Run from the repo, that gate also counts this tree's own AGENTS.md: 5,368 est.)
+check. (Run from the repo, the live leg also counts this tree's own AGENTS.md: 6,459 est with plan in the core set.)
 Both numbers were printed together because quoting one without saying which is how this
 figure went wrong for four releases.
 

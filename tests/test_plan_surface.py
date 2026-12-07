@@ -121,13 +121,27 @@ ends up in the REQUEST BODY, and only an end-to-end run can prove those.
 
             check(fb.CONFIG["agent"].get("plan_drift_after") == 8,
                   "plan_drift_after is configured")
-            check("plan" not in [s["function"]["name"] for s in
-                                 fb.select_tool_schemas("s1")],
-                  "the plan tool is NOT in the always-visible set (measured: never called)")
+            # The plan tool is CORE now: a model does not write a plan it would have to
+            # discover first, and the harness parses a numbered request into one. It
+            # joined at a measured 194-229 est tokens of schema, which is why the
+            # gate's static ceiling moved from 5,400 to 5,600 (2026-12-07).
+            _core = [s["function"]["name"] for s in fb.select_tool_schemas("s1")]
+            check("plan" in _core,
+                  "the plan tool is in the always-visible set")
+            check(fb.core_tool_names().count("plan") == 1,
+                  "and it appears there once")
+            check("plan" not in (fb.hidden_tools("s1") or []),
+                  "so find_tools no longer has to reveal it")
+            _saved_plan_enabled = fb.CONFIG["agent"].get("plan_enabled")
+            try:
+                fb.CONFIG["agent"]["plan_enabled"] = False
+                check("plan" not in [s["function"]["name"] for s in
+                                     fb.select_tool_schemas("s2")],
+                      "plan_enabled=false removes it from the visible set")
+            finally:
+                fb.CONFIG["agent"]["plan_enabled"] = _saved_plan_enabled
             check(fb.REGISTRY.get("plan") is not None,
-                  "but it stays in the registry, so it is one call away")
-            check(fb.hidden_tools("s1") and "plan" in fb.hidden_tools("s1"),
-                  "and find_tools can reveal it")
+                  "and the tool stays in the registry either way")
 
             # ---- set / render --------------------------------------------------
             ctx = {"session_key": "s1"}
