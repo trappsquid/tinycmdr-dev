@@ -303,6 +303,47 @@ def main():
               "...with a reason naming the signature check or ssh-keygen",
               out_key[-300:])
 
+        # ...and a GOOD signature is accepted. Only the refusal was graded, and that
+        # hid a real defect: update.ps1 passed ssh-keygen's arguments through
+        # Start-Process -ArgumentList, which joins them into one string without quoting
+        # an element that contains a space, so on C:\Users\David Trapp\... the good
+        # release was refused as if the signature were bad (measured 2026-12-07 on the
+        # Windows box). The install below sits in a folder whose name HAS a space.
+        _sshk = shutil.which("ssh-keygen") or shutil.which("ssh-keygen.exe")
+        if not _sshk:
+            print("  (no ssh-keygen: the accepted-signature path is not graded here)")
+        else:
+            keydir = work / "sigkey"
+            keydir.mkdir()
+            # stdin from the null device: on Windows an empty -N argument can leave
+            # ssh-keygen prompting for a passphrase, and on a pipe that prompt never
+            # returns (measured 2026-12-07 on the Windows box).
+            subprocess.run([_sshk, "-t", "ed25519", "-N", "", "-q", "-f",
+                            str(keydir / "k")], capture_output=True,
+                           stdin=subprocess.DEVNULL)
+            # ssh-keygen will not replace an existing signature, and the release above
+            # carries the deliberately bad one.
+            (rel / "SHA256SUMS.sig").unlink(missing_ok=True)
+            subprocess.run([_sshk, "-Y", "sign", "-q", "-f", str(keydir / "k"),
+                            "-n", "tinycmdr-release", str(rel / "SHA256SUMS")],
+                           capture_output=True, stdin=subprocess.DEVNULL)
+            inst_sp = work / "install with space"
+            inst_sp.mkdir()
+            (inst_sp / "tinycmdr.py").write_text('VERSION = "1.0.0"\n', encoding="utf-8")
+            (inst_sp / "config.json").write_text("{}", encoding="utf-8")
+            (inst_sp / "release-pubkey.pub").write_text(
+                (keydir / "k.pub").read_text(encoding="utf-8"), encoding="utf-8")
+            proc_ok = run_update(inst_sp)
+            out_ok = proc_ok.stdout + proc_ok.stderr
+            check(proc_ok.returncode == 0,
+                  "a GOOD release signature is accepted, even from a folder with a space",
+                  (proc_ok.returncode, out_ok[-300:]))
+            check("release signature verified" in out_ok,
+                  "...and says so", out_ok[-300:])
+            check('VERSION = "9.9.9"' in read(inst_sp / "tinycmdr.py"),
+                  "...and the signed release was unpacked over the old build",
+                  read(inst_sp / "tinycmdr.py")[:80])
+
         # A second run must not append another token: the guard the merge defeated.
         proc2 = run_update(inst)
         out2 = proc2.stdout + proc2.stderr

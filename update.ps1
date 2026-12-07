@@ -113,11 +113,19 @@ try {
         }
         $Allowed = Join-Path $Work "allowed_signers"
         Set-Content -Path $Allowed -Value "tinycmdr-release $Pub" -Encoding ASCII
-        $Verify = Start-Process -FilePath $Ssh.Source -ArgumentList @(
-            "-Y", "verify", "-f", $Allowed, "-I", "tinycmdr-release",
-            "-n", "tinycmdr-release", "-s", (Join-Path $Work "SHA256SUMS.sig")
-        ) -RedirectStandardInput (Join-Path $Work "SHA256SUMS") -NoNewWindow -Wait -PassThru
-        if ($Verify.ExitCode -ne 0) {
+        # cmd /c, not Start-Process -ArgumentList: Start-Process joins the list into ONE
+        # string without quoting an element that has a space in it, so on
+        # C:\Users\David Trapp\... the `-f` value split at the space and the rest of the
+        # argument list shifted - ssh-keygen answered "missing namespace" and a GOOD
+        # release was refused on every install whose path has a space (measured
+        # 2026-12-07 on the Windows box). cmd takes the quoting as written here.
+        $Q = [char]34
+        $VerifyLine = $Q + $Ssh.Source + $Q + " -Y verify -f " + $Q + $Allowed + $Q +
+            " -I tinycmdr-release -n tinycmdr-release -s " + $Q +
+            (Join-Path $Work "SHA256SUMS.sig") + $Q + " < " + $Q +
+            (Join-Path $Work "SHA256SUMS") + $Q
+        & $env:ComSpec /c $VerifyLine
+        if ($LASTEXITCODE -ne 0) {
             Write-Error "update: the release signature did not verify against the release key - nothing was changed"; exit 1
         }
         Write-Host "update: release signature verified"
