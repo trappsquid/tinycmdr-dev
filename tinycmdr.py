@@ -27486,14 +27486,16 @@ class Agent:
             self._save(session_key)
             messages = [{"role": "system",
                          "content": system_prompt or build_system_prompt()}]
-            # Carried tool results ride between the system prompt and the
-            # conversation: byte-identical for every call of this run, so only the
-            # new tail is prefilled, and the model starts from what the session
-            # already established instead of re-buying it.
+            messages += hist
+            # Carried tool results ride immediately before the CURRENT operator
+            # request, not at index 1: at index 1 they changed the whole conversation
+            # prefix on every run, and the endpoint re-read all of it. Here the older
+            # history stays byte-identical and only the new tail is prefilled.
             _carried = tool_carry_begin(session_key)
             if _carried:
-                messages.append({"role": "user", "content": _carried})
-            messages += hist
+                _at = next((i for i in range(len(messages) - 1, 0, -1)
+                            if _operator_user(messages[i])), len(messages))
+                messages.insert(_at, {"role": "user", "content": _carried})
             if rich_content is not None:
                 messages[-1] = {"role": "user", "content": rich_content}
             ctx = {"shell": lambda c, **kw: tool_shell({"command": c, **kw}, ctx),
