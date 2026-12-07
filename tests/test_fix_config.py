@@ -50,6 +50,10 @@ shutil.copy2(SRC, STAGE / "tinycmdr.py")
     '  "web": {\n'
     '    "admin_hosts": []\n'
     '  },\n'
+    '  "search": {\n'
+    '    "anysearch_api_key": "legacy-search-key-1",\n'
+    '    "tavily_api_key": "legacy-search-key-2"\n'
+    '  },\n'
     '  "mattermost": {\n'
     '    "db_password": "hunter2secret"\n'
     '  }\n'
@@ -94,6 +98,13 @@ def main():
           "deliver_after_announcements" not in _logged, _logged)
     check("a retired web allowlist key is silent",
           "admin_hosts" not in _logged, _logged)
+    # The search keys moved to .env: the "ignored, delete it" warning is the useful
+    # line, and the unknown-key warning said the same thing in a second voice.
+    check("retired search provider keys raise no unknown-key warning",
+          not any("search.%s is not a key" % k in _logged
+                  for k in ("anysearch_api_key", "tavily_api_key")), _logged)
+    check("  while the .env warning still names the file to delete",
+          "search.anysearch_api_key in config.json is IGNORED" in _logged, _logged)
     # ---- a real typo still warns ---------------------------------------------------
     check("a genuinely unknown key still warns with its name",
           "agent.agent_max_minutes" in _logged, _logged)
@@ -111,7 +122,9 @@ def main():
           fb._config_key_known("agent", "tasks_max_open"))
     check("  including the two keys a later release removed",
           fb._config_key_known("agent", "deliver_after_announcements")
-          and fb._config_key_known("web", "admin_hosts"))
+          and fb._config_key_known("web", "admin_hosts")
+          and fb._config_key_known("search", "anysearch_api_key")
+          and fb._config_key_known("search", "tavily_api_key"))
     check("  and still refuses an unknown one",
           not fb._config_key_known("agent", "agent_max_minutes"))
     return 0

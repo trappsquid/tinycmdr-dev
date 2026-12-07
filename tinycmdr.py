@@ -1495,6 +1495,11 @@ _RETIRED_CONFIG_KEYS = frozenset({
     # command (2026-10-26), so the allowlist key is retired. config.json is host-owned
     # and update never overwrites it, which is why an old key outlives its reader.
     ("web", "admin_hosts"),
+    # Provider keys moved to .env when an api_key_env named each one's variable; a
+    # search key left in config.json is ignored with its own warning (delete it), so the
+    # unknown-key line on top of that was noise on every start of an updated box.
+    ("search", "anysearch_api_key"),
+    ("search", "tavily_api_key"),
 })
 
 
