@@ -550,6 +550,14 @@ def test_quoted_mentions_are_not_commands():
           bool(fb._confirm_hit('bash -c "reboot"')))
     check("rm -r on a quoted directory still fires",
           bool(fb._confirm_hit('rm -r "build dir"')))
+    # Quotes INSIDE a word are part of that word to the shell: dropping them with a space
+    # split the verb, so `shut"down" -h now` reached the confirm tier as `shut -h now`.
+    check("a verb split by embedded quotes still fires (shut\"down\")",
+          bool(fb._confirm_hit('shut"down" -h now')),
+          fb._live_text('shut"down" -h now'))
+    check("...while a whole quoted argument is still dropped",
+          fb._confirm_hit('echo "shutdown -h now"') is None,
+          fb._live_text('echo "shutdown -h now"'))
 
 
 def test_python_comments_are_stripped_quote_aware():
@@ -1016,6 +1024,47 @@ def test_a_written_script_cannot_carry_a_declined_command():
     out = fb.tool_shell({"command": "bash %s" % late}, ctx_yes)
     check("...and an approved run goes through",
           not out.startswith("DECLINED") and not target.exists(), out[:120])
+
+    # ---- the spellings that reached the file without naming argv[1] --------------
+    # Each of these pointed the guard at something that is not the script (a file called
+    # `posix`, a module name, a redirection operator) or hid the run one interpreter
+    # deeper, so the file was never read back (C-2026-12-06-12's 2.5 residue).
+    target.mkdir(exist_ok=True)
+    for label, cmd in (
+            ("an option VALUE is skipped (`bash -o posix run.sh`)",
+             "bash -o posix %s" % late),
+            ("a run-the-rest payload is unwrapped again (`bash -c \"bash f.sh\"`)",
+             "bash -c \"bash %s\"" % late),
+            ("`source f` names the file directly", "source %s" % late),
+            ("a redirection feeds the script (`bash < f`)", "bash < %s" % late)):
+        out = fb.tool_shell({"command": cmd}, ctx_none)
+        check("shell: " + label, out.startswith("DECLINED") and str(late) in out,
+              out[:160])
+    check("...and the target is still there", target.exists())
+
+    # The mtime test says "older than this process is the box's own file". A run that
+    # WROTE the script and then backdated it must not fall back into that bucket.
+    back = work / "backdated.sh"
+    out = fb.tool_write_file({"path": str(back),
+                              "content": "#!/bin/bash\nrm -rf %s\n" % tgt}, ctx_yes)
+    check("a backdated-script fixture lands", out.startswith("OK"), out[:120])
+    when = fb.START_TIME - 3600
+    os.utime(back, (when, when))
+    out = fb.tool_shell({"command": "bash %s" % back}, ctx_none)
+    check("shell: a script this run wrote is read back even when its mtime is backdated",
+          out.startswith("DECLINED") and str(back) in out, out[:160])
+
+    # The file finder is what decides "was an interpreter pointed at a file", so the
+    # languages outside the shell family are graded there without a shell to run.
+    for name, run in (("perl", "perl %s"), ("ruby", "ruby %s"),
+                      ("node", "node %s"), ("php", "php %s"),
+                      ("python -W", '"%s" -W ignore %s' % (sys.executable, "%s"))):
+        path = work / ("probe_%s.script" % name.split()[0])
+        path.write_text("print 1\n", encoding="utf-8")
+        cmd = (run % str(path))
+        got = fb._wrapped_script_file(cmd, "script-belt")
+        check("the file behind `%s` is found" % name,
+              got is not None and str(got) == str(path), got)
 
     # a file older than this process is the box's own, not something the run put out of
     # sight: it runs without a question

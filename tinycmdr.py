@@ -5639,6 +5639,62 @@ def _remember_elided(session, sig):
         pass
 
 
+def _remember_elided_tool(session, messages, tool_msg):
+    """Register the CALL behind a tool message whose result a trim just cut.
+
+    The repeat guard refuses a duplicate call because "nothing has changed"; when the
+    earlier result is no longer in the payload that premise is false, and a model that
+    re-reads it must be served once instead of refused into the loop guard (measured
+    2026-10-03 on a live install). The signature is the one `_call_sig` makes from the
+    assistant's tool_calls, matched by tool_call_id, so the guard's own lookup hits.
+    """
+    if not session or not isinstance(tool_msg, dict):
+        return
+    tid = tool_msg.get("tool_call_id")
+    if not tid:
+        return
+    for m in reversed(messages):
+        if not isinstance(m, dict):
+            continue
+        for tc in (m.get("tool_calls") or []):
+            if tc.get("id") != tid:
+                continue
+            fn = tc.get("function") or {}
+            name = fn.get("name") or ""
+            if name:
+                try:
+                    _remember_elided(session, _call_sig(name,
+                                                       fn.get("arguments") or ""))
+                except Exception:            # noqa: BLE001 - bookkeeping never breaks a run
+                    pass
+            return
+
+
+# A spilled result's middle line names its file; a blind head cut used to drop that line,
+# leaving the model told the middle was trimmed with no route back to text still on disk.
+_SPILL_POINTER_RX = re.compile(r"spill/[0-9a-f]{8,}\.txt")
+
+
+def _trim_tool_for_budget(text, head_chars, label="trimmed"):
+    """A tool result cut for the budget, with what it needs to stay recoverable.
+
+    The head is kept, the cut is NAMED (a silent trim reads as the whole result), and a
+    spill pointer from anywhere in the text rides along, so the full output stays one
+    read_file away instead of becoming unreachable prose.
+    """
+    text = str(text or "")
+    if len(text) <= head_chars:
+        return text
+    keep = text[:head_chars]
+    pointer = ""
+    m = _SPILL_POINTER_RX.search(text)
+    if m and m.group(0) not in keep:
+        pointer = ("\n... [the FULL text is in %s - read it with read_file, or search "
+                   "it with search_files]" % m.group(0))
+    return ("%s\n... [%s: %d chars cut for the context budget]%s"
+            % (keep, label, len(text) - head_chars, pointer))
+
+
 _SPILLS = []
 # Paths removed ON PURPOSE (a /new reset). The save merges the disk rows back in, so a
 # deliberate removal must be excluded from that merge or it resurrects - the suite caught
@@ -5997,10 +6053,27 @@ _EXECUTORS = (
 
 
 def _live_text(text):
-    """The part of `text` a shell or interpreter would RUN: quotes removed, substitutions kept."""
+    """The part of `text` a shell or interpreter would RUN: quotes removed, substitutions kept.
+
+    A quoted span INSIDE a word is part of that word, not a separate argument: the shell
+    reads `shut"down"` as `shutdown`, and replacing the quotes with a space split the verb
+    the never tier looks for. A STANDALONE quoted argument is still dropped - `echo "rm
+    -rf /"` prints text, it does not delete anything - which is why the whole span goes
+    when it sits between word boundaries.
+    """
     body = str(text or "")
     subs = " ".join(_substitution_bodies(body))
-    return _QUOTED_ARG.sub(" ", body) + " " + subs
+    edge = " \t\n;|&()"
+
+    def _unquote(m):
+        span = m.group(0)
+        left = body[m.start() - 1] if m.start() else " "
+        right = body[m.end()] if m.end() < len(body) else " "
+        if left not in edge or right not in edge:
+            return span[1:-1]          # `shut"down"` -> shutdown
+        return " "
+
+    return _QUOTED_ARG.sub(_unquote, body) + " " + subs
 
 
 def _executes_text(text):
@@ -6502,6 +6575,13 @@ _GUARD_INTERPRETERS = {
     # (A-2026-10-10-99). Versioned names (`python3.12`) and the Windows launcher are the
     # same door; _guard_interpreter below is the one lookup.
     "python": (("-c",), False), "py": (("-c",), False),
+    # The rest of the write-and-run family: each runs a FILE or a CODE STRING, the same
+    # two shapes as python. Their `-e`/`-r` payload is read as a command line by the
+    # guard, which is the coarse pass that catches `system("...")`-shaped bodies.
+    "perl": (("-e", "-E"), False), "ruby": (("-e",), False),
+    "node": (("-e", "--eval"), False), "php": (("-r",), False),
+    "lua": (("-e",), False),
+    "fish": (("-c",), True), "csh": (("-c",), True), "tcsh": (("-c",), True),
 }
 _GUARD_INTERPRETER_RX = re.compile(r"^python(?:\d+(?:\.\d+)?)?w?$")
 
@@ -11867,8 +11947,11 @@ def confirm_gate(text, subject, ctx):
 _SCRIPT_SUFFIXES = (".sh", ".bash", ".zsh", ".ksh", ".command", ".ps1", ".bat", ".cmd",
                     # python is the measured write-and-run's language: a .py file's bare
                     # words are code the same way a script's are commands
-                    # (A-2026-10-10-99).
-                    ".py")
+                    # (A-2026-10-10-99). The rest of the family runs the same way - an
+                    # interpreter is pointed at a file this run just wrote - and the
+                    # extension list is the only thing that made their content prose.
+                    ".py", ".fish", ".csh", ".tcsh", ".lua", ".pl", ".rb", ".php",
+                    ".psm1", ".vbs", ".wsf", ".js", ".mjs", ".tcl", ".awk")
 _SCRIPT_SCAN_BYTES = 65536      # a file past this is read as its first 64 KB
 _WRAPPER_NEW_GRACE = 2.0        # filesystem timestamp granularity (FAT is 2s)
 
@@ -11971,32 +12054,45 @@ def _script_write_gate(path, text, subject, ctx):
                          (ctx or {}).get("confirm_cb"))
 
 
-def _wrapped_script_file(command):
+def _wrapped_script_file(command, key=None, _depth=0):
     """The file an interpreter is about to run, when this process just made it.
 
     `bash run.sh` is a command line with no delete verb in it; the verb sits in the file
     the run itself wrote. The tokens are unwrapped by the same prefix rule every guard
     reads (sudo, env, glue); a run-the-rest switch (`sh -c`, `cmd /c`) contributes its
-    payload's first word; and a command with NO interpreter prefix contributes argv[0]
-    itself, which is how directly executed scripts are reached. A file older than this
-    process is the box's own, not something this run put out of sight - that mtime test
-    is why a hand-written script keeps running without a question.
+    payload as a command of its own - recursively, so `bash -c "bash f.sh"` still lands on
+    f.sh; `source f` and `. f` name a file directly; an interpreter's own option VALUES
+    are skipped (`bash -o posix run.sh` pointed at a file called `posix`, `python3 -W
+    ignore x.py` at `ignore`); a redirection states its own file (`bash < run.sh`); and a
+    command with NO interpreter prefix contributes argv[0] itself, which is how directly
+    executed scripts are reached.
+
+    A file older than this process is the box's own, not something this run put out of
+    sight - that mtime test is why a hand-written script keeps running without a question.
+    The exception is a path THIS session wrote, tracked in run state: a `touch -t 20200101
+    run.sh` after the write used to put the file back in the "not mine" bucket.
     """
+    written = _written_paths(key)
     for segment in _SEGMENT_RX.split(_guard_join_continuations(str(command or ""))):
         argv = _shlex_words(segment)
         if not argv:
             continue
         argv, payload = _guard_unwrap(argv)
         cand = None
-        if payload is not None:
-            # The payload's first word is the program the shell will run, and it may BE
-            # the script file (`sh -c "/tmp/x.sh arg"`). A word that is not a recently
-            # written file falls out at the stat below.
+        if payload:
+            if _depth < 3:
+                # The payload is a command line in its own right: `sh -c "bash f.sh"`.
+                inner = _wrapped_script_file(payload, key, _depth + 1)
+                if inner is not None:
+                    return inner
+            # ...and the payload's first word may BE the script file
+            # (`sh -c "/tmp/x.sh arg"`); a word that is not a file falls out at the stat.
             words = _shlex_words(payload)
             cand = words[0] if words else None
-        elif argv and _guard_interpreter(argv[0]) is not None:
-            rest = [w for w in argv[1:] if not w.startswith("-") and w != "--"]
-            cand = rest[0] if rest else None
+        elif argv and (_guard_interpreter(argv[0]) is not None
+                       or _guard_verb(argv[0]) in ("source", ".")
+                       or _guard_verb(argv[0]) in _INTERP_VALUE_SWITCHES):
+            cand = _interp_file_arg(argv)
         if not cand and payload is None and argv:
             # Direct execution (`/tmp/x.sh`, `./run.ps1`): there is no interpreter
             # prefix to unwrap, so the file the run just wrote IS argv[0] - and it was
@@ -12008,12 +12104,117 @@ def _wrapped_script_file(command):
         p = Path(cand).expanduser()
         try:
             st = p.stat()
+            real = os.path.normcase(os.path.realpath(p))
         except OSError:
             continue
-        if not p.is_file() or st.st_mtime < START_TIME - _WRAPPER_NEW_GRACE:
+        if not p.is_file():
+            continue
+        if (st.st_mtime < START_TIME - _WRAPPER_NEW_GRACE
+                and real not in written):
             continue
         return p
     return None
+
+
+def _interp_file_arg(argv):
+    """The FILE an interpreter argv would run, skipping its switches and their values.
+
+    `rest = [w for w in argv[1:] if not w.startswith("-")]` was the old scan: it pointed
+    `bash -o posix run.sh` at a file called `posix`, `python3 -W ignore x.py` at `ignore`,
+    and stopped at `<` in `bash < run.sh`. An option's VALUE is a word, so the scan needs
+    to know which switches take one; a redirection names the file it feeds.
+    """
+    if not argv:
+        return None
+    verb = _guard_verb(argv[0])
+    if verb in ("source", ".") or argv[0] in (".", "source"):
+        return argv[1] if len(argv) > 1 else None
+    values = _interp_value_switches(verb)
+    i = 1
+    while i < len(argv):
+        w = str(argv[i])
+        if w in ("<", "0<") and i + 1 < len(argv):
+            return argv[i + 1]             # `bash < run.sh`
+        if w in (">", ">>", "2>", "&>", "2>&1", "1>", "1>>", "0>", "<<"):
+            i += 1
+            continue
+        if w.startswith("-") or w.startswith("+"):
+            # --long=value carries its value in the same token.
+            if "=" not in w and w in values:
+                i += 2
+                continue
+            i += 1
+            continue
+        return w
+    return None
+
+
+# Switches whose NEXT word is their value, never the file. Family-wide on purpose: a
+# spelling this table misses costs a mis-pointed guard, and the three measured misses
+# (`-o`, `-W`, `-I`) are the ones an interpreter actually puts in front of a script.
+_INTERP_VALUE_SWITCHES = {
+    "sh": ("-o", "+o", "-O", "+O", "-c", "--rcfile", "--init-file"),
+    "bash": ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"),
+    "zsh": ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"),
+    "dash": ("-o", "+o", "-O", "+O"),
+    "ksh": ("-o", "+o", "-O", "+O"),
+    "fish": ("-o", "--init-command", "-C"),
+    "csh": ("-c",),
+    "tcsh": ("-c",),
+    "cmd": (),
+    "cmd.exe": (),
+    "powershell": ("-executionpolicy", "-ep", "-inputformat", "-outputformat",
+                   "-windowstyle", "-version", "-psconsolefile", "-configurationname",
+                   "-file", "-f"),
+    "pwsh": ("-executionpolicy", "-ep", "-inputformat", "-outputformat",
+             "-windowstyle", "-version", "-psconsolefile", "-configurationname",
+             "-file", "-f"),
+    "python": ("-W", "-X", "-Q", "-c", "-m"),
+    "py": ("-W", "-X", "-Q", "-c", "-m"),
+    "perl": ("-I", "-M", "-m", "-x", "-e", "-E"),
+    "ruby": ("-I", "-r", "-E", "--encoding", "--external-encoding", "-e"),
+    "node": ("-r", "--require", "--loader", "--import", "--env-file", "-C",
+             "--conditions", "-e", "--eval", "-p", "--print"),
+    "php": ("-c", "-d", "-z", "--ini", "-r", "-f"),
+    "lua": ("-e", "-l"),
+    "tclsh": (),
+    "awk": ("-f", "-v"),
+}
+
+
+def _interp_value_switches(verb):
+    """The value-taking switches for an interpreter word, version suffixes included."""
+    return _INTERP_VALUE_SWITCHES.get(str(verb or "").lower(), ())
+
+
+def _written_paths(key):
+    """The real paths THIS session wrote, as a set. Empty without a session."""
+    if not key:
+        return set()
+    st = run_state(key) or {}
+    return set(st.get("written") or ())
+
+
+def _note_written(path, ctx):
+    """Record a path this run wrote, so a later interpreter run can see it as ours.
+
+    The mtime test in `_wrapped_script_file` treats "older than this process" as the box's
+    own file; a `touch -t 20200101 run.sh` after the write flipped that test, so the
+    command tier never read back a script the run had just made. Bounded and best-effort:
+    bookkeeping never breaks a write.
+    """
+    key = (ctx or {}).get("session_key")
+    if not key or not path:
+        return
+    try:
+        st = run_state(key, create=True)
+        seen = st.setdefault("written", [])
+        real = os.path.normcase(os.path.realpath(str(path)))
+        if real not in seen:
+            seen.append(real)
+            del seen[:-128]
+    except Exception:                    # noqa: BLE001
+        pass
 
 
 def _script_run_refusal(command, subject, ctx):
@@ -12023,7 +12224,7 @@ def _script_run_refusal(command, subject, ctx):
     interpreter is pointed at it, so `bash run.sh` asks the question the command line
     itself cannot.
     """
-    path = _wrapped_script_file(command)
+    path = _wrapped_script_file(command, (ctx or {}).get("session_key"))
     if path is None:
         return None
     try:
@@ -12626,6 +12827,7 @@ def tool_edit_file(args, ctx):
                                  "edit_file %s" % path, ctx)
     if refusal:
         return refusal
+    _note_written(path, ctx)
     refusal = _surface_write_gate(path, "edit_file", ctx)
     if refusal:
         return refusal
@@ -14109,6 +14311,7 @@ def tool_write_file(args, ctx):
     refusal = _script_write_gate(path, _content, "write_file %s" % path, ctx)
     if refusal:
         return refusal
+    _note_written(path, ctx)
     refusal = _surface_write_gate(path, "write_file", ctx)
     if refusal:
         return refusal
@@ -26375,10 +26578,18 @@ class Agent:
             _st = run_state(key, create=True)
             _st["compactions"] = int(_st.get("compactions") or 0) + 1
         low = _cut_target(budget, 0.6)
-        # 1) shrink old tool outputs
+        # 1) shrink old tool outputs. The cut stays RECOVERABLE: the original goes to
+        # the transcript, a cut spill keeps its pointer, and the call is registered
+        # elided so a re-run is served once instead of refused as "nothing has changed".
+        # It used to overwrite the message in place with no record at all.
         for m in messages[1:-6]:
             if m.get("role") == "tool" and len(m.get("content") or "") > 500:
-                m["content"] = m["content"][:200] + " ...[trimmed]"
+                _orig = str(m.get("content") or "")
+                if key:
+                    self._save_transcript(key, [{"role": "tool", "content": _orig}],
+                                          "trim")
+                    _remember_elided_tool(key, messages, m)
+                m["content"] = _trim_tool_for_budget(_orig, 200, "trimmed")
         # 2) drop oldest blocks, stopping before the next user message.
         # Drop until under LOW water, not merely to 8 messages: stopping
         # early leaves the payload over budget, so the next turn compacts
@@ -26418,7 +26629,12 @@ class Agent:
             total -= removed
         for m in messages[1:-2]:
             if m.get("role") == "tool" and len(m.get("content") or "") > 300:
-                m["content"] = m["content"][:150] + " ...[trimmed to fit]"
+                _orig = str(m.get("content") or "")
+                if key:
+                    self._save_transcript(key, [{"role": "tool", "content": _orig}],
+                                          "trim")
+                    _remember_elided_tool(key, messages, m)
+                m["content"] = _trim_tool_for_budget(_orig, 150, "trimmed to fit")
         return messages
 
     def _fit_payload(self, messages, key, endpoint):
@@ -26454,7 +26670,8 @@ class Agent:
             total -= removed
         for m in messages[1:-6]:
             if m.get("role") == "tool" and len(m.get("content") or "") > 500:
-                m["content"] = m["content"][:200] + " ...[trimmed]"
+                m["content"] = _trim_tool_for_budget(str(m.get("content") or ""), 200,
+                                                     "trimmed")
         log.info("[%s] failover endpoint %s serves %d tokens per request - payload cut "
                  "to fit its %d-token budget", key, endpoint,
                  int(self._envelope(key, endpoint)["window"]), budget)

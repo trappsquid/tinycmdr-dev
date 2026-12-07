@@ -96,6 +96,55 @@ lands in sessions/<key>.transcript.jsonl, and a compaction shows up in the usage
             check(not any("answer 399" in (r.get("content") or "") for r in rows),
                   "the newest exchange (still live) is NOT duplicated into the transcript")
             check(all(r.get("why") == "compact" for r in rows), "each line says why it was written")
+
+            # ---- the step-1 TRIM is recoverable, not a silent shred ----------------
+            # It overwrote a >500-char tool result with content[:200] and kept no record:
+            # the transcript never saw it, and a spilled result lost the spill pointer
+            # that was the only route back to text still on disk. The call itself stayed
+            # in the dedupe cache, so a re-run was refused as "nothing has changed" while
+            # the result was gone (C-2026-12-06-12).
+            spill_rel = "spill/0123456789abcdef.txt"
+            big = ("line of ordinary tool output, nothing special here\n" * 2000
+                   + "the FULL text was written to %s. Nothing was dropped\n" % spill_rel)
+            trim = fb._trim_tool_for_budget(big, 200)
+            check(len(trim) < len(big), "the trim really cuts the result")
+            check(spill_rel in trim,
+                  "a spilled result keeps its spill pointer through the trim")
+            check("cut for the context budget" in trim,
+                  "...and names the cut instead of reading as the whole result")
+            check(fb._trim_tool_for_budget("short", 200) == "short",
+                  "a result under the head length is untouched")
+
+            k2 = "trim-session"
+            calls = [{"id": "call-1", "type": "function",
+                      "function": {"name": "shell",
+                                   "arguments": '{"command": "du -sh /"}'}}]
+            conv = [{"role": "system", "content": "sys"},
+                    {"role": "user", "content": "check the disk"},
+                    {"role": "assistant", "content": "", "tool_calls": calls},
+                    {"role": "tool", "tool_call_id": "call-1", "content": big},
+                    {"role": "assistant", "content": "done"},
+                    {"role": "user", "content": "thanks"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "one more"},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "user", "content": "and again"},
+                    {"role": "assistant", "content": "ok"}]
+            fb.AGENT._compact(conv, k2)
+            tool_msg = next(m for m in conv if m.get("role") == "tool")
+            check(len(tool_msg.get("content") or "") < len(big),
+                  "compaction trimmed the old tool result")
+            check(spill_rel in (tool_msg.get("content") or ""),
+                  "...and the spill pointer survived it")
+            tp2 = fb.SESSIONS_DIR / f"{k2}.transcript.jsonl"
+            rows2 = ([json.loads(l) for l in tp2.read_text(encoding="utf-8").splitlines()
+                      if l.strip()] if tp2.exists() else [])
+            check(any(r.get("why") == "trim" and spill_rel in (r.get("content") or "")
+                      for r in rows2),
+                  "the ORIGINAL result is in the transcript, byte for byte")
+            sig = fb._call_sig("shell", '{"command": "du -sh /"}')
+            check(fb._elided_note(k2, sig),
+                  "the trimmed call is registered elided, so a re-run is served once")
             # -- search_sessions reads BOTH shapes that live in sessions/ -----------
             # A carry sidecar (*.carry.json) has a dict root and sorted() puts it BEFORE the
             # transcript, so the old loop iterated its string keys and died with "'str' object
