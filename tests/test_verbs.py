@@ -130,6 +130,42 @@ def _body():
                 check("the fix-up is a no-op where the execute bit does not exist",
                       launcher.read_text(encoding="utf-8").startswith("#!"))
 
+        # ---- the launcher checks the interpreter it picks ---------------------
+        # macOS's /usr/bin/python3 is 3.9 and this build needs 3.10; the shim only asked
+        # whether a candidate could `import sys`, so the user got a SyntaxError from
+        # inside tinycmdr.py instead of one sentence naming the requirement.
+        _shim_dir = Path(tempfile.mkdtemp(prefix="fbtest-shim-"))
+        # The repo's own shim (the staged copy above was replaced with a two-line stub
+        # by the executable-bit check).
+        _src_shim = BASE / "tinycmdr"
+        if _src_shim.exists() and os.name == "posix":
+            import shutil as _shutil
+            _shim = _shim_dir / "tinycmdr"
+            _shutil.copy2(_src_shim, _shim)
+            _shim.chmod(0o755)
+            (_shim_dir / "tinycmdr.py").write_text("VERSION = 'x'\n", encoding="utf-8")
+            _old = _shim_dir / "python3.9"
+            _old.write_text('#!/bin/sh\n'
+                            'case "$*" in\n'
+                            '  *"raise SystemExit"*) exit 1 ;;\n'
+                            '  *print*) echo "3.9" ;;\n'
+                            'esac\n'
+                            'exit 0\n', encoding="utf-8")
+            _old.chmod(0o755)
+            _env = dict(os.environ, TINYCMDR_PYTHON=str(_old))
+            _got = subprocess.run([str(_shim), "version"], capture_output=True, text=True,
+                                  env=_env, timeout=60)
+            _out = (_got.stdout or "") + (_got.stderr or "")
+            check("the launcher refuses a 3.9 interpreter by name",
+                  _got.returncode == 127 and "3.10" in _out and "3.9" in _out, _out[-200:])
+            _env["TINYCMDR_PYTHON"] = str(_shim_dir / "no-such-python")
+            _got = subprocess.run([str(_shim), "version"], capture_output=True, text=True,
+                                  env=_env, timeout=60)
+            _out = (_got.stdout or "") + (_got.stderr or "")
+            check("...and a missing interpreter is named, not traced back",
+                  _got.returncode == 127 and "no-such-python" in _out, _out[-200:])
+            _shutil.rmtree(_shim_dir, ignore_errors=True)
+
         # ---- update prunes the project's kit (and this list DELETES) ------------------
         # `update` used to git-pull the whole repo, so user machines accumulated the test
         # suites, the CI workflow, the docs and the maintenance kit. It now deletes those BY
@@ -2506,6 +2542,24 @@ def _body():
               fb.VERB_HELP[-220:])
         check("VERB_HELP stopped teaching the retired prefix", "/cmdr " not in fb.VERB_HELP,
               fb.VERB_HELP[-220:])
+        # ---- the reasoning verb: the history policy is a surface, not a config key -----
+        # Last on purpose: `config set` re-reads config.json and applies it, so a write here
+        # must not land between checks that depend on the in-memory test config.
+        rc, out, err = call(fb, ["reasoning", "replay"])
+        check("reasoning replay prints the history policy and the command",
+              rc == 0 and "replay:" in out and "reasoning replay" in out, out)
+        rc, out, err = call(fb, ["reasoning", "replay", "always"])
+        check("reasoning replay always is a verb, not a config key",
+              rc == 0 and fb.CONFIG["llm"]["replay_reasoning"] == "always", (rc, out, err))
+        rc, out, err = call(fb, ["reasoning", "cap", "4000"])
+        check("reasoning cap sets the completed-turn bound",
+              rc == 0 and fb.CONFIG["llm"]["replay_reasoning_max_chars"] == 4000,
+              (rc, out, err))
+        rc, out, err = call(fb, ["reasoning", "replay", "auto"])
+        check("reasoning replay auto restores the learned policy",
+              rc == 0 and fb.CONFIG["llm"]["replay_reasoning"] in (True, "true"),
+              (rc, out, err))
+
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
@@ -2696,22 +2750,6 @@ def _body():
     rc, out, err = call(fb, ["tasks"])
     check("H1: `tasks` is no longer a verb (the ledger was removed)",
           rc == 2 and "unknown verb" in err, (rc, err[:120]))
-
-    # ---- the reasoning verb: the history policy is a surface, not a config key -----
-    # Last on purpose: `config set` re-reads config.json and applies it, so a write here
-    # must not land between checks that depend on the in-memory test config.
-    rc, out, err = call(fb, ["reasoning", "replay"])
-    check(rc == 0 and "replay:" in out and "reasoning replay" in out,
-          "reasoning replay prints the history policy and the command", out)
-    rc, out, err = call(fb, ["reasoning", "replay", "always"])
-    check(rc == 0 and fb.CONFIG["llm"]["replay_reasoning"] == "always",
-          "reasoning replay always is a verb, not a config key", (rc, out, err))
-    rc, out, err = call(fb, ["reasoning", "cap", "4000"])
-    check(rc == 0 and fb.CONFIG["llm"]["replay_reasoning_max_chars"] == 4000,
-          "reasoning cap sets the completed-turn bound", (rc, out, err))
-    rc, out, err = call(fb, ["reasoning", "replay", "auto"])
-    check(rc == 0 and fb.CONFIG["llm"]["replay_reasoning"] in (True, "true"),
-          "reasoning replay auto restores the learned policy", (rc, out, err))
 
     print()
     _tail()

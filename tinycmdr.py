@@ -50460,6 +50460,13 @@ def _replay_reasoning_state():
     return state, cap
 
 
+# A boolean key that also takes named words: the code reads them, so the setter must
+# write them. llm.replay_reasoning ships as a boolean and _replay_reasoning_ok adds "off"
+# (never) and "always" (before the endpoint has proved it) - the two states a boolean
+# cannot spell.
+_BOOL_EXTRA_WORDS = {("llm", "replay_reasoning"): ("off", "always")}
+
+
 def _verb_reasoning(rest):
     """`reasoning [level]`, `reasoning replay [always|auto|off]`, `reasoning cap <n>`.
 
@@ -50784,12 +50791,19 @@ def _verb_config(rest):
         # config is the schema here, so this catches the whole class (32 keys today),
         # not that one key.
         schema = DEFAULT_CONFIG.get(section)
+        _extra_words = _BOOL_EXTRA_WORDS.get((section, key), ())
         if isinstance(schema, dict) and isinstance(schema.get(key), bool) \
                 and not isinstance(value, bool):
-            print("%s is a boolean in the shipped config, so it takes true or false: %s "
-                  "would be stored as a string, and every non-empty string reads as true"
-                  % (path, json.dumps(value)), file=sys.stderr)
-            return 2
+            # Two keys are a boolean AND a word, because the code reads both spellings:
+            # `reasoning replay always` writes this key, and refusing it here made the
+            # verb unable to set a value its own reader understands.
+            if isinstance(value, str) and value.strip().lower() in _extra_words:
+                value = value.strip().lower()
+            else:
+                print("%s is a boolean in the shipped config, so it takes true or false: "
+                      "%s would be stored as a string, and every non-empty string reads as "
+                      "true" % (path, json.dumps(value)), file=sys.stderr)
+                return 2
         if (section, key) in _TRI_STATE_CONFIG_KEYS:
             # A tri-state key ships as the word "auto" and still takes true/false: the
             # boolean is the natural spelling, and a typo must not become a truthy

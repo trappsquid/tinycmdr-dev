@@ -246,6 +246,18 @@ def main():
         check("...and the remote did not move", remote_tip == local_first,
               (remote_tip, local_first))
 
+        # 1b. the same string in an ANNOTATED TAG's message. A tag is its own object, so
+        # `git log` never reads it and the commit-message check above cannot see it; the
+        # message ships with the tag and is as published as a commit subject.
+        _run(["git", "commit", "-q", "--amend", "-m", "fix: tidy the installer"], work)
+        _run(["git", "tag", "-a", "v9.9.9", "-m", "release BANANA-TOKEN-9 notes"], work)
+        bad_tag = _run(["git", "push", "-q", "origin", "refs/tags/v9.9.9"], work, rules_env)
+        check("...and one whose TAG MESSAGE carries it",
+              bad_tag.returncode != 0
+              and "BANANA-TOKEN-9" in (bad_tag.stdout + bad_tag.stderr),
+              (bad_tag.returncode, (bad_tag.stdout + bad_tag.stderr).strip()[:200]))
+        _run(["git", "tag", "-d", "v9.9.9"], work)
+
         # 2. the same string in a FILE, and the push is still refused
         _run(["git", "commit", "-q", "--amend", "-m", "fix: tidy the installer"], work)
         (work / "NOTES.md").write_text("token: BANANA-TOKEN-9\n", encoding="utf-8")

@@ -151,8 +151,29 @@ def scan_blobs(shas: list[str], seen: dict[str, list[str]] | None = None) -> lis
     return problems
 
 
-def scan_history() -> list[str]:
+def scan_tags() -> list[str]:
+    """Annotated TAG messages: the one published text no commit scan reaches.
+
+    A tag object is its own object, and every other mode here reads commits (`git log`,
+    `rev-list --objects`). So a private note written as `git tag -a v1.2 -m "..."` was
+    published with the tag and never graded. A lightweight tag has no message of its own
+    (its commit is scanned already), so only tag OBJECTS are read.
+    """
     problems = []
+    for name in (git("tag", "-l").stdout or "").split():
+        if not name:
+            continue
+        kind = git("cat-file", "-t", "refs/tags/" + name).stdout.strip()
+        if kind != "tag":
+            continue
+        body = git("tag", "-l", "--format=%(contents)", name).stdout
+        for h in hits(body or ""):
+            problems.append(f"tag {name}: {h}")
+    return problems
+
+
+def scan_history() -> list[str]:
+    problems = scan_tags()
     log = git("log", "--all", "--format=%H%x09%s").stdout
     for line in log.split("\n"):
         if not line.strip():
@@ -212,6 +233,9 @@ def scan_range(ranges: list[str], new_branches: list[str] | None = None) -> list
     added in commit 1 and removed in commit 2 used to pass.
     """
     problems = scan_tree()
+    # A tag's MESSAGE is its own object and is not in any commit range, so a push that
+    # carries or republishes a tag is graded for it here.
+    problems += scan_tags()
     ranges = [r if (".." in r or r.endswith("^!")) else r + "^!" for r in ranges]
     for rng in ranges:
         problems += _scan_objects([rng])

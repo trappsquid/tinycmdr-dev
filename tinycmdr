@@ -32,22 +32,52 @@ case "$(uname -s 2>/dev/null)" in
         ;;
 esac
 
+# A candidate has to RUN and be new enough. The harness needs 3.10 (tomllib, the
+# `X | Y` type spelling), and a macOS box's /usr/bin/python3 is 3.9: the old probe only
+# asked whether it could `import sys`, so the shim picked 3.9 and the user got a syntax
+# error from inside tinycmdr.py instead of a sentence naming the requirement.
+OLD_PY=""
+_py_ok() {
+    "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' \
+        >/dev/null 2>&1
+}
+_note_old() {
+    _v="$("$1" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)" || _v="?"
+    OLD_PY="${OLD_PY}${OLD_PY:+, }$1 ($_v)"
+}
 PY="${TINYCMDR_PYTHON:-}"
+if [ -n "$PY" ] && ! _py_ok "$PY"; then
+    # An explicit choice is still checked: a 3.9 named by hand cannot run this build, and
+    # the sentence that says so is worth more than the SyntaxError it would produce.
+    _note_old "$PY"
+    echo "tinycmdr: needs Python 3.10 or newer; TINYCMDR_PYTHON is $OLD_PY" >&2
+    exit 127
+fi
 if [ -z "$PY" ]; then
     # A candidate is only a python if it can RUN: on a host with the Windows Store
     # app-alias shim, /usr/bin/python3 exists and prints an advert instead.
     for c in "$HERE/venv/bin/python" "$HERE/.python/bin/python3" \
              /usr/bin/python3 /usr/local/bin/python3; do
-        if [ -x "$c" ] && "$c" -c "import sys" >/dev/null 2>&1; then PY="$c"; break; fi
+        if [ -x "$c" ]; then
+            if _py_ok "$c"; then PY="$c"; break; fi
+            _note_old "$c"
+        fi
     done
 fi
 if [ -z "$PY" ]; then
     for c in python3 python; do
-        if command -v "$c" >/dev/null 2>&1 && "$c" -c "import sys" >/dev/null 2>&1; then PY="$(command -v "$c")"; break; fi
+        if command -v "$c" >/dev/null 2>&1; then
+            if _py_ok "$c"; then PY="$(command -v "$c")"; break; fi
+            _note_old "$c"
+        fi
     done
 fi
 if [ -z "$PY" ]; then
-    echo "tinycmdr: no python found - set TINYCMDR_PYTHON to an interpreter" >&2
+    if [ -n "$OLD_PY" ]; then
+        echo "tinycmdr: needs Python 3.10 or newer; found $OLD_PY. Set TINYCMDR_PYTHON to a 3.10+ interpreter" >&2
+    else
+        echo "tinycmdr: no python found - set TINYCMDR_PYTHON to an interpreter" >&2
+    fi
     exit 127
 fi
 
