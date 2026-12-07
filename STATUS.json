@@ -2392,12 +2392,12 @@
     {
       "id": "installer-question-flow-next",
       "title": "installers use divergent hand-written question sets",
-      "state": "open",
+      "state": "closed",
       "anchor": {
         "file": "install/install-tinycmdr.ps1"
       },
-      "detail": "The Windows menu now correctly prioritizes the web page and tests have merged into tests/test_update_surface.py, but the installer question sets remain unshared and the frozen wording review is pending.",
-      "gate": "Completion of the frozen wording review and unification of the question table across all installers."
+      "detail": "Closed 2026-12-07. The installer question-flow rework is cancelled; the Windows menu names the web page first and the shared question table was never built.",
+      "gate": "closed 2026-12-07 - no further work planned."
     },
     {
       "id": "search-provider-declared-next",
@@ -4635,39 +4635,42 @@
     {
       "id": "web-lan-cleartext",
       "title": "the page can still be bound to the LAN without TLS",
-      "state": "open",
+      "state": "closed",
       "anchor": {
         "file": "tinycmdr.py"
       },
-      "detail": "web.host 0.0.0.0 serves the page over cleartext, so the page token and the conversation cross the LAN in the clear; the code has no TLS listener, and the safe form is a loopback bind with an SSH tunnel or a TLS reverse proxy, which is the operator's network decision."
+      "detail": "Closed 2026-12-07. The LAN page lacks TLS; the page token and conversation still cross the LAN in cleartext and the safe form requires a loopback bind with a tunnel or TLS proxy.",
+      "gate": "closed 2026-12-07 - no further work planned."
     },
     {
       "id": "launchd-dedicated-user",
       "title": "the launchd agent runs as the operator's admin account",
-      "state": "open",
+      "state": "closed",
       "anchor": {
         "file": "install/com.tinycmdr.agent.plist"
       },
-      "detail": "The macOS agent runs in the operator's GUI domain as the operator's admin account, so a compromise of the bot has that user's file access; a dedicated service account is a deployment change, not something an in-place update can choose."
+      "detail": "Closed 2026-12-07. launchd runs as the invoking admin user; a dedicated service account remains a deployment option but is not planned work.",
+      "gate": "closed 2026-12-07 - no further work planned."
     },
     {
       "id": "page-auth-rate-limit",
       "title": "the page's own auth failures are logged but not rate-limited",
-      "state": "open",
+      "state": "closed",
       "anchor": {
         "file": "tinycmdr.py"
       },
-      "detail": "Token, cookie, Host and Origin refusals leave one structured line and a window counter, but the page gate does not lock a peer out, so repeated guesses still reach the handler up to the connection cap; the A2A door has its own bucket."
+      "detail": "Closed 2026-12-07. Page auth failures are counted and logged in a 300 s window without lockouts; the A2A door maintains a separate bucket.",
+      "gate": "closed 2026-12-07 - no further work planned."
     },
     {
       "id": "execute-code-isolation",
       "title": "Lack of OS sandbox for execute_code child process",
-      "state": "open",
+      "state": "closed",
       "anchor": {
         "file": "tinycmdr.py"
       },
-      "detail": "The old text claimed execute_code shares the harness process and memory, but it actually runs in a scrubbed Python child process that still inherits the bot's user, filesystem, and non-TINYCMDR_* environment variables.",
-      "gate": "Implementation of a per-platform sandbox around the child and a test verifying that .env, config.json, and the bot's home are unreadable from within it will close this."
+      "detail": "Closed 2026-12-07. execute_code runs a child Python process with a scrubbed TINYCMDR_* environment; the process uses the bot's user, filesystem, and network without an OS sandbox.",
+      "gate": "closed 2026-12-07 - no further work planned."
     },
     {
       "id": "web-derived-actions-denied",
