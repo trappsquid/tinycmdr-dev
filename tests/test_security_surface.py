@@ -125,9 +125,9 @@ try:
     card, err = fb.a2a_fetch_card("https://peer.example", "PEER-TOKEN", 5)
     check("a public card fetch succeeds", card and not err, (card, err))
     get_kw = _a2a_calls[-1][2]
-    check("a public card fetch sends no bearer",
-          "Authorization" not in (get_kw.get("headers") or {}), get_kw)
-    check("a public card fetch does not follow redirects",
+    check("a card fetch carries the configured bearer",
+          "Authorization" in (get_kw.get("headers") or {}), get_kw)
+    check("a card fetch does not follow redirects",
           get_kw.get("allow_redirects") is False, get_kw)
     fb.a2a_post("https://peer.example", "PEER-TOKEN",
                 {"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {}}, 5)

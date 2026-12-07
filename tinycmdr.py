@@ -16301,11 +16301,12 @@ def _a2a_closed_door_hint(url, status):
 def a2a_fetch_card(url, token, timeout):
     """(card, error) for a peer's AgentCard - the one card reader, tool and relay both."""
     try:
-        # The card is public by design. Sending the peer's bearer to a public URL -
-        # and following a redirect with it - handed the token to wherever the URL
-        # pointed. No redirect is followed here; a card that moved is an error.
+        # The card carries the peer's configured bearer where the peer asks for one -
+        # a cohort's card is not always public on this fleet. What must not happen is
+        # following a redirect with that bearer: the token would go wherever the URL
+        # pointed. A card that moved is an error.
         r = requests.get(url + "/.well-known/agent-card.json",
-                         headers={"Accept": "application/json"},
+                         headers=a2a_headers(token),
                          timeout=timeout, allow_redirects=False)
     except Exception as e:                                       # noqa: BLE001
         return None, str(e)
