@@ -160,14 +160,30 @@ print(json.dumps({"argv": sys.argv[1:]}))
                                (["--once", "reply with READY"], ["--once", "reply with READY"]),
                                (["model", "use", "main"], ["model", "use", "main"])):
                 check_pass_through(run_posix, "posix", args, want)
+
+            # The import launcher is what makes a short verb cheap: a script run is
+            # compiled every time, an imported module reuses its bytecode cache. The
+            # stub is tiny, but the pyc appears (or does not) for the same reason.
+            _pdir = stage("tinycmdr")
+            _env2 = dict(os.environ, TINYCMDR_PYTHON=sys.executable)
+            _env2.pop("PYTHONPATH", None)
+            _env2.pop("PYTHONDONTWRITEBYTECODE", None)
+            subprocess.run(["sh", os.path.join(_pdir, "tinycmdr"), "version"],
+                           capture_output=True, text=True, timeout=120, env=_env2,
+                           cwd=_pdir)
+            _pyc_dir = os.path.join(_pdir, "__pycache__")
+            _pyc = os.listdir(_pyc_dir) if os.path.isdir(_pyc_dir) else []
+            check("posix: the launcher runs the build as an import, so bytecode is cached",
+                  any(_n.startswith("tinycmdr") and _n.endswith(".pyc") for _n in _pyc),
+                  _pyc)
         else:
             sh = open(os.path.join(ROOT, "tinycmdr"), encoding="utf-8").read()
             check("posix: nothing is added for the bare case (checked as text on Windows; "
                   "MSYS rewrites $0)",
                   'if [ "$#" -eq 0 ]' not in sh
-                  and 'exec "$PY" "$HERE/tinycmdr.py" "$@"' in sh, sh[-220:])
+                  and 'runpy.run_module("tinycmdr"' in sh, sh[-260:])
             check("posix: real arguments still pass through",
-                  'exec "$PY" "$HERE/tinycmdr.py" "$@"' in sh, sh[-220:])
+                  '"$HERE/tinycmdr.py" "$@"' in sh, sh[-260:])
 
         print("\n== the bot lane still starts without a shim ==")
         app = os.path.join(ROOT, "tinycmdr.py")
@@ -193,6 +209,8 @@ print(json.dumps({"argv": sys.argv[1:]}))
             raw = open(os.path.join(ROOT, name), "rb").read()
             if name.endswith(".cmd"):
                 check("%s is CRLF" % name, raw.count(b"\r\n") == raw.count(b"\n"), "LF-only .cmd")
+                check("...and runs the build through the import launcher",
+                      b"runpy.run_module('tinycmdr'" in raw, raw[-220:])
             check("%s does not invent flags for real arguments" % name,
                   b'%*' in raw if name.endswith(".cmd") else b'"$@"' in raw,
                   "the pass-through is gone")

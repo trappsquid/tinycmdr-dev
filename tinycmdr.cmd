@@ -39,10 +39,16 @@ if /i "%~1"=="update" goto tc_update
 REM No arguments means the PAGE (the build's no-argument start), so nothing is added; a
 REM terminal session is the deliberate choice (`tinycmdr cli`). The bot keeps starting the
 REM way it always has: the scheduled task runs tinycmdr.py itself.
+REM Run the build as an IMPORT, not as a script: a script is compiled on every start
+REM (measured 2026-12-07: 0.28s direct against 0.10s from the bytecode cache), and an
+REM imported module reuses __pycache__. The install path rides in the command line so
+REM `tinycmdr proc` still finds the process; "%HERE%." avoids a trailing backslash
+REM before a quote (cmd's parser eats the quote after one).
+set "LAUNCH=import os,runpy,sys; sys.path.insert(0,sys.argv[1]); sys.argv=[os.path.join(sys.argv[1],'tinycmdr.py')]+sys.argv[2:]; runpy.run_module('tinycmdr',run_name='__main__')"
 if "%~1"=="" (
-    "%PY%" "%HERE%tinycmdr.py"
+    "%PY%" -c "%LAUNCH%" "%HERE%."
 ) else (
-    "%PY%" "%HERE%tinycmdr.py" %*
+    "%PY%" -c "%LAUNCH%" "%HERE%." %*
 )
 exit /b %ERRORLEVEL%
 
@@ -60,7 +66,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "try { [Net.ServicePointM
 exit /b %ERRORLEVEL%
 
 :tc_update_local
-"%PY%" "%HERE%tinycmdr.py" %*
+"%PY%" -c "%LAUNCH%" "%HERE%." %*
 exit /b %ERRORLEVEL%
 
 :findpy

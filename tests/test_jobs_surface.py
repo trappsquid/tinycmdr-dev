@@ -788,6 +788,33 @@ below then fail):
             check("b99" in out and not out.startswith("RAISED"),
                   "list survives a legacy row whose command is not a string", out)
 
+            # ---- retention: an old finished job, its log and an orphan log go
+            _gm = run_proc.__globals__
+            _old_ts = time.time() - 40 * 86400
+            _stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_old_ts))
+            _ret_log = workdir / "logs" / "proc-bRET.log"
+            _ret_in = workdir / "logs" / "proc-bRET.in"
+            _orphan = workdir / "logs" / "proc-bORPH.log"
+            for _p in (_ret_log, _ret_in, _orphan):
+                _p.write_text("old job output", encoding="utf-8")
+                os.utime(_p, (_old_ts, _old_ts))
+            table = json.loads(jobs_file.read_text(encoding="utf-8"))
+            table["bRET"] = {"pid": None, "command": "old", "log": str(_ret_log),
+                             "in": str(_ret_in), "started": _stamp}
+            jobs_file.write_text(json.dumps(table), encoding="utf-8")
+            _gm["_RETENTION_DONE"] = False
+            _jobs = _gm["_load"]()
+            check("retention: a finished job past the window is dropped from the table",
+                  "bRET" not in _jobs, sorted(_jobs))
+            check("...and its log and stdin spool go with it",
+                  not _ret_log.exists() and not _ret_in.exists())
+            check("...and a proc log with no row is dropped too", not _orphan.exists())
+            _jobs = _gm["_load"]()
+            _jobs["bLIVE"] = {"pid": os.getpid(), "command": "live", "log": "",
+                              "in": "", "started": _stamp}
+            _changed = _gm["_retention"](_jobs)
+            check("retention: a live job is never dropped", "bLIVE" in _jobs, _changed)
+
             # ---- A-128: a wait_for spec is validated before the job is spawned
             for wf in ({"log": "("}, {"timeout": "abc"}, {"port": "nope"}, "soon",
                        {"port": 70000}):

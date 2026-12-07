@@ -15,6 +15,7 @@ pattern deleted - a gate that cannot fail grades nothing.
 import ast
 import importlib.util
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -104,6 +105,73 @@ for _sec, _vals in _example.items():
         if _key not in ((_default or {}).get(_sec) or set()):
             _extra.append("%s.%s" % (_sec, _key))
 check("the example has no unread non-default key", not _extra, _extra)
+
+# ---- the static known-key table must equal the derivation ------------------------
+# tinycmdr.py used to derive this schema at runtime by reading its own source and running
+# five regexes over it, once per process (measured 2026-12-07: 30 ms). It is a table now,
+# and this is what keeps the table honest: the sources are re-derived here from the tree
+# itself, so a key added to DEFAULT_CONFIG, the example or a CONFIG[...] read without a
+# matching table entry fails the gate with the key named.
+_src_text = (BASE / "tinycmdr.py").read_text(encoding="utf-8")
+_known_table = {}
+for _node in _tree.body:
+    if (isinstance(_node, ast.Assign)
+            and any(getattr(_t, "id", None) == "_KNOWN_CONFIG_KEYS"
+                    for _t in _node.targets)
+            and isinstance(_node.value, ast.Dict)):
+        for _k, _v in zip(_node.value.keys, _node.value.values):
+            if not (isinstance(_k, ast.Constant) and isinstance(_k.value, str)):
+                continue
+            if (isinstance(_v, ast.Call)
+                    and getattr(_v.func, "id", None) == "frozenset"
+                    and _v.args and isinstance(_v.args[0], ast.Set)):
+                _known_table[_k.value] = {
+                    _e.value for _e in _v.args[0].elts
+                    if isinstance(_e, ast.Constant) and isinstance(_e.value, str)}
+        break
+check("the static known-key table can be read from the tree", bool(_known_table),
+      sorted(_known_table))
+
+# `(CONFIG.get("llm") or {}).get("x")` is the same read as CONFIG["llm"].get("x").
+_flat = re.sub(r'(CONFIG\s*\.\s*get\(\s*["\'][a-z_]+["\']\s*)\)\s*or\s*\{\}',
+               r"\1", _src_text)
+_derived = {}
+for _sec, _vals in (_default or {}).items():
+    _keys = {k for k in _vals if not k.startswith("_")}
+    _ex = _example.get(_sec) if isinstance(_example.get(_sec), dict) else {}
+    _keys |= {k for k in _ex if not k.startswith("_")}
+    _esc = re.escape('"%s"' % _sec)
+    for _pat in (
+            r'CONFIG\[\s*%s\s*\]\s*\.\s*get\(\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']'
+            % _esc,
+            r'CONFIG\[\s*%s\s*\]\[\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']' % _esc,
+            r'CONFIG\.get\(\s*%s\s*,\s*\{\}\s*\)\s*\.\s*get\(\s*'
+            r'["\']([A-Za-z_][A-Za-z0-9_]*)["\']' % _esc,
+            r'CONFIG\.get\(\s*%s\s*\)\s*\.\s*get\(\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']'
+            % _esc,
+            r'CONFIG\.get\(\s*%s\s*,\s*\{\}\s*\)\[\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']'
+            % _esc):
+        _keys |= set(re.findall(_pat, _flat))
+    _derived[_sec] = _keys
+
+_missing_keys = sorted("%s.%s" % (_sec, _k)
+                       for _sec, _ks in _derived.items()
+                       for _k in _ks - _known_table.get(_sec, set()))
+_extra_keys = sorted("%s.%s" % (_sec, _k)
+                     for _sec, _ks in _known_table.items()
+                     for _k in _ks - _derived.get(_sec, set()))
+_unknown_sections = sorted(set(_known_table) - set((_default or {}).keys()))
+check("the static table names every key a source reads", not _missing_keys, _missing_keys)
+check("...and carries no key no source reads", not _extra_keys, _extra_keys)
+check("...and no section the shipped defaults do not have", not _unknown_sections,
+      _unknown_sections)
+# Falsify the comparison: drop one real key from the table and the check must name it.
+_broken = {_sec: set(_ks) for _sec, _ks in _known_table.items()}
+_broken.get("agent", set()).discard("max_steps")
+_broken_missing = [k for _sec, _ks in _derived.items()
+                   for k in _ks - _broken.get(_sec, set())]
+check("...and a key removed from the table is caught", bool(_broken_missing),
+      _broken_missing[:3])
 
 work = Path(tempfile.mkdtemp(prefix="fbcfg-"))
 try:

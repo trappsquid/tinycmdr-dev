@@ -82,6 +82,20 @@ in a temp tree, no network and no Mattermost connection.
         d.mkdir(parents=True, exist_ok=True)
         return d
 
+    def test_the_registry_loads_on_first_use():
+        """A verb that never touches tools must not execute tools/*.py at import."""
+        d = tool_files_dir("lazy")
+        (d / "lazyone.py").write_text(
+            'NAME = "lazyone"\nDESCRIPTION = "a lazy drop-in"\n'
+            'SCHEMA = {"type": "object", "properties": {}}\n'
+            'def run(args, ctx):\n    return "ok"\n', encoding="utf-8")
+        reg = fb.ToolRegistry(d)
+        check("registry: constructing it runs no tool file", reg._tools_loaded is False,
+              reg._tools_loaded)
+        names = sorted(reg.custom)
+        check("registry: the first read loads the tool", names == ["lazyone"], names)
+        check("...and remembers that it loaded", reg._tools_loaded is True)
+
 
     # ---------------------------------------------------------------- the shapes
 
@@ -998,6 +1012,39 @@ capability is told so instead of being guessed at.
         else:
             fb.CONFIG["agent"]["skills_index_max_chars"] = _keep_index_cap
         shutil.rmtree(_skcap, ignore_errors=True)
+
+    # The index is CACHED on the runbooks' own stats: a prompt build reads it once per
+    # run, and every read used to parse every SKILL.md again. The cache must never hide an
+    # edit, an added runbook or a removed one.
+    _skc = Path(tempfile.mkdtemp(prefix="fbskills-cache-"))
+    (_skc / "a").mkdir()
+    (_skc / "a" / "SKILL.md").write_text(
+        "---\nname: cache-a\ndescription: first\n---\nbody\n",
+        encoding="utf-8", newline="\n")
+    _keep_cache_dir = fb.SKILLS_DIR
+    try:
+        fb.SKILLS_DIR = _skc
+        _first = fb.skill_index()
+        _again = fb.skill_index()
+        check("skill_index: a repeated scan returns the same view",
+              [s["name"] for s in _first] == [s["name"] for s in _again] == ["cache-a"],
+              ([s["name"] for s in _first], [s["name"] for s in _again]))
+        (_skc / "a" / "SKILL.md").write_text(
+            "---\nname: cache-a\ndescription: second\n---\nbody\n",
+            encoding="utf-8", newline="\n")
+        check("...and an edited runbook is not frozen out",
+              [s["desc"] for s in fb.skill_index()] == ["second"],
+              [s["desc"] for s in fb.skill_index()])
+        (_skc / "b").mkdir()
+        (_skc / "b" / "SKILL.md").write_text(
+            "---\nname: cache-b\ndescription: added\n---\nbody\n",
+            encoding="utf-8", newline="\n")
+        check("...and an added runbook appears",
+              [s["name"] for s in fb.skill_index()] == ["cache-a", "cache-b"],
+              [s["name"] for s in fb.skill_index()])
+    finally:
+        fb.SKILLS_DIR = _keep_cache_dir
+        shutil.rmtree(_skc, ignore_errors=True)
 
     # The knob a reader can move must be in the file a reader opens: `skills_index_max_chars`
     # bounded the skills index (the one prompt budget that grows with the operator's OWN

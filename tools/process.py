@@ -477,14 +477,27 @@ def discard_probe(state):
             pass
 
 
+_RETENTION_DAYS = 30      # a finished job's row and log are evidence for this long
+_RETENTION_DONE = False   # once per process: the prune is not repeated on every read
+
+
 def _load():
     """The table, under the same lock the writers take (re-entrant, so a caller already
     inside a read-modify-write does not re-take the file lock)."""
     with _table_lock():
         try:
-            return json.loads(JOBS_FILE.read_text(encoding="utf-8"))
+            jobs = json.loads(JOBS_FILE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
+    global _RETENTION_DONE
+    if not _RETENTION_DONE:
+        _RETENTION_DONE = True
+        try:
+            if _retention(jobs):
+                _save(jobs)
+        except Exception:                                    # noqa: BLE001
+            pass          # retention is housekeeping; it never breaks a tool call
+    return jobs
 
 
 _SAVE_LOCK = threading.Lock()      # one writer at a time; see _save
@@ -539,6 +552,65 @@ def _save(jobs):
             except OSError:
                 pass
             raise
+
+
+def _ended_epoch(job):
+    """When a row's job ended (or started, for a row that never recorded an end)."""
+    for key in ("ended", "started"):
+        raw = str(job.get(key) or "")
+        if not raw:
+            continue
+        try:
+            return time.mktime(time.strptime(raw, "%Y-%m-%d %H:%M:%S"))
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+def _retention(jobs):
+    """Drop finished jobs past _RETENTION_DAYS, their logs, and orphaned logs.
+
+    The table and one log per job survive restarts on purpose, and nothing ever removed
+    them: this box's logs/ carried every proc-*.log of a month's work, and the table
+    grew a row per start for the life of the install. A job is dropped only when its
+    process is gone AND its own stamps put it past the window, so a live job is never
+    touched and a reserved row is kept until its start record ages out. A log with no
+    row is a leftover from a crash or an older build and goes on the same clock.
+    Returns True when the table changed (the caller saves).
+    """
+    cutoff = time.time() - _RETENTION_DAYS * 86400
+    changed = False
+    for jid, job in list(jobs.items()):
+        if not isinstance(job, dict):
+            jobs.pop(jid, None)
+            changed = True
+            continue
+        when = _ended_epoch(job)
+        if _alive(job.get("pid")) or when is None or when >= cutoff:
+            continue
+        for key in ("log", "in"):
+            target = str(job.get(key) or "")
+            if target:
+                try:
+                    Path(target).unlink()
+                except OSError:
+                    pass
+        jobs.pop(jid, None)
+        changed = True
+    try:
+        for path in list(JOBS_FILE.parent.glob("proc-*.log")) \
+                + list(JOBS_FILE.parent.glob("proc-*.in")):
+            jid = path.name[len("proc-"):].split(".", 1)[0]
+            if jid in jobs:
+                continue
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return changed
 
 
 def _hidden():

@@ -1366,56 +1366,101 @@ def _env_bool(text):
 # AT IMPORT (further down): a later definition would not exist yet. `config set` validates
 # against this same set (_config_unknown_key), so the two surfaces cannot disagree about
 # what a `section.key` may be.
-_KNOWN_CONFIG_KEYS = {}
+_KNOWN_CONFIG_KEYS = {
+    "llm": frozenset({
+        "allow_cloud_fallback", "api_key", "base_url",
+        "context_window", "fallbacks", "final_max_tokens",
+        "llama_extensions", "max_call_seconds", "max_context_tokens",
+        "max_tokens", "max_tokens_ceiling", "max_turns",
+        "model", "no_think", "profiles",
+        "prompt_cache_key", "reasoning", "reasoning_flags",
+        "reasoning_mode", "reasoning_wire", "replay_reasoning",
+        "replay_reasoning_max_chars", "request_grace", "request_timeout",
+        "retry_after_max", "retry_base_ms", "retry_jitter_pct",
+        "retry_max_ms", "same_endpoint_retries", "sse_ping_interval",
+        "stream", "stream_idle_seconds", "think_fence",
+        "thinking_budgets", "window_presets", "window_profiles",
+    }),
+    "telegram": frozenset({
+        "allowed_users", "http_timeout", "retry_after_max",
+        "token",
+    }),
+    "mattermost": frozenset({
+        "allowed_users", "port", "scheme",
+        "ssl_verify", "token", "url",
+    }),
+    "web": frozenset({
+        "a2a_policy", "enabled", "host",
+        "port", "token",
+    }),
+    "search": frozenset({
+        "allow_cloud_egress", "max_results", "providers",
+    }),
+    "agent": frozenset({
+        "a2a_remotes", "a2a_timeout", "allow_content_patterns",
+        "allow_patterns", "animations", "announce_restart",
+        "approval_mode", "ask_question_ttl_hours", "ask_timeout_continues",
+        "ask_user", "ask_user_wait_seconds", "atlas_enabled",
+        "atlas_file", "atlas_max_chars", "auto_background_seconds",
+        "auto_continue", "auto_continue_max", "blocked_patterns",
+        "blocked_patterns_extra", "bot_name", "build_mode",
+        "build_tools", "catch_up_max_minutes", "catch_up_seconds",
+        "checkin_minutes", "checkin_note_chars", "checkin_note_min_seconds",
+        "checkin_notes", "checkin_per_tool", "checkin_steps",
+        "checkin_stream_notes", "checkin_stream_seconds", "checkin_tool_max_lines",
+        "checkin_tool_merge_seconds", "checkin_tool_min_seconds", "checkin_tool_preview_chars",
+        "color", "color_coded", "command_cost_guard",
+        "confirm_content_patterns", "confirm_content_patterns_extra", "confirm_deletes",
+        "confirm_patterns", "confirm_patterns_extra", "confirm_without_door",
+        "context_files", "context_files_max_chars", "core_tools",
+        "debug_dump_dir", "digest_enabled", "digest_lines",
+        "digest_min_chars", "disclosure_max", "done_gate",
+        "endpoint_tools", "event_log", "fetch_max_chars",
+        "field_notes_enabled", "field_notes_file", "field_notes_max",
+        "history_exchanges", "idle_turn_nudge", "idle_turn_stop",
+        "jobs_push_window_minutes", "loop_dedupe_after", "loop_stop_repeats",
+        "max_minutes", "max_steps", "mcp_servers",
+        "mcp_timeout", "memory_concept_max_chars", "memory_dup_overlap",
+        "memory_index_max_chars", "memory_max_concepts", "mint_hint",
+        "mint_hint_after", "mint_offer", "mint_offer_steps",
+        "notes_max_chars", "nudge_retries", "order_repeat_overlap",
+        "plan_drift_after", "plan_enabled", "plan_from_request",
+        "plan_max_steps", "plan_requires_approval", "progress_updates",
+        "prune_idle_secs", "prune_suffix_tokens", "prune_superseded",
+        "release_pubkey", "remember_nudge", "remember_offer",
+        "remember_offer_steps", "restate_nudge_after", "restate_stop_after",
+        "reveal_ttl_secs", "scan_budget_seconds", "scope_note_steps",
+        "search_max_per_file", "search_timeout", "send_file_max_bytes",
+        "session_transcript", "shell", "shell_facts",
+        "shell_strict_mode", "shell_timeout", "show_usage",
+        "skills_always_max_chars", "skills_index_max_chars", "soul_max_chars",
+        "spill_keep", "spill_max_bytes", "spill_output",
+        "stall_abandon_minutes", "stall_warn_minutes", "subagent_capabilities",
+        "subagent_model", "subagent_timeout_seconds", "theme",
+        "tool_carry", "tool_carry_chars", "tool_disclosure",
+        "tool_index_max_categories", "tool_index_max_names_per_line", "tool_output_max_chars",
+        "tool_policy", "ui_payload_max_chars", "unicode",
+        "update_url", "uploads_keep_days", "verify_after_write",
+        "verify_max_bytes", "vision", "windows_task_name",
+    }),
+}
 
 
 def _known_config_keys(section):
-    """The key names a write to `section` may carry. DERIVED, never a hand list.
+    """The key names a write to `section` may carry. A static table, pinned by the gate.
 
-    Three sources, because no single one is the schema:
-      * DEFAULT_CONFIG - what the harness ships a default for;
-      * config.example.json - what the shipped template documents, which is where a host's
-        copy of these keys lives;
-      * the code - `CONFIG["agent"].get("update_url")` and friends read keys that are neither
-        shipped nor documented (measured 2026-10-07: agent.update_url, agent.windows_task_name,
-        agent.send_file_max_bytes, agent.ask_timeout_continues, llm.think_fence), so a
-        name-only check would refuse a key the harness really reads.
-    A key ending in `_extra` is known when its base is: `_merge_guard_extras` folds
-    `<list>_extra` into `<list>`, which is how an operator adds a guard without replacing one.
+    Three sources, because no single one is the schema: DEFAULT_CONFIG, config.example.json
+    and the names the code itself reads (agent.update_url, llm.think_fence and friends are
+    neither shipped nor documented). Deriving them here meant reading this whole file and
+    running five regexes over it once per process - measured 2026-12-07 at 30 ms on every
+    start that touches a key, `config set` included. The table is the same answer without
+    the scan; tests/test_config_example.py re-derives it from the tree and names every key
+    missing from it, so it cannot drift silently.
+
+    A key ending in `_extra` is known when its base is (_config_key_known): that is how an
+    operator adds to a guard list without replacing it.
     """
-    if not _KNOWN_CONFIG_KEYS:
-        src = ""
-        try:
-            src = Path(__file__).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            pass
-        # `(CONFIG.get("llm") or {}).get("window_presets")` is the same read as
-        # `CONFIG["llm"].get("window_presets")`: normalize the `or {}` away so both match.
-        flat = re.sub(r'(CONFIG\s*\.\s*get\(\s*["\'][a-z_]+["\']\s*)\)\s*or\s*\{\}', r"\1", src)
-        ex = {}
-        try:
-            ex = json.loads((BASE_DIR / "config.example.json")
-                            .read_text(encoding="utf-8-sig"))
-        except Exception:                                     # noqa: BLE001
-            ex = {}
-        for sec, body in DEFAULT_CONFIG.items():
-            if not isinstance(body, dict):
-                continue
-            keys = {k for k in body if not k.startswith("_")}
-            keys |= {k for k in (ex.get(sec) or {}) if not k.startswith("_")}
-            esc = re.escape('"%s"' % sec)
-            for pat in (r'CONFIG\[\s*%s\s*\]\s*\.\s*get\(\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']'
-                        % esc,
-                        r'CONFIG\[\s*%s\s*\]\[\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']' % esc,
-                        r'CONFIG\.get\(\s*%s\s*,\s*\{\}\s*\)\s*\.\s*get\(\s*'
-                        r'["\']([A-Za-z_][A-Za-z0-9_]*)["\']' % esc,
-                        r'CONFIG\.get\(\s*%s\s*\)\s*\.\s*get\(\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']'
-                        % esc,
-                        r'CONFIG\.get\(\s*%s\s*,\s*\{\}\s*\)\[\s*["\']([A-Za-z_][A-Za-z0-9_]*)["\']'
-                        % esc):
-                keys |= set(re.findall(pat, flat))
-            _KNOWN_CONFIG_KEYS[sec] = keys
-    return _KNOWN_CONFIG_KEYS.get(section, set())
+    return _KNOWN_CONFIG_KEYS.get(section, frozenset())
 
 
 # Names a config written by an OLDER build carried, which that build READ and this one
@@ -2253,6 +2298,22 @@ def now_wall():
     """The wall clock: cron fire times, persisted/displayed timestamps, anything a
     human or another process reads. Named so the two clocks are never confused here."""
     return time.time()
+
+
+def _stat_sig(path):
+    """(mtime_ns, size), ("missing",) or None: the cache key for a file-backed read.
+
+    One stat where the uncached path read and parsed the whole file. None means the
+    file cannot be stat'd for a reason a retry will not fix (a permission), and the
+    caller skips the cache rather than pin an answer it cannot verify.
+    """
+    try:
+        st = Path(path).stat()
+    except FileNotFoundError:
+        return ("missing",)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
 
 
 _LOCAL_URL_CACHE = {}
@@ -9508,6 +9569,38 @@ def _tighten_log_perms():
         pass
 
 
+# Retention windows for the working folders nothing else bounds. Event files have their
+# own count-based rule (prune_events); these are AGE-based, and each owner prunes its own
+# data: tools/process.py drops its table rows and proc-*.log files when it loads, and this
+# sweep handles the two folders the harness owns.
+_RETENTION_DAYS = 30
+
+
+def _retention_sweep():
+    """Drop old, ownerless working files. Once per process start, never raises.
+
+    uploads/ used to be pruned only when a NEW upload arrived, so a box that stopped
+    receiving them kept every one; the sub-* session artifacts are deleted by AGENT.reset
+    when a delegated child finishes, and a crash (or an older build) leaves them behind
+    with nothing to ever look at them again. Both go on the same 30-day clock as a
+    finished background job.
+    """
+    cutoff = time.time() - _RETENTION_DAYS * 86400
+    try:
+        _uploads_prune()
+    except Exception:                                        # noqa: BLE001
+        pass
+    try:
+        for p in SESSIONS_DIR.glob("sub-*"):
+            try:
+                if p.is_file() and p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 _PROC_LOCK = threading.Lock()
 # A distinct command vocabulary per key, and a busy box mints new ones for ever; the cap
 # is generous against the real corpus (the runbook shapes) and exists so the file is
@@ -15278,8 +15371,42 @@ def _memory_find(cid):
     return None
 
 
+_MEMORY_SCAN_CACHE = {"sig": None, "rows": []}
+
+
+def _memory_tree_sig():
+    """(name, mtime_ns, size) per concept file: a cheap key for the parsed bundle.
+
+    A concept is rewritten through atomic_write_text, so an update or a removal moves
+    this signature even when the new body has the same length. A hand edit (or a copy
+    over the file) moves it too; there is no path that changes a concept's bytes
+    without changing its stat.
+    """
+    sig = []
+    try:
+        for p in sorted(MEMORY_DIR.glob("*.md")):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            sig.append((p.name, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return None
+    return tuple(sig)
+
+
 def memory_scan():
-    """Every concept in the bundle, title-sorted: dicts with fm/body and derived flags."""
+    """Every concept in the bundle, title-sorted: dicts with fm/body and derived flags.
+
+    Cached on the bundle's stat signature: a run reads the bundle several times (the
+    prompt block, `memory list`, a lookup, the duplicate check), and each read used to
+    parse every file again. The cache returns a fresh LIST of the same read-only concept
+    dicts - callers may add or drop entries but never mutate one (every writer copies
+    `fm` before touching it).
+    """
+    sig = _memory_tree_sig()
+    if sig is not None and _MEMORY_SCAN_CACHE["sig"] == sig:
+        return list(_MEMORY_SCAN_CACHE["rows"])
     out = []
     if not MEMORY_DIR.exists():
         return out
@@ -15297,6 +15424,8 @@ def memory_scan():
                     "type": str(fm.get("type") or ""),
                     "status": str(fm.get("status") or "stable")})
     out.sort(key=lambda c: c["title"].lower())
+    if sig is not None:
+        _MEMORY_SCAN_CACHE.update({"sig": sig, "rows": out})
     return out
 
 
@@ -17284,9 +17413,20 @@ EXPERIMENT_OPEN_STALE_HOURS = 48   # an `open` record older than this shows as a
 EXPERIMENT_BODY_MAX = 4000      # chars kept of one body
 
 
+_EXPERIMENT_CACHE = {"sig": None, "rows": []}
+
+
 def _experiment_read():
     """Every record in file order. An UPDATE is a later line for the same id, so it
-    replaces the earlier one in place: the file is append-only, the view is not."""
+    replaces the earlier one in place: the file is append-only, the view is not.
+
+    Cached on (mtime, size): the prompt renders the index on every run and the tool
+    reads it per call, while the file only changes when this process appends to it
+    (which clears the cache explicitly).
+    """
+    sig = _stat_sig(EXPERIMENTS_FILE)
+    if sig is not None and _EXPERIMENT_CACHE["sig"] == sig:
+        return list(_EXPERIMENT_CACHE["rows"])
     try:
         raw = EXPERIMENTS_FILE.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
@@ -17311,6 +17451,8 @@ def _experiment_read():
         else:
             at[key] = len(recs)
             recs.append(rec)
+    if sig is not None:
+        _EXPERIMENT_CACHE.update({"sig": sig, "rows": recs})
     return recs
 
 
@@ -17318,6 +17460,7 @@ def _experiment_append(rec):
     """One JSON line. Never rewritten: the appended file IS the evidence."""
     with open(EXPERIMENTS_FILE, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + chr(10))
+    _EXPERIMENT_CACHE["sig"] = None
 
 
 def _experiment_find(recs, eid):
@@ -18389,6 +18532,26 @@ def skill_globs(meta):
     return [g.strip() for g in re.split(r"[,\s]+", raw) if g.strip()]
 
 
+_SKILL_INDEX_CACHE = {"sig": None, "rows": []}
+
+
+def _skill_tree_sig():
+    """(path, mtime_ns, size) per SKILL.md: the key for the parsed runbook index."""
+    if not SKILLS_DIR.is_dir():
+        return ()
+    sig = []
+    try:
+        for md in sorted(SKILLS_DIR.rglob("SKILL.md")):
+            try:
+                st = md.stat()
+            except OSError:
+                continue
+            sig.append((str(md), st.st_mtime_ns, st.st_size))
+    except OSError:
+        return None
+    return tuple(sig)
+
+
 def skill_index():
     """Scan ./skills/ for prose skill folders (containing SKILL.md).
 
@@ -18406,6 +18569,9 @@ def skill_index():
     out = []
     if not SKILLS_DIR.is_dir():
         return out
+    sig = _skill_tree_sig()
+    if sig is not None and _SKILL_INDEX_CACHE["sig"] == sig:
+        return [dict(row) for row in _SKILL_INDEX_CACHE["rows"]]
     for md in sorted(SKILLS_DIR.rglob("SKILL.md")):
         if any(p.startswith(".") for p in md.relative_to(SKILLS_DIR).parts):
             continue
@@ -18417,6 +18583,8 @@ def skill_index():
                     "hide": bool(meta.get("hide")),
                     "path": md,
                     "dir": md.parent})
+    if sig is not None:
+        _SKILL_INDEX_CACHE.update({"sig": sig, "rows": out})
     return out
 
 
@@ -21338,15 +21506,27 @@ class ToolRegistry:
     def __init__(self, tools_dir):
         self.tools_dir = tools_dir
         self.tools_dir.mkdir(exist_ok=True)
-        self.custom = {}
-        self.load_all()
+        # Drop-in tools run code, so they load on FIRST USE, not at import: a verb such
+        # as `version` or `config get` never asks for one, and today every start exec'd
+        # all of tools/ (measured 2026-12-07: 19 ms for 16 files on this box, and it
+        # grows with the host's collection). `custom` is the same dict every caller
+        # already reads; the property is what makes the first read load it.
+        self._custom = {}
+        self._tools_loaded = False
+
+    @property
+    def custom(self):
+        if not self._tools_loaded:
+            self.load_all()
+        return self._custom
 
     def _tool_files(self):
         return (sorted(self.tools_dir.glob("*.py"))
                 + sorted(self.tools_dir.glob("*.tool.json")))
 
     def load_all(self):
-        self.custom = {}
+        self._tools_loaded = True
+        self._custom = {}
         for path in self._tool_files():
             ok, err = self._load_path(path)
             if not ok:
@@ -21431,9 +21611,9 @@ class ToolRegistry:
         # Drop anything this same file registered before: a tool's NAME can be
         # edited between reloads, and the old registration would otherwise stay
         # in the tool list (callable, but pointing at stale code).
-        for tname, tool in list(self.custom.items()):
+        for tname, tool in list(self._custom.items()):
             if tool.get("source") == path:
-                self.custom.pop(tname, None)
+                self._custom.pop(tname, None)
         try:
             defs = load_tool_defs(path)
         except OperatorStop:
@@ -21446,7 +21626,7 @@ class ToolRegistry:
             # 3" is the line that makes the refused file findable.
             return False, "%s: %s" % (type(e).__name__, str(e)[:200])
         for tname, desc, params, fn, mutates, requires_env in defs:
-            self.custom[tname] = {
+            self._custom[tname] = {
                 "fn": fn,
                 "source": path,
                 # Custom tools declare state change themselves: MUTATES = True
@@ -23028,8 +23208,15 @@ _JOBS_PUSHED = set()       # "jid:rc" announced this process
 _PROC_JOBS_FILE = BASE_DIR / "logs" / "process-jobs.json"
 
 
+_JOBS_FILE_CACHE = {"sig": None, "jobs": {}}
+
+
 def settled_jobs_block(window_minutes=None, cap=6):
     """Background jobs that ENDED and have not been announced yet - one line each.
+
+    The table is re-read on every model call (it rides the volatile block), so the parse
+    is cached on the file's stat: the process tool rewrites it on every state change,
+    which moves the key.
 
     A job started through the `process` tool used to be discoverable only by asking:
     a run that started a build and kept working never learned it finished, and after a
@@ -23037,13 +23224,19 @@ def settled_jobs_block(window_minutes=None, cap=6):
     design), so it cannot disturb the cached prefix, and a job is announced once. Jobs
     older than the window are not re-announced after a restart.
     """
-    try:
-        jobs = json.loads(_PROC_JOBS_FILE.read_text(encoding="utf-8",
-                                                    errors="replace"))
-    except (OSError, ValueError):
-        return ""
-    if not isinstance(jobs, dict):
-        return ""
+    sig = _stat_sig(_PROC_JOBS_FILE)
+    if sig is not None and _JOBS_FILE_CACHE["sig"] == sig:
+        jobs = _JOBS_FILE_CACHE["jobs"]
+    else:
+        try:
+            jobs = json.loads(_PROC_JOBS_FILE.read_text(encoding="utf-8",
+                                                        errors="replace"))
+        except (OSError, ValueError):
+            return ""
+        if not isinstance(jobs, dict):
+            return ""
+        if sig is not None:
+            _JOBS_FILE_CACHE.update({"sig": sig, "jobs": jobs})
     window = float(window_minutes
                    or CONFIG["agent"].get("jobs_push_window_minutes", 240))
     now = time.time()
@@ -25865,23 +26058,14 @@ class Agent:
         self.llm_url = CONFIG["llm"]["base_url"].rstrip("/") + "/chat/completions"
         self.headers = {"Content-Type": "application/json",
                         "Authorization": f"Bearer {CONFIG['llm']['api_key']}"}
-        # No mkdir here: opening the agent creates NOTHING (see _ensure_sessions_dir).
-        # glob on a missing directory is empty, so the reload below needs no folder.
-        for f in SESSIONS_DIR.glob("*.json"):  # reload persisted sessions
-            # <key>.carry.json, <key>.hints.json and <key>.question.json live in the SAME
-            # folder, and Path.stem leaves "x.carry"/"x.hints"/"x.question" from them - so
-            # the glob handed every sidecar back as a session too. One predicate, because
-            # the exclusion list was already incomplete once. search_sessions keeps
-            # tolerating both file shapes on purpose - it SEARCHES a carry's args/out -
-            # so it is not routed here. The stem carries the key (percent-quoted:
-            # _session_stem), so the load decodes it back.
-            if not _is_session_file(f):
-                continue
-            try:
-                self.histories[_session_key_from_stem(f.stem)] = json.loads(
-                    f.read_text(encoding="utf-8"))
-            except Exception:
-                log.warning("could not load session %s", f)
+        # Sessions load on FIRST USE, not here (the same reason tools do): a long-lived
+        # install keeps one file per conversation - 104 files on this box, 2026-12-07 -
+        # and a verb such as `version` or `config get` reads none of them. The eager glob
+        # and its JSON parse were paid on every start for histories the process never
+        # touched. `_loaded` remembers a key whose file was already read (or found
+        # absent), so a read never stats it twice; sidecars are never keys, because
+        # _session_path has no suffix.
+        self._loaded = set()
 
     def _session_path(self, key):
         safe = _session_stem(key)
@@ -25932,6 +26116,15 @@ class Agent:
             log.error("could not save session %s: %s", key, e)
 
     def _history(self, key):
+        """This session's history, read from its file on first use and never twice."""
+        if key not in self.histories and key not in self._loaded:
+            self._loaded.add(key)
+            path = self._session_path(key)
+            try:
+                if path.exists():
+                    self.histories[key] = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                log.warning("could not load session %s", path)
         return self.histories.setdefault(key, [])
 
     def _lock(self, key):
@@ -25980,7 +26173,7 @@ class Agent:
         flag in run_state is deliberate - run_state is per PROCESS, and the live macOS install's
         hijack happened after a restart that would have wiped such a flag.
         """
-        hist = (self.histories or {}).get(session_key) or []
+        hist = self._history(session_key)
         if session_key in _EVENT_RUN and hist and hist[-1].get("role") == "user":
             hist = hist[:-1]
         last = ""
@@ -26057,7 +26250,7 @@ class Agent:
             # checkin suite's case). In a long-lived conversation - the shared `cli` session
             # has hundreds of turns - a new topic must not inherit an old wreck (measured:
             # a date question answered about the previous run's ledger).
-            _turns = len([m for m in ((self.histories or {}).get(session_key) or [])
+            _turns = len([m for m in self._history(session_key)
                           if m.get("role") == "assistant"])
             if _turns > 3:
                 log.info("session %s: an unfinished run is on record, but this order is not "
@@ -53831,6 +54024,7 @@ def _root_warning():
 
 def main():
     _tighten_log_perms()
+    _retention_sweep()
     _rw = _root_warning()
     if _rw:
         log.warning("%s", _rw)

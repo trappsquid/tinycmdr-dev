@@ -947,6 +947,37 @@ and the index and log a consumer browses.
         check("a real ISO date is accepted too", out4.startswith("OK"), out4[:120])
 
 
+    def test_the_scan_cache_never_freezes_the_bundle():
+        """The parsed bundle is cached on its files' stats; an edit or an add must show.
+
+    A run reads the bundle several times (the prompt block, the index, a lookup, the
+    duplicate check); each read used to parse every concept again. The cache returns a
+    fresh LIST of read-only concept dicts, and the stat signature is what makes a write
+    visible on the very next call.
+        """
+        _fresh()
+        path = fb.MEMORY_DIR / "cache-one.md"
+        path.write_text("---\ntype: Fact\ntitle: Cache one\n---\nbody one\n",
+                        encoding="utf-8")
+        first = fb.memory_scan()
+        again = fb.memory_scan()
+        check("memory_scan: a repeated read returns the same view",
+              [c["title"] for c in first] == [c["title"] for c in again] == ["Cache one"],
+              ([c["title"] for c in first], [c["title"] for c in again]))
+        check("...and a fresh list, so a caller may add or drop entries", first is not again)
+        path.write_text("---\ntype: Fact\ntitle: Cache two\n---\n"
+                        "a longer body, so the size alone moves the key\n",
+                        encoding="utf-8")
+        check("...and an edited concept is not frozen out",
+              [c["title"] for c in fb.memory_scan()] == ["Cache two"],
+              [c["title"] for c in fb.memory_scan()])
+        fb.MEMORY_DIR.joinpath("cache-two.md").write_text(
+            "---\ntype: Fact\ntitle: Another\n---\nbody\n", encoding="utf-8")
+        check("...and a new concept appears on the next scan",
+              [c["title"] for c in fb.memory_scan()] == ["Another", "Cache two"],
+              [c["title"] for c in fb.memory_scan()])
+
+
     def main():
         tests = [v for k, v in sorted(_ns.items()) if k.startswith("test_")]
         for fn in tests:

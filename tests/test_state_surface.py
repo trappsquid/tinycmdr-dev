@@ -265,6 +265,51 @@ is left behind, and the temp carries the destination's own mode.
             check("the export is created 0600", mode == 0o600, oct(mode))
 
 
+    def test_retention_sweeps_old_ownerless_files():
+        """The two folders nothing bounded: sub-agent leftovers and uploads/.
+
+        uploads/ was pruned only when a NEW upload arrived; a sub-<epoch> session's
+        artifacts are deleted by AGENT.reset when the child finishes and a crash leaves
+        them for ever. Both go on the retention sweep's clock; a normal conversation and
+        a file the operator put in uploads/ by hand are never candidates.
+        """
+        import time as _time
+        old = _time.time() - 40 * 86400
+        recent = _time.time() - 1 * 86400
+        made = []
+        for name, age in (("sub-1700000000.5.json", old),
+                          ("sub-1700000000.5.carry.json", old),
+                          ("sub-1800000000.6.json", recent),
+                          ("cli.json", old)):
+            path = fb.SESSIONS_DIR / name
+            path.write_text("[]", encoding="utf-8")
+            os.utime(path, (age, age))
+            made.append(path)
+        for name, age in (("1700000000_abcdef_old_report.pdf", old),
+                          ("1800000000_abcdef_new_report.pdf", recent),
+                          ("operator-notes.txt", old)):
+            path = fb.UPLOADS_DIR / name
+            path.write_text("x", encoding="utf-8")
+            os.utime(path, (age, age))
+            made.append(path)
+        try:
+            fb._retention_sweep()
+            check("retention: an old sub-agent session is dropped",
+                  not (fb.SESSIONS_DIR / "sub-1700000000.5.json").exists()
+                  and not (fb.SESSIONS_DIR / "sub-1700000000.5.carry.json").exists())
+            check("retention: a recent sub-agent session and a normal conversation stay",
+                  (fb.SESSIONS_DIR / "sub-1800000000.6.json").exists()
+                  and (fb.SESSIONS_DIR / "cli.json").exists())
+            check("retention: an old upload this app wrote is dropped",
+                  not (fb.UPLOADS_DIR / "1700000000_abcdef_old_report.pdf").exists())
+            check("retention: a recent upload and the operator's own file stay",
+                  (fb.UPLOADS_DIR / "1800000000_abcdef_new_report.pdf").exists()
+                  and (fb.UPLOADS_DIR / "operator-notes.txt").exists())
+        finally:
+            for path in made:
+                path.unlink(missing_ok=True)
+
+
     def main():
         tests = [v for k, v in sorted(_ns.items()) if k.startswith("test_")]
         for t in tests:

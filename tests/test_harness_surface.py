@@ -618,9 +618,11 @@ produces on a real box.
             A._save(k1)
             A._save(k2)
             reloaded = fb.Agent()
-            check(reloaded.histories.get(k1) == [{"role": "user", "content": "ALICE"}]
-                  and reloaded.histories.get(k2) == [{"role": "user", "content": "BOB"}],
-                  "...and a reload carries both under their own keys",
+            check(reloaded.histories == {},
+                  "...and constructing an agent reads no session file (lazy load)")
+            check(reloaded._history(k1) == [{"role": "user", "content": "ALICE"}]
+                  and reloaded._history(k2) == [{"role": "user", "content": "BOB"}],
+                  "...and a reload carries both under their own keys, on first use",
                   sorted(reloaded.histories))
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
@@ -705,7 +707,9 @@ def _suite_test_harness_refinements():
                                                   encoding="utf-8")
             try:
                 fresh = _fb.Agent()
-                self.assertIn("reload-probe", fresh.histories)      # the conversation loads
+                self.assertEqual(fresh.histories, {})   # nothing loads at construction
+                self.assertEqual(fresh._history("reload-probe"),
+                                 [{"role": "user", "content": "hi"}])
                 for suffix in sidecars:
                     self.assertNotIn("reload-probe" + suffix.split(".")[1],
                                      fresh.histories)

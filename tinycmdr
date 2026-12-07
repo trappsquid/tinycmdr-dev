@@ -113,4 +113,11 @@ if [ "${1:-}" = "update" ] && ! grep -q "releases/latest/download" "$HERE/tinycm
 fi
 
 # Nothing is added for the bare case: the build's no-argument start is the page.
-exec "$PY" "$HERE/tinycmdr.py" "$@"
+# Run it as an IMPORT, not as a script. A script is compiled on every start (this build
+# is ~54k lines; measured 2026-12-07 on a staged install: 0.28s direct against 0.10s from
+# the bytecode cache), while an imported module is served from __pycache__ after its
+# first run. The install path is in the argument list on purpose: `tinycmdr proc` and
+# where.py find a process by the folder (or the .py name) in its command line, and a bare
+# `-m tinycmdr` shows neither. sys.argv is rebuilt to the shape the direct run had.
+LAUNCH='import runpy, sys; sys.path.insert(0, sys.argv[1]); sys.argv = sys.argv[2:]; runpy.run_module("tinycmdr", run_name="__main__")'
+exec "$PY" -c "$LAUNCH" "$HERE" "$HERE/tinycmdr.py" "$@"
