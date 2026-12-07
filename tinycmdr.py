@@ -2820,10 +2820,12 @@ def _endpoint_verdict(env, url):
 
 
 # The most a single tool result may carry on a box with room to spare. window // 8 does the
-# real limiting; this only stops a very large window (500k, say) from letting one result
+# real limiting; this only stops a very large window (1M, say) from letting one result
 # become the whole conversation. It is passed ONLY by the one-shot caps, never by the block
-# that rides every request.
-TOOL_RESULT_CAP_CEILING = 40000
+# that rides every request. Raised from 40,000 on 2026-12-07: on a 1M-token window the old
+# ceiling refused a 30,000-token result - about 3% of the window - and the spill-read cost
+# more than carrying it, exactly the trade the 2026-09-29 measurement already named.
+TOOL_RESULT_CAP_CEILING = 120000
 
 
 _PROMPT_ENV = threading.local()
@@ -6158,6 +6160,24 @@ def _spill_signal(text, lo, hi, budget):
     if not picked:
         return ""
     return _spill_signal_block(picked)
+
+
+def _one_shot_cap(args):
+    """The character cap for a command-result tool (run_tests, submit_done, ...).
+
+    The same window-scaled cap `cap_output` uses, with the one-shot ceiling: on a big
+    window a build log or a test summary may carry more than the configured 10,000
+    characters, because refusing 2,500 tokens of a 110,000-token budget and paying a
+    spill-read turn was the expensive choice (measured 2026-09-29). `max_chars` is the
+    model's own budget and may only LOWER it - a model cannot raise the ceiling.
+    """
+    ceiling = mem_limit_chars("tool_output_max_chars", 10000,
+                              ceiling=TOOL_RESULT_CAP_CEILING)
+    try:
+        asked = int((args or {}).get("max_chars") or 0)
+    except (TypeError, ValueError):
+        asked = 0
+    return min(asked or ceiling, ceiling)
 
 
 def cap_output(name, text, label="output", limit=None, session=None):
@@ -18550,6 +18570,44 @@ def parse_subagent_result(text):
     return typed, ""
 
 
+def _parent_window(ctx=None):
+    """The window the PARENT request is sized to, for one-shot caps computed on a worker.
+
+    `_active_env()` reads this thread's marker; a tool batch runs on a pool thread with
+    none, so the last envelope this process computed is the fallback. The sub-agent
+    render is one-shot (read once), so another lane's recent window can only size it by
+    one window's worth; nothing that rides EVERY request reads this.
+    """
+    win = int(_active_env()[0] or 0)
+    if win > 0:
+        return win
+    env = getattr(AGENT, "_envelope_cache", None) or {}
+    try:
+        if env.get("window") and now_mono() - float(env.get("at") or 0.0) <= WINDOW_TTL:
+            return int(env["window"])
+    except (TypeError, ValueError):
+        pass
+    return 0
+
+
+def subagent_result_cap(window=None):
+    """How many characters of a sub-agent's OWN WORDS the parent gets.
+
+    The 2,000-character cap was sized for a small local window. On a 128k-1M window it
+    sent the parent to a spill file to read what it could have carried, costing a turn
+    and, for a reasoning parent, a re-read of what it already had. The cap follows the
+    window: a 2,000 floor, a tenth of the window, and a 24,000 ceiling from a 240k
+    window up.
+    """
+    try:
+        win = int(window or 0)
+    except (TypeError, ValueError):
+        win = 0
+    if win <= 0:
+        return 2000
+    return max(2000, min(24000, win // 10))
+
+
 def render_subagent_result(typed, why, answer, cap=2000, spill=""):
     """What the parent model sees: fields first, the sub-agent's own words after."""
     raw = _SUBAGENT_RESULT_RX.sub("", answer or "").strip()
@@ -18672,8 +18730,10 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
         _SUB_CAPS.pop(key, None)
         AGENT.reset(key)  # sub-agent context is throwaway
     typed, why = parse_subagent_result(answer)
-    out = render_subagent_result(typed, why, answer,
-                                 spill=_spill_subagent_answer(answer, ctx))
+    _render_cap = subagent_result_cap(_parent_window(ctx))
+    out = render_subagent_result(typed, why, answer, cap=_render_cap,
+                                 spill=_spill_subagent_answer(answer, ctx,
+                                                              cap=_render_cap))
     if usage:
         # A 4-way delegation is the expensive case by construction; the parent (and the
         # operator reading the footer) should see what it actually spent.
@@ -19242,7 +19302,7 @@ def tool_run_tests(args, ctx):
         return ("RUN NOT COMPLETED: " + str(out).strip()[:1200]
                 + "\nNo exit code was produced, so this is not evidence that the tests "
                   "pass. Fix the command or the timeout and run it again.")
-    cap = int(args.get("max_chars") or mem_limit_chars("tool_output_max_chars", 10000))
+    cap = _one_shot_cap(args)
     result = _shape_command_result(command, out, rc, seconds, cap, "tests")
     try:
         st = run_state((ctx or {}).get("session_key"), create=True)
@@ -19278,7 +19338,7 @@ def tool_submit_done(args, ctx):
     seconds = time.time() - t0
     key = (ctx or {}).get("session_key")
     st = run_state(key, create=True) if key else None
-    cap = int(args.get("max_chars") or mem_limit_chars("tool_output_max_chars", 10000))
+    cap = _one_shot_cap(args)
 
     if rc is None:
         summary = ("the check produced NO exit code (it was refused, timed out, stopped "
@@ -19537,7 +19597,7 @@ def tool_changes(args, ctx):
             n=3))
         if not diff:
             return f"No content difference between the run's start and now: {path}."
-        cap = int(args.get("max_chars") or mem_limit_chars("tool_output_max_chars", 10000))
+        cap = _one_shot_cap(args)
         head = (f"Diff for {path} ({len(diff)} line(s); - before this run, + now):")
         body = "\n".join(diff)
         if len(head) + len(body) > cap:
@@ -19692,7 +19752,7 @@ def tool_build_project(args, ctx):
     if rc is None:
         return ("BUILD NOT COMPLETED: " + str(out).strip()[:1200]
                 + "\nNo exit code was produced, so there is no artifact to hand over.")
-    cap = int(args.get("max_chars") or mem_limit_chars("tool_output_max_chars", 10000))
+    cap = _one_shot_cap(args)
     if rc != 0:
         return ("BUILD FAILED. "
                 + _shape_command_result(command, out, rc, seconds, cap, "build"))

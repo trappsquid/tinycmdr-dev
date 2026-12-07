@@ -331,6 +331,26 @@ losing the shape.
     check("a runaway answer is trimmed with a pointer",
           "trimmed" in r and len(r) < 2600, len(r))
 
+    # The render cap follows the window (2026-12-07): a small window keeps the old
+    # 2,000 characters, and a 128k-1M window lets the parent read the child's own
+    # words instead of paying a spill-read turn. Guarded so the pre-fix build FAILS
+    # the check instead of dying on a name it does not have.
+    _cap_fn = getattr(fb, "subagent_result_cap", None)
+    _caps = {}
+    if callable(_cap_fn):
+        for _w in (0, 16384, 131072, 1048576):
+            try:
+                _caps[_w] = _cap_fn(_w)
+            except Exception as e:                             # noqa: BLE001
+                _caps[_w] = "RAISED %s" % e
+    check("the sub-agent render cap follows the window (2,000 floor, 24,000 ceiling)",
+          _caps.get(0) == 2000 and _caps.get(16384) == 2000
+          and _caps.get(131072) == 13107 and _caps.get(1048576) == 24000, _caps)
+    r = fb.render_subagent_result(None, "why", "y" * 5000 + block(status="ok", summary="s"),
+                                  cap=_caps.get(131072) or 12000)
+    check("a 5,000-character answer is not trimmed on a 128k window",
+          "trimmed" not in r, len(r))
+
     # ---- the wiring: the contract rides the TASK ------------------------------------
     seen = {}
 

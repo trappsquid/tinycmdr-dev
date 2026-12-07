@@ -1069,6 +1069,27 @@ window, which is exactly what the detection probe returns on a real box.
             check(fb.mem_limit_chars("tool_output_max_chars", 10000,
                                      ceiling=fb.TOOL_RESULT_CAP_CEILING) == 16384 // 8,
                   "  on a small window the ceiling changes nothing (window // 8 still wins)")
+            at_window(fb, 1048576)
+            big_cap = fb.mem_limit_chars("tool_output_max_chars", 10000,
+                                         ceiling=fb.TOOL_RESULT_CAP_CEILING)
+            check(big_cap == 120000,
+                  f"w=1048576: the one-shot ceiling is a usable share of a 1M window "
+                  f"({big_cap}), not the old 40,000-character limit")
+            _one_shot = getattr(fb, "_one_shot_cap", None)
+            _clamped = _honoured = _followed = "MISSING"
+            if callable(_one_shot):
+                _clamped = _one_shot({"max_chars": 999999})
+                _honoured = _one_shot({"max_chars": 3000})
+            check(_clamped == big_cap,
+                  "  a model cannot raise the one-shot cap past the ceiling")
+            check(_honoured == 3000,
+                  "  ...but its own smaller max_chars is honoured")
+            at_window(fb, 131072)
+            if callable(_one_shot):
+                _followed = _one_shot({})
+            check(_followed == 131072 // 8,
+                  "a command-result tool now follows the window too (run_tests, "
+                  "submit_done, changes, build_project)")
 
             # --- the compaction budget counts the volatile block the payload carries ----
             # The budget and the sent block must be the same text: _compact used to ask
