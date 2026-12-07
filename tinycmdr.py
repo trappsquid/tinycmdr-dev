@@ -344,7 +344,7 @@ DEFAULT_CONFIG = {
         # Reasoning effort: auto sends nothing, or minimal/low/medium/high/xhigh/max (see
         # apply_reasoning for the three wire shapes) | off to disable where supported.
         "reasoning": "auto",
-        "reasoning_mode": "auto",     # auto | effort | responses | budget
+        "reasoning_mode": "auto",     # auto | effort | responses | budget | thinking
         "reasoning_wire": {},         # per-level remap for a provider's own spelling
         "thinking_budgets": {},       # per-level budget override for the budget shape
         # What the model's WINDOW is, when a local server will not say (see
@@ -25523,12 +25523,16 @@ def reasoning_level(model=None):
 def apply_reasoning(payload, url=None, model=None, max_tokens=None):
     """Put the requested reasoning level on the wire in THIS endpoint's shape.
 
-    One place, three shapes (omp's catalog is the evidence, 2026-10-03): `effort` for an
+    One place, four shapes (omp's catalog is the evidence, 2026-10-03): `effort` for an
     OpenAI-compatible endpoint, `responses` for /responses, `budget` for an
-    Anthropic-style one. `llm.reasoning_mode` forces a shape (`auto` decides from the
-    URL); `llm.reasoning_wire` remaps a level for a provider that spells them differently
+    Anthropic-style one, and `thinking` for a chat endpoint whose own switch is the
+    binary `{"type": "enabled"|"disabled"}` (DeepSeek-class and the vendors that copied
+    it). `llm.reasoning_mode` forces a shape (`auto` decides from the URL);
+    `llm.reasoning_wire` remaps a level for a provider that spells them differently
     (omp's reasoningEffortMap). An unknown level is named in the log and otherwise
     ignored - guessing a level for a model is worse than sending none.
+    An unknown `thinking` field on a provider that does not take it is learned from its
+    400 and never re-sent (the optional-field scan in _chat).
 
     `max_tokens` is THIS call's output cap: an Anthropic-style budget API requires
     budget_tokens < max_tokens (and a 1024 floor), so the table's 10,000-token budget
@@ -25541,7 +25545,7 @@ def apply_reasoning(payload, url=None, model=None, max_tokens=None):
         # ('Function tools with reasoning_effort are not supported ...'): the field is
         # off for THIS host, so later turns never re-pay that 400. Logged when learned.
         return
-    if mode not in ("effort", "responses", "budget"):
+    if mode not in ("effort", "responses", "budget", "thinking"):
         if "/responses" in str(url or ""):
             mode = "responses"
         elif "anthropic" in str(url or "").lower():
@@ -25551,7 +25555,9 @@ def apply_reasoning(payload, url=None, model=None, max_tokens=None):
     if level in ("", "auto"):
         return
     if level in REASONING_OFF:
-        if mode == "budget":
+        if mode in ("budget", "thinking"):
+            # `budget` is Anthropic's switch with a token budget; `thinking` is the
+            # binary one a chat endpoint takes. Both spell "disabled" the same way.
             payload["thinking"] = {"type": "disabled"}
         return
     if level not in REASONING_LEVELS:
@@ -25562,6 +25568,11 @@ def apply_reasoning(payload, url=None, model=None, max_tokens=None):
     wire = str(wire_map.get(level) or level) if isinstance(wire_map, dict) else level
     if mode == "responses":
         payload["reasoning"] = {"effort": wire}
+    elif mode == "thinking":
+        # The provider's own on/off switch. A level is a request to think, and this
+        # shape has no magnitude: "minimal" through "max" all send enabled, while
+        # `reasoning: off` (above) sends disabled.
+        payload["thinking"] = {"type": "enabled"}
     elif mode == "budget":
         budgets = CONFIG["llm"].get("thinking_budgets") or {}
         try:
@@ -34732,10 +34743,11 @@ def reasoning_command(session_key, arg, llm_url=""):
         _save_overrides()
         wire = {"effort": "reasoning_effort",
                 "responses": "reasoning.effort",
-                "budget": "thinking.budget_tokens"}[
+                "budget": "thinking.budget_tokens",
+                "thinking": "thinking.type"}[
                     str(CONFIG["llm"].get("reasoning_mode") or "auto")
                     if str(CONFIG["llm"].get("reasoning_mode") or "auto")
-                    in ("effort", "responses", "budget")
+                    in ("effort", "responses", "budget", "thinking")
                     else ("responses" if "/responses" in str(url)
                           else "budget" if "anthropic" in str(url).lower()
                           else "effort")]
@@ -51306,12 +51318,13 @@ def _verb_reasoning(rest):
     if not want:
         level = str(CONFIG["llm"].get("reasoning") or "auto")
         mode = str(CONFIG["llm"].get("reasoning_mode") or "auto").lower()
-        if mode not in ("effort", "responses", "budget"):
+        if mode not in ("effort", "responses", "budget", "thinking"):
             url = str(CONFIG["llm"].get("base_url") or "").lower()
             mode = ("responses" if "/responses" in url
                     else "budget" if "anthropic" in url else "effort")
         wire = {"effort": "reasoning_effort", "responses": "reasoning.effort",
-                "budget": "thinking.budget_tokens"}[mode]
+                "budget": "thinking.budget_tokens",
+                "thinking": "thinking.type"}[mode]
         print("reasoning: %s (sent as `%s`)%s"
               % (level, wire, "" if level != "auto" else " - no field is sent at all"))
         print("levels: auto, off, %s" % ", ".join(REASONING_LEVELS))

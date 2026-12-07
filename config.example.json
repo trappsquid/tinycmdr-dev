@@ -114,7 +114,7 @@
         "fetch_max_chars": 8000
       }
     },
-    "_comment_reasoning": "reasoning: auto sends no reasoning field at all, which is the honest default - a server keeps its own. A level (minimal, low, medium, high, xhigh, max) asks for it in whatever shape the endpoint takes: reasoning_effort for an OpenAI-compatible /chat/completions, reasoning.effort for /responses, thinking.budget_tokens for an Anthropic-style endpoint (see llm.reasoning_mode to force a shape, llm.reasoning_wire to remap a level's spelling, llm.thinking_budgets to override the token table).",
+    "_comment_reasoning": "reasoning: auto sends no reasoning field at all, which is the honest default - a server keeps its own. A level (minimal, low, medium, high, xhigh, max) asks for it in whatever shape the endpoint takes: reasoning_effort for an OpenAI-compatible /chat/completions, reasoning.effort for /responses, thinking.budget_tokens for an Anthropic-style endpoint. llm.reasoning_mode forces a shape: auto | effort | responses | budget | thinking, where thinking sends the provider's binary {\"type\": \"enabled\"|\"disabled\"} switch (a DeepSeek-class chat endpoint and the vendors that copied it) - auto never picks it, because a provider that does not take the field answers 400 and the harness would spend that round-trip once. llm.reasoning_wire remaps a level's spelling; llm.thinking_budgets overrides the Anthropic token table.",
     "reasoning": "auto",
     "reasoning_mode": "auto",
     "reasoning_wire": {},

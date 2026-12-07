@@ -692,6 +692,20 @@ endpoint must not carry either field - not "the server probably ignores it".
             fb.apply_reasoning(_p, "http://127.0.0.1:8081/v1", "reasoning-sess")
             check("llm.reasoning_mode forces a shape regardless of the URL",
                   _p == {"thinking": {"type": "enabled", "budget_tokens": 1000}}, _p)
+            # The binary switch a DeepSeek-class chat endpoint takes (2026-12-07): no
+            # budget, just on or off. `auto` never picks it - a provider that does not
+            # take the field answers 400 naming it, and that retry drops it - so it is
+            # the operator's explicit shape.
+            fb.CONFIG["llm"]["reasoning_mode"] = "thinking"
+            _p = {}
+            fb.apply_reasoning(_p, "https://api.deepseek.com", "reasoning-sess")
+            check("reasoning_mode=thinking sends the provider's binary switch",
+                  _p == {"thinking": {"type": "enabled"}}, _p)
+            fb.CONFIG["llm"]["reasoning"] = "off"
+            _p = {}
+            fb.apply_reasoning(_p, "https://api.deepseek.com")
+            check("...and reasoning=off turns it off in the same shape",
+                  _p == {"thinking": {"type": "disabled"}}, _p)
         finally:
             fb.AGENT.reasoning_overrides = {}
             for k, v in _saved_r.items():
