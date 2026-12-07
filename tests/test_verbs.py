@@ -1678,6 +1678,30 @@ def _body():
         check("--str keeps it a string", rc == 0 and written["agent"]["bot_name"] == "12",
               written["agent"].get("bot_name"))
 
+        # Two modifying doors read the file before either writes (2026-12-07): a CLI
+        # `config set` and the bot editing config.json in the same second. The write
+        # was a whole-document replacement, so the second write silently erased the
+        # first - the residual the 1.2.2 handoff named. A document read through
+        # `_config_raw` now merges the caller's own change onto the file as it is
+        # under the config lock, so neither update is lost.
+        _doc, _derr = fb._config_raw()
+        _doc.setdefault("agent", {})["max_steps"] = 99
+        _rival, _rerr = fb._config_raw()
+        _rival.setdefault("agent", {})["nudge_retries"] = 5
+        check("two modifying doors can read config.json",
+              _derr is None and _rerr is None, (_derr, _rerr))
+        check("...the second writer's write succeeds",
+              fb._config_write_raw(_rival) is None)
+        check("...the first writer's write succeeds too",
+              fb._config_write_raw(_doc) is None)
+        _both = json.loads((workdir / "config.json").read_text(encoding="utf-8"))
+        check("two writers interleaved keep BOTH updates",
+              (_both.get("agent") or {}).get("max_steps") == 99
+              and (_both.get("agent") or {}).get("nudge_retries") == 5,
+              {k: (_both.get("agent") or {}).get(k)
+               for k in ("max_steps", "nudge_retries")})
+        call(fb, ["config", "unset", "agent.nudge_retries"])
+
         rc, out, err = call(fb, ["config", "set", "agent.vision", "treu"])
         written = json.loads((workdir / "config.json").read_text(encoding="utf-8"))
         check("a tri-state key refuses a bare word (a string is always truthy)",

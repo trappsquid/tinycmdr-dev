@@ -24,6 +24,7 @@ import ast
 import atexit
 import base64
 import contextlib
+import copy
 import datetime as _dt
 import hashlib
 import hmac
@@ -30396,17 +30397,18 @@ def set_global_model(model_name):
     replaced is remembered once in state.json so '/model default --global'
     can put it back. Returns (previous_model, error)."""
     try:
-        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        raw, err = _config_raw()
+        if err:
+            return None, err
     except Exception as e:
         return None, f"could not read config.json: {e}"
     prev = (raw.get("llm") or {}).get("model") or CONFIG["llm"]["model"]
     if prev != model_name:
         _state(lambda st: st.setdefault("model_default", prev))
     raw.setdefault("llm", {})["model"] = model_name
-    try:
-        _write_config(raw)
-    except Exception as e:
-        return None, f"could not write config.json: {e}"
+    err = _config_write_raw(raw)
+    if err:
+        return None, err
     CONFIG["llm"]["model"] = model_name          # take effect now
     _MODEL_CACHE["at"] = 0.0                     # re-resolve the catalog
     return prev, None
@@ -48645,10 +48647,9 @@ def _cli_model(rest, pick=False):
         if not url.lower().startswith(("http://", "https://")):
             print(red("  endpoint url must start with http:// or https://"))
             return
-        try:
-            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        except Exception as e:
-            print(red("  could not read config.json: %s" % e))
+        raw, err = _config_raw()
+        if err:
+            print(red("  " + err))
             return
         llm = raw.setdefault("llm", {})
         fbs = llm.setdefault("fallbacks", [])
@@ -48674,10 +48675,9 @@ def _cli_model(rest, pick=False):
             fbs.append(entry)
             CONFIG["llm"]["fallbacks"] = fbs
             line = "added fallback endpoint %s -> %s" % (url, want_model or "(default)")
-        try:
-            _write_config(raw)
-        except Exception as e:
-            print(red("  could not write config.json: %s" % e))
+        err = _config_write_raw(raw)
+        if err:
+            print(red("  " + err))
             return
         _MODEL_CACHE["at"] = 0.0
         print(green("  ✓ %s" % line))
@@ -48711,10 +48711,9 @@ def _cli_model(rest, pick=False):
             print(dim("  usage: /tinycmdr model remove <name|alias|url>"))
             return
         target = args[0].strip().lower()
-        try:
-            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        except Exception as e:
-            print(red("  could not read config.json: %s" % e))
+        raw, err = _config_raw()
+        if err:
+            print(red("  " + err))
             return
         llm = raw.setdefault("llm", {})
         fbs = llm.get("fallbacks") or []
@@ -48734,10 +48733,9 @@ def _cli_model(rest, pick=False):
             return
         llm["fallbacks"] = keep
         CONFIG["llm"]["fallbacks"] = keep
-        try:
-            _write_config(raw)
-        except Exception as e:
-            print(red("  could not read config.json: %s" % e))
+        err = _config_write_raw(raw)
+        if err:
+            print(red("  " + err))
             return
         _MODEL_CACHE["at"] = 0.0
         print(green("  ✓ removed fallback %s -> %s" % (removed.get("base_url"), removed.get("model"))))
@@ -50787,12 +50785,37 @@ def probe_sentence(url, res):
     return "no answer from %s (%s)" % (url, res["error"])
 
 
+class _ConfigDoc(dict):
+    """config.json as a modifying door read it, with the copy it started from.
+
+    Every door reads the file, edits the dict in place and writes it back. Writing the
+    whole document loses a concurrent edit - a CLI `config set` and the bot writing in
+    the same second each read the old file, and the second write erases the first
+    (the residual the 1.2.2 handoff named). The write therefore merges the difference
+    between this document and the pristine copy onto whatever is on disk under the
+    config lock. The snapshot lives here because the callers edit in place and never
+    kept one.
+    """
+    __slots__ = ("pristine",)
+
+    def __init__(self, raw):
+        super().__init__(raw)
+        self.pristine = copy.deepcopy(dict(raw))
+
+
 def _config_raw():
-    """config.json exactly as it is on disk: (raw, error)."""
+    """config.json exactly as it is on disk: (raw, error).
+
+    The returned dict remembers the state it was read from (`_ConfigDoc`), so a write
+    through `_config_write_raw` applies only the caller's own change.
+    """
     try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8")), None
+        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     except Exception as e:
         return None, "could not read config.json: %s" % e
+    if not isinstance(raw, dict):
+        return None, "config.json holds something that is not an object"
+    return _ConfigDoc(raw), None
 
 
 def _seed_config_from_example():
@@ -50844,9 +50867,24 @@ def _config_unknown_key(section, key, parts):
 
 
 def _config_write_raw(raw):
-    """Write through the agent's own atomic writer. Error string, or None."""
+    """Write through the agent's own atomic writer. Error string, or None.
+
+    A document read through `_config_raw` is written as a DELTA: the lock is taken
+    before the file is re-read, the change the caller made is applied to what is on disk
+    NOW, and that merged document is written. A caller holding a plain dict - the seed
+    from config.example.json - writes the whole file, because there is no earlier state
+    to merge from.
+    """
+    base = getattr(raw, "pristine", None)
     try:
-        _write_config(raw)
+        with _path_lock(str(CONFIG_PATH)):
+            if base is not None:
+                fresh, ferr = _config_raw()
+                if ferr:
+                    return ferr
+                _config_apply_delta(fresh, _config_delta(base, raw))
+                raw = fresh
+            _write_config(dict(raw))
     except Exception as e:
         return "could not write config.json: %s" % e
     return None
