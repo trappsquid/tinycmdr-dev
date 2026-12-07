@@ -1066,6 +1066,35 @@ def test_a_written_script_cannot_carry_a_declined_command():
         check("the file behind `%s` is found" % name,
               got is not None and str(got) == str(path), got)
 
+    # The table is keyed by interpreter FAMILY, and the shell spells the verb
+    # `python3`/`python3.12`/`py3`: a plain dict lookup missed every one of those, so
+    # `python3 -W ignore x.py` still pointed at a file called `ignore`. And
+    # `python3 -m mod` runs a FILE the -m arm never named (audit 2026-12-06, 2.5c).
+    check("a versioned interpreter keeps its family's value switches",
+          fb._interp_file_arg(["python3", "-W", "ignore", "x.py"]) == "x.py"
+          and fb._interp_file_arg(["python3.12", "-W", "ignore", "x.py"]) == "x.py",
+          fb._interp_file_arg(["python3", "-W", "ignore", "x.py"]))
+    moddir = work / "modprobe"
+    moddir.mkdir(exist_ok=True)
+    (moddir / "scriptbelt_mod.py").write_text("print(1)\n", encoding="utf-8")
+    (moddir / "scriptbelt_pkg").mkdir(exist_ok=True)
+    (moddir / "scriptbelt_pkg" / "__main__.py").write_text("print(2)\n", encoding="utf-8")
+    saved_cwd = os.getcwd()
+    os.chdir(moddir)
+    try:
+        check("...and `python3 -m mod` names the module's file",
+              fb._interp_file_arg(["python3", "-m", "scriptbelt_mod"])
+              == "scriptbelt_mod.py",
+              fb._interp_file_arg(["python3", "-m", "scriptbelt_mod"]))
+        check("...and a package's __main__.py",
+              fb._interp_file_arg(["python3", "-m", "scriptbelt_pkg"])
+              == os.path.join("scriptbelt_pkg", "__main__.py"),
+              fb._interp_file_arg(["python3", "-m", "scriptbelt_pkg"]))
+    finally:
+        os.chdir(saved_cwd)
+    check("...while a module that is not on disk stays unnamed",
+          fb._interp_file_arg(["python3", "-m", "no_such_module_probe"]) is None)
+
     # a file older than this process is the box's own, not something the run put out of
     # sight: it runs without a question
     old = work / "old.sh"

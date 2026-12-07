@@ -12371,6 +12371,20 @@ def _interp_file_arg(argv):
     verb = _guard_verb(argv[0])
     if verb in ("source", ".") or argv[0] in (".", "source"):
         return argv[1] if len(argv) > 1 else None
+    # `python3 -m pkg` runs a FILE - pkg.py, or pkg/__main__.py, on this path - and the
+    # -m arm used to hand the MODULE NAME to the stat, which is not a file, so a run
+    # could write a module and execute it past the script-run guard (audit 2026-12-06,
+    # 2.5c). Only a module that resolves under the working directory is named; anything
+    # else falls through as before.
+    if verb.startswith(("python", "py")) and "-m" in argv:
+        try:
+            mod = str(argv[argv.index("-m") + 1]).replace(".", os.sep)
+        except IndexError:
+            mod = ""
+        if mod:
+            for cand in (mod + ".py", os.path.join(mod, "__main__.py")):
+                if os.path.isfile(cand):
+                    return cand
     values = _interp_value_switches(verb)
     i = 1
     while i < len(argv):
@@ -12425,8 +12439,18 @@ _INTERP_VALUE_SWITCHES = {
 
 
 def _interp_value_switches(verb):
-    """The value-taking switches for an interpreter word, version suffixes included."""
-    return _INTERP_VALUE_SWITCHES.get(str(verb or "").lower(), ())
+    """The value-taking switches for an interpreter word, version suffixes included.
+
+    The table is keyed by family, but the verb the shell carries is `python3`,
+    `python3.12`, `py3` - and a dict lookup on that found nothing, so `python3 -W
+    ignore x.py` still pointed at a file called `ignore` (the exact miss the table was
+    added for; measured 2026-12-07). Every spelling of a family gets the family's row.
+    """
+    v = str(verb or "").lower()
+    if v in _INTERP_VALUE_SWITCHES:
+        return _INTERP_VALUE_SWITCHES[v]
+    m = re.fullmatch(r"(python|py)[0-9.]*", v)
+    return _INTERP_VALUE_SWITCHES[m.group(1)] if m else ()
 
 
 def _written_paths(key):
