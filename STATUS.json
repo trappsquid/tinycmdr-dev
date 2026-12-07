@@ -4612,6 +4612,160 @@
       },
       "detail": "Processes started by tools or code snippets now run with a hidden console by default instead of spawning a new visible window over the operator's work.",
       "gate": "tests/test_console_window.py grades the Popen default and that an explicit console request still wins, and on Windows that a bare console child gets GetConsoleWindow() 0; it also grades execute_code's console-interpreter wiring."
+    },
+    {
+      "id": "untrusted-content-approval-boundary",
+      "title": "untrusted content is an approval boundary",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "dffd07e",
+        "expect": "untagged"
+      },
+      "detail": "A run that read a web page, search snippet, MCP answer or instruction-shaped local file now asks before egress, credential access, persistence, protected writes, delegation, MCP calls, durable memory writes and exec tools.",
+      "gate": "tests/test_web_boundary.py grades the tainted-run questions, persistence of the flag and child inheritance; tests/test_security_surface.py grades the ordinary reads that stay free."
+    },
+    {
+      "id": "secret-file-protection",
+      "title": "secret files are protected through symlinks",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "b79a240",
+        "expect": "untagged"
+      },
+      "detail": "Secret files are checked through their real target, edit and send refuse them, writes outside the install to credential or persistence paths ask first, and child shell/code processes no longer inherit the harness's tokens.",
+      "gate": "tests/test_security_surface.py grades the symlink, edit/send refusal, protected write and child-environment cases."
+    },
+    {
+      "id": "tool-execution-boundary",
+      "title": "a tool file is executable code",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "2e7a1d3",
+        "expect": "untagged"
+      },
+      "detail": "create_tool is exec tier, a write into the tools folder takes the exec question, a write-only child is refused, and the tool source runs the shell guard before it loads.",
+      "gate": "tests/test_security_surface.py grades the tiers and the refused write-only child; tests/test_tool_load_surface.py grades create_tool's load and rollback."
+    },
+    {
+      "id": "private-network-url-validation",
+      "title": "private-network URLs are rejected",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "3e8dc3e",
+        "expect": "untagged"
+      },
+      "detail": "The private-network URL check rejects ambiguous numeric IPv4, CGNAT, unspecified IPv6 and a dual-record name whose any answer is private, on the first request and on every redirect.",
+      "gate": "tests/test_web_boundary.py grades the spellings and a redirect to the unspecified address."
+    },
+    {
+      "id": "agent-hardening-1163",
+      "title": "the approval root, A2A flags and branch scan are hardened",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "98a153e",
+        "expect": "untagged"
+      },
+      "detail": "A case-variant approval file cannot create the trust root, global model flags are refused over read-only A2A, and a new-branch push scans the lineage not already on a remote.",
+      "gate": "tests/test_security_surface.py, tests/test_a2_surface.py and tests/test_leak_gate.py grade each case."
+    },
+    {
+      "id": "log-and-link-processing",
+      "title": "tracebacks and release links are safe",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "968d33d",
+        "expect": "untagged"
+      },
+      "detail": "Formatted log tracebacks are scrubbed, and the page's release link accepts only http(s) and is escaped.",
+      "gate": "tests/test_security_surface.py grades the traceback scrub and the release URL."
+    },
+    {
+      "id": "mattermost-driver-stability",
+      "title": "the Mattermost lane reconnects cleanly",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "be0aa91",
+        "expect": "untagged"
+      },
+      "detail": "The driver's heartbeat task is cancelled on close, an idle receive is a clean reconnect, inbound silence is tracked separately from outbound pongs, and the lane's watchdog threads stop with the lane.",
+      "gate": "tests/test_lane_surface.py and tests/test_stall.py grade the lane and watchdog behaviour."
+    },
+    {
+      "id": "background-shell-probes",
+      "title": "a background probe owns its stdin",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "3507eb9",
+        "expect": "untagged"
+      },
+      "detail": "Each probe gets its own stdin spool, the in-memory buffer is capped, promotion writes under one lock, descriptors close on EOF, and killed children are reaped.",
+      "gate": "tests/test_jobs_surface.py grades distinct spools, promoted-spool survival and the buffer cap."
+    },
+    {
+      "id": "stop-and-question-handling",
+      "title": "a stop reaches only its channel",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "4d395ad",
+        "expect": "untagged"
+      },
+      "detail": "A stop releases only the channel's parked questions and wakes its confirm prompt, the acknowledgement goes to the channel that asked, and a stale question cannot pop a newer one.",
+      "gate": "tests/test_interaction_surface.py grades the cross-channel and ack cases."
+    },
+    {
+      "id": "mcp-server-reliability",
+      "title": "MCP calls are serialized per server",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "efb7f19",
+        "expect": "untagged"
+      },
+      "detail": "Each MCP server has its own RPC lock, a wedged server is killed in its own session and reaped, and parallel calls cannot interleave the protocol.",
+      "gate": "tests/test_protocol_surface.py grades the entry lock and the MCP call path."
+    },
+    {
+      "id": "message-compaction",
+      "title": "compaction keeps the operator's request",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "dc35856",
+        "expect": "untagged"
+      },
+      "detail": "Compaction treats only operator messages as boundaries, pins the current request, drops an atomic assistant and tool group on a single-turn run, and never takes the newest exchange.",
+      "gate": "tests/test_context_surface.py grades the single-turn and synthetic-nudge cases; tests/test_stall.py grades recovery."
+    },
+    {
+      "id": "reasoning-and-tool-calls",
+      "title": "thinking and cut tool calls are handled",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "9fbed7f",
+        "expect": "untagged"
+      },
+      "detail": "Whitespace before a leading thinking block no longer leaks it into the answer, non-stream replies split it, and a tool call cut at the output cap is retried or dropped instead of executed as half JSON.",
+      "gate": "tests/test_stream_surface.py grades the fence and non-stream split; the cut path is graded in the retry suites."
+    },
+    {
+      "id": "tool-call-detection",
+      "title": "code examples are not tool calls",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "aaa26ec",
+        "expect": "untagged"
+      },
+      "detail": "A generic code fence is no longer classified as a written tool call, a note or warning callout is not stamped as a fabricated measurement, and the search, create-tool, memory, plan and fetch schemas describe what the handlers read.",
+      "gate": "tests/test_harness_surface.py grades the code-fence and callout cases; tests/test_tool_args_surface.py grades the schemas."
+    },
+    {
+      "id": "context-management",
+      "title": "context and provider handling improved",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "69bf7d8",
+        "expect": "untagged"
+      },
+      "detail": "The carry block sits before the current request, its size and index scale with the window, the memory index keeps every concept compactly, theme precedence is restored, and provider field refusals are remembered.",
+      "gate": "tests/test_spill_state_surface.py, tests/test_memory_surface.py, tests/test_theme_surface.py, tests/test_envelope.py and tests/test_retry_surface.py grade the pieces."
     }
   ]
 }

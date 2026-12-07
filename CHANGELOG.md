@@ -5,6 +5,24 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.63] - 2026-12-06
+
+### Fixed
+- **Untrusted content is an approval boundary:** Expanded the approval workflow to cover egress, credential access, persistence, protected-path writes, delegation, MCP calls, durable memory writes, and tool execution.
+- **Secret file protection:** Strengthened protection by validating symlinks and restricting writes to sensitive system paths.
+- **Tool execution boundary:** Tightened the boundary by treating local tool directory writes as executable code and requiring shell guards.
+- **Private-network URL validation:** Improved validation to reject ambiguous or non-routable addresses.
+- **Agent hardening:** Fixed case-sensitivity issues, restricted model flags over read-only connections, and improved git branch lineage scanning.
+- **Log and link processing:** Scrubbed log tracebacks and added strict validation and escaping for release links.
+- **Mattermost driver stability:** Stabilized the driver by fixing heartbeat, reconnection, and watchdog synchronization logic.
+- **Background shell probes:** Improved stability through dedicated input spools, capped buffers, and proper process reaping.
+- **Stop command and question handling:** Refined logic to prevent stale prompts from interrupting new tasks.
+- **MCP server reliability:** Enhanced reliability with per-server locks and improved handling of parallel or wedged calls.
+- **Message compaction:** Optimized compaction to preserve operator messages and prevent the eviction of active requests or system nudges.
+- **Reasoning and tool call accuracy:** Fixed reasoning leakage by correctly splitting thought blocks from answers and improved tool call reliability by retrying truncated outputs.
+- **Tool call detection:** Corrected detection to prevent code examples and callouts from causing false positives and updated handler schemas.
+- **Context management:** Improved management by reorganizing carry blocks, refining memory index behavior, restoring theme precedence, and optimizing provider retries and configuration examples.
+
 ## [1.1.62] - 2026-12-06
 
 ### Fixed
