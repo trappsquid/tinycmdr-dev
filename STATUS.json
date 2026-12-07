@@ -17,6 +17,116 @@
   ],
   "items": [
     {
+      "id": "static-config-key-table",
+      "title": "config-key validation was re-implemented as a static table",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "1ceb0ae",
+        "expect": "untagged"
+      },
+      "detail": "The 54k-line build was previously read and scanned with five regexes on every config read, taking 30 ms, but now uses a static table.",
+      "gate": "tests/test_config_example.py re-derives the table from the tree and names any key missing from it."
+    },
+    {
+      "id": "import-launcher-bytecode",
+      "title": "launchers recompiled the build on every start",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "1ceb0ae",
+        "expect": "untagged"
+      },
+      "detail": "The build previously recompiled as a script on every start, but now imports through runpy to reuse the bytecode cache, reducing a short verb from 0.28 s to 0.10 s on a staged install.",
+      "gate": "tests/test_process_surface.py grades the launcher and the cache."
+    },
+    {
+      "id": "lazy-tool-session-load",
+      "title": "tools and conversations loaded at import instead of first use",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "1ceb0ae",
+        "expect": "untagged"
+      },
+      "detail": "Every tool file and saved conversation was previously loaded at import, but now both load on first use.",
+      "gate": "tests/test_tool_load_surface.py and tests/test_harness_surface.py grade the lazy path and first access."
+    },
+    {
+      "id": "stat-cached-reads",
+      "title": "memory and ledger files were re-parsed on every call",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "1ceb0ae",
+        "expect": "untagged"
+      },
+      "detail": "The memory bundle, skills index, experiment ledger, and background-job table were previously re-parsed on every call, but now cache on the files' stat signature to ensure one parse per change.",
+      "gate": "tests/test_memory_surface.py, tests/test_tool_load_surface.py and tests/test_jobs_surface.py grade the cache and its refresh."
+    },
+    {
+      "id": "retention-working-files",
+      "title": "uploads and job logs were never pruned",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "1ceb0ae",
+        "expect": "untagged"
+      },
+      "detail": "Uploads, sub-agent leftovers, finished job rows, and proc-*.log files were previously pruned infrequently or never, but now all follow a 30-day window.",
+      "gate": "tests/test_state_surface.py and tests/test_jobs_surface.py grade each path."
+    },
+    {
+      "id": "restate-guard-read-progress",
+      "title": "restatement guard failed to reset on read-only progress",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "fa69e35",
+        "expect": "untagged"
+      },
+      "detail": "The guard previously reset only on mutation, making read-only stretches look stuck, but now a successful non-duplicate result clears the count while a failed call still counts.",
+      "gate": "tests/test_stall.py grades both cases."
+    },
+    {
+      "id": "plan-drift-derived-plan",
+      "title": "plan drift reminders fired on derived plans",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "fa69e35",
+        "expect": "untagged"
+      },
+      "detail": "The reminder previously fired on plans parsed from the request, but now it skips derived plans and only fires on the model's own.",
+      "gate": "tests/test_plan_surface.py grades both."
+    },
+    {
+      "id": "digest-output-spill",
+      "title": "digested git results dropped non-signal lines",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "fa69e35",
+        "expect": "untagged"
+      },
+      "detail": "The digest previously dropped non-signal lines, but now the full output is written to spill before the selection and the header names the file.",
+      "gate": "tests/test_instrument_surface.py grades the spill file and its header."
+    },
+    {
+      "id": "responses-payload-order",
+      "title": "function_call was sent before assistant output_text",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "fa69e35",
+        "expect": "untagged"
+      },
+      "detail": "The payload previously sent function_call before assistant output_text, but now the message item comes first, followed by the call it announces.",
+      "gate": "tests/test_stream_surface.py grades the order."
+    },
+    {
+      "id": "plan-core-slot",
+      "title": "plan tool was not included in the core tool set",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "f9987e6",
+        "expect": "untagged"
+      },
+      "detail": "The plan was previously reached only through build-mode refusal or find_tools, but is now in the always-visible core set with the static-prompt ceiling raised from 5,400 to 5,600.",
+      "gate": "tests/test_plan_surface.py and tests/test_envelope.py grade visibility and the ceiling."
+    },
+    {
       "id": "prompt-cache-static-split",
       "title": "static prompt blocks were included in the per-call cache tail",
       "state": "shipped",

@@ -5,6 +5,21 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-07
+
+### Added
+- **Core plan tool:** the `plan` tool is now part of the always-visible core set and the static-prompt ceiling for its schema is increased from 5,400 to 5,600 tokens (tests/test_plan_surface.py, tests/test_envelope.py).
+
+### Changed
+- **Startup performance:** startup is faster because config-key validation uses a static table instead of a source scan and launchers now run the build as an import to reuse the bytecode cache (tests/test_config_example.py, tests/test_process_surface.py).
+- **Lazy loading:** drop-in tools and saved conversations load on first use rather than at startup to reduce initial overhead (tests/test_tool_load_surface.py, tests/test_harness_surface.py).
+- **Index caching:** the memory index, skills index, experiment ledger, and background-job table are now cached based on file modification state to reduce parsing frequency (tests/test_memory_surface.py, tests/test_tool_load_surface.py, tests/test_jobs_surface.py).
+- **Data retention:** uploads are pruned at startup, sub-agent conversation files older than 30 days are removed, and finished background jobs with their log files are dropped after 30 days (tests/test_state_surface.py, tests/test_jobs_surface.py).
+- **Restatement guard:** the guard resets when a read-only call returns a new result to prevent long, progressing read-only sequences from being treated as stuck (tests/test_stall.py).
+- **Plan drift logic:** the plan drift reminder now only fires on the model's own plan instead of plans parsed from the operator's numbered requests (tests/test_plan_surface.py).
+- **Spill folder persistence:** digested `git diff`, `git show`, and grep output is written in full to the spill folder before selection to ensure dropped lines remain readable (tests/test_instrument_surface.py).
+- **OpenAI request format:** the OpenAI Responses request body now places the assistant's text item before the announced `function_call` items (tests/test_stream_surface.py).
+
 ## [1.2.0] - 2026-12-06
 
 ### Changed
