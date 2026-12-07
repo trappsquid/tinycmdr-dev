@@ -184,6 +184,27 @@ class _LoudRotatingFileHandler(logging.handlers.RotatingFileHandler):
             # that blocks the rename goes away. That is the trade this handler makes.
 
 
+class _ScrubFormatter(logging.Formatter):
+    """Scrub the FINAL text, including a formatted traceback.
+
+    _ScrubFilter sees the record before formatting, so it can clean `msg` and string
+    args but not the traceback the standard formatter appends afterwards. A transport
+    exception carries the token-bearing URL in its str; that reached tinycmdr.log, which
+    the model can read, and /api/log serves.
+    """
+
+    def format(self, record):
+        text = super().format(record)
+        fn = globals().get("scrub")
+        if not callable(fn):
+            return text
+        try:
+            return fn(text)
+        except Exception:                                    # noqa: BLE001
+            return text
+
+
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 _log_console = logging.StreamHandler()
 # Where the file log lands. TINYCMDR_LOG_FILE redirects it, which is what the suites need:
 # every suite that logs otherwise appends into the checkout, and `git status` cannot show it
@@ -191,12 +212,15 @@ _log_console = logging.StreamHandler()
 # is what finally named it (2026-09-26). The env var and not a config key on purpose: this
 # handler is attached at import, before CONFIG exists.
 _log_path = Path(os.environ.get("TINYCMDR_LOG_FILE") or (BASE_DIR / "tinycmdr.log"))
+_log_file = _LoudRotatingFileHandler(
+    _log_path, maxBytes=5 * 1024 * 1024,
+    backupCount=3, encoding="utf-8")
+_log_console.setFormatter(_ScrubFormatter(_LOG_FORMAT))
+_log_file.setFormatter(_ScrubFormatter(_LOG_FORMAT))
 _log_listener = logging.handlers.QueueListener(
     _log_queue,
     _log_console,
-    _LoudRotatingFileHandler(
-        _log_path, maxBytes=5 * 1024 * 1024,
-        backupCount=3, encoding="utf-8"))
+    _log_file)
 _log_listener.start()
 # A short-lived door (a verb, a scheduled run, --once) exits with records still in the
 # queue, and the listener thread is a daemon: the interpreter tears it down mid-write,
@@ -207,7 +231,7 @@ _log_listener.start()
 atexit.register(_log_listener.stop)
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
+    format=_LOG_FORMAT,
     handlers=[logging.handlers.QueueHandler(_log_queue)],
 )
 
@@ -37632,7 +37656,10 @@ def _release_page_url():
                or os.environ.get("TINYCMDR_UPDATE_URL")
                or DEFAULT_UPDATE_URL)
     root = base.split("/releases/")[0].rstrip("/")
-    return "%s/releases/tag/v%s" % (root, VERSION)
+    if not re.match(r"^https?://", root, re.I):
+        # A config-set javascript:/data: value must not reach the page's href.
+        root = DEFAULT_UPDATE_URL.split("/releases/")[0].rstrip("/")
+    return html.escape("%s/releases/tag/v%s" % (root, VERSION), quote=True)
 
 
 def _web_page_html():
@@ -52181,6 +52208,11 @@ def _env_set(name, value):
     try:
         os.chmod(ENV_FILE, 0o600)
     except OSError:
+        pass
+    os.environ[name] = value
+    try:
+        _refresh_secrets()
+    except Exception:                                        # noqa: BLE001
         pass
 
 

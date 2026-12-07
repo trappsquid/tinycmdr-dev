@@ -13,6 +13,7 @@ The tool-provenance sha256 is graded where its record lives (test_tool_load_surf
     python tests/test_security_surface.py
 """
 import importlib.util
+import io
 import json
 import logging
 import os
@@ -322,6 +323,44 @@ check("the next run is refused, not queued",
       not fb._A2A_RUN_SLOTS.acquire(blocking=False))
 for _ in got:
     fb._A2A_RUN_SLOTS.release()
+
+# ---------------------------------------------------------------- log scrubbing
+saved_secrets = list(fb._SECRETS)
+fb._SECRETS = list(saved_secrets) + ["SUITE-LOG-SECRET-9"]
+stream = io.StringIO()
+handler = logging.StreamHandler(stream)
+handler.setFormatter(fb._ScrubFormatter("%(message)s"))
+lg = logging.getLogger("suite-log-scrub")
+lg.handlers[:] = [handler]
+lg.propagate = False
+lg.setLevel(logging.INFO)
+try:
+    try:
+        raise RuntimeError("GET https://api.example/botSUITE-LOG-SECRET-9/sendMessage")
+    except RuntimeError:
+        lg.exception("transport failed")
+    text = stream.getvalue()
+    check("a formatted traceback is scrubbed",
+          "SUITE-LOG-SECRET-9" not in text and "redacted" in text, text[:200])
+finally:
+    lg.handlers[:] = []
+    fb._SECRETS = saved_secrets
+
+saved_update = fb.CONFIG["agent"].get("update_url")
+try:
+    fb.CONFIG["agent"]["update_url"] = "javascript:alert(1)"
+    url = fb._release_page_url()
+    check("a non-http update_url cannot reach the page",
+          url.startswith("https://") and "javascript" not in url, url)
+    fb.CONFIG["agent"]["update_url"] = "https://example.invalid/releases/latest/download"
+    url = fb._release_page_url()
+    check("a normal update_url builds the release link",
+          url == "https://example.invalid/releases/tag/v%s" % fb.VERSION, url)
+finally:
+    if saved_update is None:
+        fb.CONFIG["agent"].pop("update_url", None)
+    else:
+        fb.CONFIG["agent"]["update_url"] = saved_update
 
 # ---------------------------------------------------------------- log permissions
 work = Path(tempfile.mkdtemp(prefix="tinycmdr-security-"))
