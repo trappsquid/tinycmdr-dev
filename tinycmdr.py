@@ -26457,6 +26457,10 @@ class Agent:
                     "messages": _messages_for_wire(messages, url),
                 }
                 cap_field = "max_tokens"
+            _cap_fact = _endpoint_facts(url).get("cap_field")
+            if _cap_fact in ("max_tokens", "max_completion_tokens",
+                             "max_output_tokens"):
+                cap_field = _cap_fact
             _ck = _cache_key_for(url, session_key)
             if _ck:
                 payload["prompt_cache_key"] = _ck
@@ -26502,6 +26506,12 @@ class Agent:
                                  "requested%s (gated on that endpoint's own /props; "
                                  "never sent to a non-llama.cpp endpoint)",
                                  url, f", ping every {ping}s" if ping else "")
+            # A field this endpoint already refused with a 400 is not re-sent to pay
+            # the same 400 on every step. The verdict is learned per endpoint; the
+            # retry path below records it the first time.
+            _dropped = set(_endpoint_facts(url).get("drop") or ())
+            for _f in _dropped:
+                payload.pop(_f, None)
             # After every optional field, so the dump is the REQUEST and not most of it:
             # it is documented as the ground truth about what the model was shown, and
             # everything below this line (stream, tools, extensions) used to be missing.
@@ -26625,6 +26635,7 @@ class Agent:
                         # both names going out (a request naming both can 400 too).
                         payload.pop("max_tokens", None)
                         cap_field = "max_completion_tokens"
+                        _endpoint_note(url, cap_field="max_completion_tokens")
                         _model_notice(url, "max_tokens_field",
                                       "this endpoint requires `max_completion_tokens`; "
                                       "the harness switched the field - nothing to set")
@@ -26738,11 +26749,10 @@ class Agent:
                         if named:
                             for k in named:
                                 payload.pop(k, None)
-                            if "prompt_cache_key" in named:
-                                # Remember the refusal: the key is a hint, and paying one
-                                # 400 for it on EVERY request would be worse than never
-                                # sending it to this host again.
-                                _endpoint_note(url, drop=["prompt_cache_key"])
+                            # Remember EVERY field it named, not just the cache key:
+                            # a server that rejects stream_options or thinking paid the
+                            # same 400 on every step before this.
+                            _endpoint_note(url, drop=sorted(named))
                             dropped_optional = True
                             _model_notice(url, "drop:" + ",".join(sorted(named)),
                                           "this endpoint rejected %s; the harness "
