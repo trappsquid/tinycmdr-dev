@@ -378,6 +378,12 @@ Run:  python tests/test_authority_surface.py
     check("the system prompt names memory (action=add), not a remember tool",
           "with memory (action=add)" in _prompt_out and "with remember:" not in _prompt_out,
           [l for l in _prompt_out.splitlines() if "durable machine facts" in l][:1])
+    # The prompt is read on every call, so a rule carries the rule and nothing else: the
+    # audit found six "(measured: ...)" postmortem asides in it, each retelling an
+    # incident the sentence above already states (audit 2026-12-06, 1.5).
+    check("the static prompt carries no postmortem asides",
+          "(measured:" not in _prompt_out,
+          [l for l in _prompt_out.splitlines() if "(measured:" in l][:1])
 
     # ---- list_tools tells the truth about THIS session --------------------------------
 
