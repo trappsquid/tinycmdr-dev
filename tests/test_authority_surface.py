@@ -319,6 +319,9 @@ Run:  python tests/test_authority_surface.py
     # ---- list_tools tells the truth about THIS session --------------------------------
 
     # ---- an order that names a hidden tool reveals it before the first call ------------
+    # The reveal mechanism only exists in a disclosing build; disclosure ships off since
+    # 2026-12-07, and the default is pinned in tests/test_safety_surface.py.
+    fb.CONFIG["agent"]["tool_disclosure"] = True
 
     key = "doors-order-reveal"
     hidden_before = fb.hidden_tools(key)

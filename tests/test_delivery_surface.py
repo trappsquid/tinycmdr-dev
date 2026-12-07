@@ -148,8 +148,16 @@ What this pins:
     the inventory line names it, calling it by name reveals it, and an operator order that
     asks for an attachment reveals it BEFORE the run starts."""
         check("send_file is a core tool", "send_file" in fb.CORE_TOOLS)
+        # Disclosure ships OFF since 2026-12-07, so send_file now rides every payload.
+        # The on-demand surface that existed for a small window is graded with the
+        # lever on (the default is pinned in tests/test_safety_surface.py).
+        _saved_disc = fb.CONFIG["agent"].get("tool_disclosure")
+        check("the shipped default sends the whole registry",
+              _saved_disc is False, _saved_disc)
+        fb.CONFIG["agent"]["tool_disclosure"] = True
         schemas = {s["function"]["name"]: s for s in fb.select_tool_schemas(None)}
-        check("send_file is not sent by default", "send_file" not in schemas, sorted(schemas))
+        check("send_file is not sent by the disclosing build", "send_file" not in schemas,
+              sorted(schemas))
         check("...but the inventory line names it",
               "send_file" in fb.hidden_inventory_line(), fb.hidden_inventory_line()[:160])
 
@@ -168,6 +176,7 @@ What this pins:
         check("...and names the page as a transport",
               "page" in schema.get("description", "").lower(),
               schema.get("description", "")[:200])
+        fb.CONFIG["agent"]["tool_disclosure"] = _saved_disc
 
 
     def test_the_tool_hands_the_lane_the_path_and_the_note():

@@ -2714,7 +2714,7 @@ def _escalation_cap(cap, ceiling, window, rate, seconds):
     return limit if limit > cap else 0
 
 
-def static_prompt_tokens(session_key=None, compact=False):
+def static_prompt_tokens(session_key=None, compact=False, disclose=None):
     """Tokens the STATIC half of every request costs: system prompt + sent schemas.
 
     The number the envelope deducts from the window, and the one that had already outrun
@@ -2723,10 +2723,10 @@ def static_prompt_tokens(session_key=None, compact=False):
     tool built mid-run) is counted on the very next call. That is also the
     prefix-cache-stable number, which is why A5 can assert on it.
     """
-    schemas = select_tool_schemas(session_key)
+    schemas = select_tool_schemas(session_key, disclose)
     names = frozenset(str((s.get("function") or {}).get("name") or "")
                       for s in schemas)
-    key = (session_key, bool(compact))
+    key = (session_key, bool(compact), bool(disclose) if disclose is not None else None)
     hit = _STATIC_CACHE.get(key)
     now = now_mono()
     if hit and now - hit[0] <= WINDOW_TTL and hit[1] == names:
@@ -21123,23 +21123,19 @@ CORE_TOOLS = {
     "edit_file": {
         "fn": tool_edit_file,
         "schema": _schema(
-                                                    "Edit a file by replacing exact strings; prefer this over "
-            "write_file. old_string must match exactly (read the section first). "
-            "Give `edits` to apply several edits in ONE call, or one "
-            "old_string/new_string pair. A .bak backup is automatic.",
+                                                    "Edit a file by replacing exact strings; old_string must match "
+            "exactly (read the section first). `edits` applies several pairs in "
+            "ONE call. A .bak backup is automatic.",
             {"path": {"type": "string"},
-             "old_string": {"type": "string", "description": "The exact text to replace (one edit)"},
-             "new_string": {"type": "string", "description": "What replaces it"},
+             "old_string": {"type": "string"},
+             "new_string": {"type": "string"},
              "replace_all": {"type": "boolean"},
              "edits": {"type": "array",
-                       "description": "Several edits in one call, applied in order; "
-                                      "each is {old_string, new_string, replace_all?}. "
-                                      "Give this or old_string/new_string.",
+                       "description": "Pairs applied in order.",
                        "items": {"type": "object",
                                  "properties": {"old_string": {"type": "string"},
                                                 "new_string": {"type": "string"},
-                                                "replace_all": {"type": "boolean"}},
-                                 "required": ["old_string", "new_string"]}}},
+                                                "replace_all": {"type": "boolean"}}}}},
             ["path"]),
     },
     "search_files": {
@@ -23079,7 +23075,19 @@ def _skill_granted(skill, session_key):
 
 
 def disclosure_on():
-    return bool(CONFIG["agent"].get("tool_disclosure", True))
+    """Whether the payload hides tools behind find_tools.
+
+    OFF by default since 2026-12-07: the whole registry is sent. A SMALL WINDOW still
+    discloses, because the full registry costs about 7.6K estimated tokens of static
+    prompt (measured 2026-12-07) and on the compact profile (<= COMPACT_PROMPT_WINDOW)
+    that is most of the budget. The window is the request's own (see _active_env), so
+    the decision follows the endpoint the lane is talking to; a thread with no envelope
+    marker - a tool worker - reads the configured value.
+    """
+    if bool(CONFIG["agent"].get("tool_disclosure")):
+        return True
+    win = int(_active_env()[0] or 0)
+    return bool(win and win <= COMPACT_PROMPT_WINDOW)
 
 
 def core_tool_names():
@@ -23188,9 +23196,21 @@ def revealed_tools(session_key):
             if float(ts) >= keep_from or (now - float(ts)) <= ttl}
 
 
-def visible_tool_names(session_key=None):
+def visible_tool_names(session_key=None, disclose=None):
+    """The names this session's payload carries.
+
+    `disclose` overrides the on/off decision for one caller (the envelope measures the
+    prompt for a window it has just detected, whose disclosure answer must not come from
+    a stale thread marker); None means ask `disclosure_on()`.
+    """
     everything = set(CORE_TOOLS) | set(_custom_tools_snapshot())
-    if not disclosure_on():
+    on = disclosure_on() if disclose is None else bool(disclose)
+    if not on:
+        # The full registry still honours the config switches that REMOVE a tool: a
+        # plan_enabled=false box was handed the plan schema with every other tool
+        # (found by the gate the day disclosure started shipping off).
+        if not CONFIG["agent"].get("plan_enabled", True):
+            everything.discard("plan")
         return everything
     return set(core_tool_names()) | revealed_tools(session_key)
 
@@ -23219,11 +23239,12 @@ def _capability_filters_schemas(session_key, name):
     return False
 
 
-def select_tool_schemas(session_key=None):
+def select_tool_schemas(session_key=None, disclose=None):
     """What the payload sends for this session. The whole registry when disclosure is
     off, so the off switch is a true rollback - and, for a delegated child, only what its
-    capability ceiling allows it to call."""
-    names = visible_tool_names(session_key)
+    capability ceiling allows it to call. `disclose` is the envelope's explicit decision
+    for the window it is measuring; see visible_tool_names."""
+    names = visible_tool_names(session_key, disclose)
     if _SUB_CAPS.get(str(session_key or "")):
         names = {n for n in names if not _capability_filters_schemas(session_key, n)}
     return REGISTRY.schemas_for(names)
@@ -26881,7 +26902,13 @@ class Agent:
         # harness refuses it (the measured 8,192-token refusal left the operator to find
         # llm.max_tokens by hand).
         compact = bool(detected and detected <= COMPACT_PROMPT_WINDOW)
-        static = static_prompt_tokens(session_key, compact=compact)
+        # The tool list is part of the static half, and whether it is the FULL one is a
+        # decision about THIS window, not whichever envelope was computed last: a small
+        # window discloses (the whole registry is most of its budget). Passed explicitly
+        # so the measurement cannot read a stale window off the cache.
+        static = static_prompt_tokens(
+            session_key, compact=compact,
+            disclose=compact or bool(CONFIG["agent"].get("tool_disclosure")))
         cfg_max = int(CONFIG["llm"].get("max_tokens") or 0)
         explicit = _context_ceiling()
         refused = warned = False

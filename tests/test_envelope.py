@@ -406,12 +406,20 @@ Driven by a stub endpoint in this process - no network, no real model, no mock f
             check(index_tokens < 200,
                   f"80 registered tools render as a {index_tokens}-token index line "
                   f"(< 200)")
-            visible = fb.select_tool_schemas(key)
-            check(len(visible) < 80,
-                  f"the 80 schemas are NOT sent (disclosure sends {len(visible)})")
-            hidden = fb.hidden_tools(key)
-            check("bulk_tool_00" in hidden,
-                  "a hidden tool is still named by the index and reachable by name")
+            # The schema saving is the DISCLOSING build's; disclosure ships off since
+            # 2026-12-07 (the whole registry rides by default), so grade it with the
+            # lever on and restore the shipped value.
+            _disc = fb.CONFIG["agent"].get("tool_disclosure")
+            fb.CONFIG["agent"]["tool_disclosure"] = True
+            try:
+                visible = fb.select_tool_schemas(key)
+                check(len(visible) < 80,
+                      f"the 80 schemas are NOT sent (disclosure sends {len(visible)})")
+                hidden = fb.hidden_tools(key)
+                check("bulk_tool_00" in hidden,
+                      "a hidden tool is still named by the index and reachable by name")
+            finally:
+                fb.CONFIG["agent"]["tool_disclosure"] = _disc
         finally:
             server.shutdown()
             server.server_close()
@@ -732,12 +740,14 @@ window, which is exactly what the detection probe returns on a real box.
             # The ratchet: the review measured 5,322 tokens of static overhead on the installed
             # box and set the ceiling at 5,400 (that + margin). The plan schema joined the
             # always-visible core on 2026-12-07 (the model does not write a plan it has to
-            # discover), which measured 5,566 on this fixture: the ceiling is 5,600 (that +
-            # margin), the operator's call. This asserts against the staged fixture, so it
-            # fails the moment a change makes the static prompt or the disclosed schema set
-            # grow past the ceiling.
-            check(static <= 5600,
-                  f"static overhead is within the 5,600-token ceiling (got {static})")
+            # discover), which measured 5,566 on this fixture and kept the 5,600 ceiling.
+            # RAISED to 8,000 the same day, on the record: disclosure now ships OFF, so the
+            # SHIPPED payload carries the whole registry and measures 7,655 tokens of static
+            # overhead on this fixture. The disclosing build stays at 5,566, well under it.
+            # This asserts against the staged fixture, so it fails the moment a change makes
+            # the static prompt or the shipped schema set grow past the ceiling.
+            check(static <= 8000,
+                  f"static overhead is within the 8,000-token ceiling (got {static})")
 
             # A `#` line inside the prompt f-string is a Python comment that SHIPS. The note about
             # a REVERTED prompt line rode every request on every box - ~130 est-tok of the cached
@@ -819,14 +829,17 @@ window, which is exactly what the detection probe returns on a real box.
 
             # 32,768 is the review's worked example: the old 4,000 floor became 19,254.
             env32 = at_window(fb, 32768)
-            check(32768 - static - min(reply_cfg, 32768 // 4) > 19000,
+            # The shipped payload carries the whole registry (~7,655 static tokens on this
+            # fixture), so the reference 32k budget is ~16.9K - still plainly a measurement,
+            # not the old 4,000 floor.
+            check(env32["budget"] > 16000,
                   f"w=32768: the budget is a measurement, not the old 4,000 floor "
                   f"({env32['budget']})")
 
             # --- 4,096 refuses, with the arithmetic, before any request -----------
             env4 = at_window(fb, 4096)
             check(env4["refused"], "w=4096: the envelope refuses")
-            for token in ("window=4096", f"static={static}", "reply=", "budget="):
+            for token in ("window=4096", f"static={env4['static']}", "reply=", "budget="):
                 check(token in env4["refusal"], f"w=4096: refusal names {token}")
             seen, sent = capture_request(fb, "envtest")
             check(not seen, "w=4096: _chat sends NOTHING (refused before the POST)")
@@ -849,11 +862,12 @@ window, which is exactly what the detection probe returns on a real box.
                 check(env8["reply_stepped_to"] in fb.REPLY_STEP_DOWN,
                       f"w=8192: the reply is a rung of the ladder "
                       f"({env8['reply_stepped_to']})")
+                _s8 = env8["static"]
                 check(env8["reply"] == env8["reply_stepped_to"]
-                      and 8192 - static - env8["reply"] >= floor,
+                      and 8192 - _s8 - env8["reply"] >= floor,
                       f"w=8192: the stepped reply leaves the conversation its floor "
-                      f"({8192 - static - env8['reply']} >= {floor})")
-                check(env8["budget"] == 8192 - static - env8["reply"],
+                      f"({8192 - _s8 - env8['reply']} >= {floor})")
+                check(env8["budget"] == 8192 - _s8 - env8["reply"],
                       "w=8192: the budget arithmetic holds after the step "
                       f"({env8['budget']})")
                 seen8, _ = capture_request(fb, "envtest")
@@ -869,11 +883,15 @@ window, which is exactly what the detection probe returns on a real box.
             # --- a window where NO rung fits still refuses, with the arithmetic ---
             # static + floor + 511: even a 512-token reply leaves the conversation one
             # token short, so there is nothing to step down to.
-            tight = static + floor + 511
+            # The static half now depends on the window (small windows disclose), so a
+            # window computed from the 32k static would not be the tight one. 4,096 is
+            # below every profile's static + floor + 512.
+            tight = 4096
             env_tight = at_window(fb, tight)
+            _st_tight = env_tight["static"]
             check(env_tight["refused"],
                   f"w={tight}: the envelope refuses when even 512 tokens will not fit")
-            for token in (f"serves {tight} tokens per request", f"static={static}",
+            for token in (f"serves {tight} tokens per request", f"static={_st_tight}",
                           "reply=", "budget=", f"{floor}",
                           str(fb.REPLY_STEP_DOWN[-1])):
                 check(token in env_tight["refusal"],
@@ -920,9 +938,10 @@ window, which is exactly what the detection probe returns on a real box.
                 # (it used to floor the number at 1,024, ABOVE the operator's own key).
                 # The reply may have stepped down to fit the window, so the arithmetic
                 # is checked against the reply the envelope actually carries.
-                check(env_c2["budget"] == max(0, 8192 - static - env_c2["reply"]),
+                _sc2 = env_c2["static"]
+                check(env_c2["budget"] == max(0, 8192 - _sc2 - env_c2["reply"]),
                       f"a tighter window still wins over a looser ceiling "
-                      f"({env_c2['budget']} = 8192 - {static} - {env_c2['reply']})")
+                      f"({env_c2['budget']} = 8192 - {_sc2} - {env_c2['reply']})")
                 check(env_c2["budget"] < 12000,
                       f"...and the 12,000 ceiling did not buy back the window "
                       f"({env_c2['budget']})")

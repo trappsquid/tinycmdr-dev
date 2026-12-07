@@ -305,6 +305,10 @@ call itself always executes, because disclosure is about schemas, never about ex
 
 
     def main():
+        # Reveal-on-demand only has a surface in a disclosing build; disclosure ships
+        # off since 2026-12-07 (the whole registry rides), so grade the mechanism with
+        # the lever on. The default is pinned in tests/test_safety_surface.py.
+        fb.CONFIG["agent"]["tool_disclosure"] = True
         key = "decay-s1"
         hidden = fb.hidden_tools(key)
         check(bool(hidden), "the session starts with hidden tools", hidden[:5])
