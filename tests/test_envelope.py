@@ -998,9 +998,19 @@ window, which is exactly what the detection probe returns on a real box.
                   f"(window // 8)")
             check(hist < 20, f"w=16384: history_exchanges scales down to {hist}")
             at_window(fb, 131072)
+            # The shipped history ceiling is a backstop for the token budget, not the
+            # old 20-exchange hard cut that dropped the front of the conversation -
+            # and the server's prefix cache with it - every ten turns (2026-12-07).
+            _hist_cfg = fb.CONFIG["agent"]["history_exchanges"]
             check(fb.mem_limit_chars("notes_max_chars", 8000) == 8000
-                  and fb.mem_limit_exchanges("history_exchanges", 20) == 20,
+                  and fb.mem_limit_exchanges("history_exchanges", _hist_cfg)
+                  == min(_hist_cfg, 131072 // 2000),
                   "w=131072: a big window keeps the configured caps")
+            check(_hist_cfg >= 100,
+                  f"the shipped history ceiling is generous ({_hist_cfg})")
+            at_window(fb, 1048576)
+            check(fb.mem_limit_exchanges("history_exchanges", _hist_cfg) == _hist_cfg,
+                  "a 1M window keeps the whole configured history")
 
             # ...and a window the harness only ASSUMED is not a window. It is
             # 8,000 + static + reply, built because nothing was detected, and it MOVES
@@ -1014,7 +1024,7 @@ window, which is exactly what the detection probe returns on a real box.
                 fb.AGENT._envelope_cache = dict(env131, window=16841, source="assumed")
                 check(fb.mem_limit_chars("notes_max_chars", 8000) == 8000,
                       "an assumed 16,841-token window leaves the every-turn cap alone")
-                check(fb.mem_limit_exchanges("history_exchanges", 20) == 20
+                check(fb.mem_limit_exchanges("history_exchanges", _hist_cfg) == _hist_cfg
                       and fb.mem_limit_num("digest_lines", 40, 800, 8) == 40,
                       "  ...for history_exchanges and the digest line count too")
                 fb.AGENT._envelope_cache = dict(env131, window=16841, source="server")

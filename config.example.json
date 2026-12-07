@@ -161,7 +161,8 @@
   "agent": {
     "_comment": "Behaviour: names, budgets, progress reporting, guard rails. The defaults are conservative for a small local model; the numbers below are what the code ships unless a _comment says otherwise.",
     "bot_name": "tinycmdr",
-    "history_exchanges": 20,
+    "history_exchanges": 100,
+    "_comment_history": "How many completed exchanges the session keeps before the block trim; the conversation's token budget is the real limit, and this is the backstop that stops an idle session growing for ever. It scales DOWN with the window (window // 2,000, never below 2), and a window band can set it for a small box. A front-drop invalidates the server's prefix cache for the whole conversation, so a bigger number is cheaper than it looks on a provider with a disk cache.",
     "_comment_budgets": "Per-segment ceilings: max_steps counts tool calls and max_minutes is wall clock for ONE segment; auto_continue can open extra segments on the same task (auto_continue_max bounds them, and llm.max_turns bounds the whole run). When a cap is reached with work unfinished the harness either continues or forces a summary, so a run always ends with an answer instead of silence.",
     "max_steps": 250,
     "max_minutes": 75,

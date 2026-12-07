@@ -516,7 +516,13 @@ DEFAULT_CONFIG = {
     },
     "agent": {
         "bot_name": socket.gethostname(),
-        "history_exchanges": 20,
+        # How many completed exchanges the session keeps before the block trim. This
+        # was 20, which dropped the oldest ten every ten turns however much room the
+        # window had, and a front-drop invalidates the server's prefix cache for the
+        # whole conversation. The token budget (_compact) is the real limit now: this
+        # is a generous backstop, not a per-model ceiling. mem_limit_exchanges still
+        # scales it DOWN on a small window.
+        "history_exchanges": 100,
         # ask_user: a run that needs a decision STOPS and asks the operator instead of
         # guessing at it. ON by default since 1.0.0 - the answering door is per lane (the
         # Mattermost dispatcher, the web run, the CLI prompt) and a lane without one refuses
