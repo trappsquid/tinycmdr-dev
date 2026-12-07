@@ -215,8 +215,10 @@ _log_path = Path(os.environ.get("TINYCMDR_LOG_FILE") or (BASE_DIR / "tinycmdr.lo
 _log_file = _LoudRotatingFileHandler(
     _log_path, maxBytes=5 * 1024 * 1024,
     backupCount=3, encoding="utf-8")
-_log_console.setFormatter(_ScrubFormatter(_LOG_FORMAT))
-_log_file.setFormatter(_ScrubFormatter(_LOG_FORMAT))
+# The QueueHandler formats the record before it queues it; the listener's handlers
+# receive that text as `message`, so their formatter must not add a second timestamp.
+_log_console.setFormatter(_ScrubFormatter("%(message)s"))
+_log_file.setFormatter(_ScrubFormatter("%(message)s"))
 _log_listener = logging.handlers.QueueListener(
     _log_queue,
     _log_console,
@@ -14957,8 +14959,13 @@ def _okf_stale(fm):
     return _memory_now() >= cmp
 
 
-def memory_index_render(concepts=None):
-    """index.md for the bundle: progressive disclosure the prompt can afford (spec §8)."""
+def memory_index_render(concepts=None, compact=False):
+    """index.md for the bundle: progressive disclosure the prompt can afford (spec §8).
+
+    `compact` keeps the title, link, type and flags but drops the description. The
+    prompt builder uses it when the full index is over budget: dropping 24 of 35
+    concepts, including a whole # Runbook section, was worse than dropping the prose.
+    """
     concepts = memory_scan() if concepts is None else concepts
     sections = {}
     for c in concepts:
@@ -14982,8 +14989,11 @@ def memory_index_render(concepts=None):
             # in the one place the model actually sees (the index is the whole prompt).
             flags.append(tier)
             tail = ("  (%s)" % ", ".join(flags)) if flags else ""
-            desc = (" - " + c["description"]) if c["description"] else ""
-            lines.append("* [%s](%s.md)%s%s" % (c["title"], c["id"], desc, tail))
+            if compact:
+                lines.append("* [%s](%s.md)%s" % (c["title"], c["id"], tail))
+            else:
+                desc = (" - " + c["description"]) if c["description"] else ""
+                lines.append("* [%s](%s.md)%s%s" % (c["title"], c["id"], desc, tail))
         lines.append("")
     return "\n".join(lines).rstrip("\n") + "\n"
 
@@ -22678,36 +22688,42 @@ def volatile_context(state_marker=True, session_key=None, atlas=False, shell=Fal
         # humans and the other consumers.
         index = memory_index_render()
         if len(index) > cap:
-            # A read path never rewrites the bundle (the notes.md lesson): bound what
-            # the prompt sees - but on a LINE boundary and NAMING what the tail loses.
-            # The section test catches a whole type falling off the end; the CONCEPT
-            # count catches the ordinary case, where the cut lands inside one type and
-            # "sections dropped: none" is said while most of the index is gone (one
-            # measured bundle kept 9 of its 47 concepts and reported no section dropped).
-            head = index[:cap]
-            _nl = head.rfind("\n")
-            if _nl > 0:
-                head = head[:_nl]
-            _kept = set(re.findall(r"(?m)^# (\S+)", head))
-            _dropped = [t for t in re.findall(r"(?m)^# (\S+)", index)
-                        if t not in _kept]
+            # A read path never rewrites the bundle (the notes.md lesson). Prefer a
+            # compact title index that keeps EVERY concept over a head-cut that silently
+            # drops whole sections; fall back to the cut only when even titles overflow.
+            compact = memory_index_render(compact=True)
             _total_n = len(re.findall(r"(?m)^\* \[", index))
-            _kept_n = len(re.findall(r"(?m)^\* \[", head))
-            _key = (len(index), cap, _kept_n, _total_n)
-            # Once per distinct overage, not once per prompt build: a prompt-cache miss
-            # is not a reason to repeat a fact the log already carries.
-            if _key not in _mem_index_warned:
-                _mem_index_warned.add(_key)
-                log.warning("memory/index.md is %d chars, over its %d-char budget - the "
-                            "prompt sees the first %d chars and %d of %d concepts; "
-                            "sections dropped: %s",
-                            len(index), cap, len(head), _kept_n, _total_n,
-                            ", ".join(_dropped) or "none")
-            index = (head + "\n<!-- index cut at %d chars: %d of %d concepts%s; memory "
-                     "{\"action\": \"list\"} shows all of it -->\n"
-                     % (cap, _kept_n, _total_n,
-                        ("; sections dropped: " + ", ".join(_dropped))
-                        if _dropped else ""))
+            _key = (len(index), cap, _total_n)
+            if len(compact) <= cap:
+                if _key not in _mem_index_warned:
+                    _mem_index_warned.add(_key)
+                    log.warning("memory/index.md is %d chars, over its %d-char budget - "
+                                "the prompt uses the compact title index for all %d "
+                                "concepts", len(index), cap, _total_n)
+                index = (compact + "\n<!-- compact index: descriptions are omitted to "
+                         "fit the %d-char budget; memory {\"action\": \"list\"} shows "
+                         "them -->\n" % cap)
+            else:
+                head = index[:cap]
+                _nl = head.rfind("\n")
+                if _nl > 0:
+                    head = head[:_nl]
+                _kept = set(re.findall(r"(?m)^# (\S+)", head))
+                _dropped = [t for t in re.findall(r"(?m)^# (\S+)", index)
+                            if t not in _kept]
+                _kept_n = len(re.findall(r"(?m)^\* \[", head))
+                if _key not in _mem_index_warned:
+                    _mem_index_warned.add(_key)
+                    log.warning("memory/index.md is %d chars, over its %d-char budget - "
+                                "the prompt sees the first %d chars and %d of %d "
+                                "concepts; sections dropped: %s",
+                                len(index), cap, len(head), _kept_n, _total_n,
+                                ", ".join(_dropped) or "none")
+                index = (head + "\n<!-- index cut at %d chars: %d of %d concepts%s; "
+                         "memory {\"action\": \"list\"} shows all of it -->\n"
+                         % (cap, _kept_n, _total_n,
+                            ("; sections dropped: " + ", ".join(_dropped))
+                            if _dropped else ""))
         else:
             _mem_index_warned.clear()
         if index.strip():
@@ -23044,6 +23060,17 @@ def _clip_at_line(text, budget):
     return text[:cut] if cut > 0 else ""
 
 
+_CONTEXT_FILE_WARNED = set()
+
+
+def _context_warn_once(key, message, *args):
+    """Say a context-file cut once per process, not once per prompt build."""
+    if key in _CONTEXT_FILE_WARNED:
+        return
+    _CONTEXT_FILE_WARNED.add(key)
+    log.warning(message, *args)
+
+
 def context_files_block(cwd=None):
     """The `<repo-rules>`-style block for the static prompt, or "".
 
@@ -23064,17 +23091,21 @@ def context_files_block(cwd=None):
     parts = []
     for p, text in rows:
         if budget <= 0:
-            log.warning("context file %s not read: the %d-char context_files_max_chars budget "
-                        "was spent by the nearer files above", p, limit)
+            _context_warn_once(
+                (str(p), "not-read", limit),
+                "context file %s not read: the %d-char context_files_max_chars budget "
+                "was spent by the nearer files above", p, limit)
             parts.append("<file path=%r>\n<!-- NOT READ: the %d-char budget for context "
                          "files was spent by the nearer files above - read this path "
                          "directly if you need it -->\n</file>" % (str(p), limit))
             continue
         if len(text) > budget:
             piece = _clip_at_line(text, budget)
-            log.warning("context file %s cut at %d of %d chars (context_files_max_chars "
-                        "= %d); the rest is on disk and the model is told so",
-                        p, len(piece), len(text), limit)
+            _context_warn_once(
+                (str(p), len(text), limit),
+                "context file %s cut at %d of %d chars (context_files_max_chars = %d); "
+                "the rest is on disk and the model is told so",
+                p, len(piece), len(text), limit)
             note = ("<!-- %s CUT at %d of %d chars (context_files_max_chars = %d)%s - the "
                     "rest is on disk; read the path above if you need it -->"
                     % (p.name, len(piece), len(text), limit,

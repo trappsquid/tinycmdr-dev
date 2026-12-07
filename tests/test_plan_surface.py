@@ -461,6 +461,32 @@ farther file contained in a nearer one dropped, the block bounded.
             check(named(block, deep / "AGENTS.md") and "package rule" in block
                   and "LOCAL conventions" in block,
                   "the block names the paths and labels them", block[-300:])
+            big_tree = Path(tempfile.mkdtemp(prefix="fbctx-big-"))
+            (big_tree / ".git").mkdir()
+            (big_tree / "AGENTS.md").write_text("rule\n" * 200, encoding="utf-8")
+            saved_limit = fb.CONFIG["agent"].get("context_files_max_chars")
+            fb.CONFIG["agent"]["context_files_max_chars"] = 100
+            import logging
+            rec = []
+
+            class _H(logging.Handler):
+                def emit(self, record):
+                    rec.append(record.getMessage())
+
+            h = _H()
+            fb.log.addHandler(h)
+            try:
+                if hasattr(fb, "_CONTEXT_FILE_WARNED"):
+                    fb._CONTEXT_FILE_WARNED.clear()
+                fb.context_files_block(big_tree)
+                fb.context_files_block(big_tree)
+            finally:
+                fb.log.removeHandler(h)
+                fb.CONFIG["agent"]["context_files_max_chars"] = saved_limit
+                shutil.rmtree(big_tree, ignore_errors=True)
+            cuts = [x for x in rec if "cut at" in x]
+            check(len(cuts) == 1,
+                  "a repeated context-file cut warns once, not once per prompt", cuts)
             # The class the check above is an instance of, graded on a path whose rendering differs
             # from `str()`: a backslash in a name is legal on POSIX and reproduces exactly the split
             # Windows creates for every path, so this fails on ANY platform if the comparison slips
