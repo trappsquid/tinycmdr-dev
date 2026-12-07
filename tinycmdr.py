@@ -40979,7 +40979,17 @@ class MattermostDestination(Destination):
                 self.d.pending.pop(self.channel_id, None)
             raise
         answered = ev.wait(wait)
-        row = self.d.pending.pop(self.channel_id, {"answer": None})
+        # Pop only if the row is still OURS: an older ask that timed out after a newer
+        # one took the slot used to pop the newer row, so its answer landed nowhere.
+        if self.d.pending.get(self.channel_id) is row:
+            self.d.pending.pop(self.channel_id, None)
+        if answered:
+            self.wait_outcome = "answered"
+        elif row.get("stopped"):
+            self.wait_outcome = "stopped"
+            return None
+        else:
+            self.wait_outcome = "timeout"
         return row.get("answer") if answered else None
 
     def attach(self, path, note=""):
@@ -41167,6 +41177,7 @@ class MattermostDispatcher:
         row = {"ev": threading.Event(), "answer": None, "question": question,
                "options": list(options or []), "opened": time.time()}
         ch = self._session_channel.get(session_key)
+        row["channel"] = ch if ch else session_key
         self.pending_asks[ch if ch else session_key] = row
         _ASK_PENDING[session_key] = row
         self._post(ch, None,
@@ -41195,7 +41206,11 @@ class MattermostDispatcher:
         row["ev"].set()
         log.info("ask_user: answer handed to the parked run (%s)", sender or "?")
         said = " ".join(str(row["answer"]).split())
-        self._post(ch, None,
+        # A row keyed by the channel id has no `_session_channel` entry for that id
+        # (the map is keyed "mm-<cid>"), so this used to post the ack to channel_id
+        # None - a 400 on every answered question. The row remembers its own channel.
+        target = row.get("channel") or ch or session_key
+        self._post(target, None,
                    ("\u2705 Got it: " + said[:160]
                    + ("..." if len(said) > 160 else "") + " \u2014 carrying on."))
         return True
@@ -42006,14 +42021,28 @@ class MattermostDispatcher:
         # the whole window - the "my stop was ignored" complaint.
         for _sk in list(self.pending_asks):
             _r = self.pending_asks.get(_sk)
-            if _r and not _r["ev"].is_set():
-                _r["answer"] = None
-                # Flag it as a STOP, not an empty answer: ask_operator reads this and
-                # reports "stopped". Without it the run came back as a timeout and the
-                # model was told "nobody is at the keyboard, apply your own judgment and
-                # carry on" - the opposite of what /stop means.
-                _r["stopped"] = True
-                _r["ev"].set()
+            if not _r or _r["ev"].is_set():
+                continue
+            # This was one global loop: /stop in channel A released every parked
+            # ask_user question in every other channel. A question belongs to the
+            # channel that opened it; the row remembers that channel.
+            _row_ch = _r.get("channel") or self._session_channel.get(_sk)
+            if not (_row_ch == channel_id or (not _row_ch and _sk == channel_id)):
+                continue
+            _r["answer"] = None
+            # Flag it as a STOP, not an empty answer: ask_operator reads this and
+            # reports "stopped". Without it the run came back as a timeout and the
+            # model was told "nobody is at the keyboard, apply your own judgment and
+            # carry on" - the opposite of what /stop means.
+            _r["stopped"] = True
+            _r["ev"].set()
+        # A confirm prompt (the ordinary yes/no door) is not in pending_asks; it used
+        # to sit out its full window because /stop only released ask_user rows.
+        _pend = self.pending.get(channel_id)
+        if _pend and not _pend["event"].is_set():
+            _pend["answer"] = None
+            _pend["stopped"] = True
+            _pend["event"].set()
         self._drain(channel_id)
         for e in events:              # idempotent: re-flag anything still set to run
             e.set()

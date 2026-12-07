@@ -297,6 +297,9 @@ and no durable state is touched.
                   q is None or q.empty(), "queue size %s" % (q.qsize() if q else 0))
             check("the operator is told it landed",
                   any("Got it" in t for _, t in d.posted), [t for _, t in d.posted][-3:])
+            check("...on the channel that asked, not channel_id None",
+                  any(c == "chan-e" and "Got it" in t for c, t in d.posted),
+                  [c for c, _t in d.posted][-3:])
         finally:
             fb.CONFIG["agent"]["ask_user"] = saved
             fb.CONFIG["agent"]["ask_user_wait_seconds"] = saved_wait
@@ -393,7 +396,20 @@ and no durable state is touched.
                                   {"session_key": "sess-s", "ask_door": door,
                                    "cancel_event": cancel})
             check("waiting long", wait_for(lambda: d.pending_asks.get("chan-s") is not None, 3.0))
+            other_ev = threading.Event()
+            d.pending_asks["chan-other"] = {
+                "ev": other_ev, "answer": None, "question": "Other channel?",
+                "options": [], "opened": time.time(), "channel": "chan-other"}
+            confirm_ev = threading.Event()
+            d.pending["chan-s"] = {"event": confirm_ev, "answer": None,
+                                   "opened": time.time()}
             d._stop_channel("chan-s", None)
+            check("a stop in one channel leaves another channel's question alone",
+                  not other_ev.is_set(), "chan-other was released")
+            check("a stop wakes a confirm prompt in its own channel",
+                  confirm_ev.is_set(), "confirm still parked")
+            d.pending_asks.pop("chan-other", None)
+            d.pending.pop("chan-s", None)
             join(5)
             dt = time.time() - t0
             out = box.get("out", box.get("err", ""))
