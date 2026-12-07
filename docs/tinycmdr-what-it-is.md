@@ -20,7 +20,7 @@ mid-run steering, truthful stop and restart semantics, and prose runbooks it rea
 
 <!-- measured:surface:start -->
 ```
-code                53,476 lines / 2.52 MB in ONE file, no package, no framework
+code                53,483 lines / 2.52 MB in ONE file, no package, no framework
 dependencies        3 required (requests, mmpy_bot, mattermostautodriver); 3 optional
                     (croniter for `schedule`; rich + prompt_toolkit for the console)
                     - 6 lines in requirements.txt, none of them a framework
@@ -30,7 +30,7 @@ interfaces          Mattermost bot (DMs + @mentions), Telegram DM, `--once "task
                     web UI) or a terminal session (`tinycmdr cli` / `--cli`
                     inline cards, `--app` full-screen); a host with no chat
                     token still gets the page and the console
-core tools          21, of which 11 are always-on; the rest answer by name (section 2)
+core tools          21, of which 12 are always-on; the rest answer by name (section 2)
 custom tools        4 example tools ship in ./tools/ (native .py, register-style .py,
                     <name>.tool.json); a working box's own drop-ins load from the same
                     folder, and the agent writes its own with create_tool
@@ -504,7 +504,7 @@ means read out of this repo.
 ```
                               tinycmdr (observed)        OpenHands              Claude Code            Aider
 -----------------------------------------------------------------------------------------------
-shape                         one 53,476-line file,       full platform:         closed-source CLI      CLI pair
+shape                         one 53,483-line file,       full platform:         closed-source CLI      CLI pair
                               one process, no daemon      agent server + SDK     + IDE + web
 execution                     directly on the host,       per-session Docker     local machine with     local machine
                               as the login user           sandbox runtime        permission prompts
@@ -548,7 +548,7 @@ surface, no ops runtime. Comparing tinycmdr to them mostly measures "library ver
 fixed prompt overhead     measured by hand in section 4.1 - est_tokens as sent on
                           a clean unpack, plus the endpoint's own count when it
                           answers /tokenize; the command and both legs are there
-readability               53,476 lines, one file, no dependency tree to audit
+readability               53,483 lines, one file, no dependency tree to audit
 ops runtime               stall watchdog, periodic check-ins, live steering, and a
                           /tinycmdr stop that reports the truth about three different states
 self-extension            a new tool is a .py file the agent writes itself, live on the next call
