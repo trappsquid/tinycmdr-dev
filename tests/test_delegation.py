@@ -100,12 +100,35 @@ def main():
               "the child still gets the hidden-name inventory",
               "the inventory line is gone")
 
+        # ---- the child's TOOL LIST follows the ceiling it was minted under -------
+        # A read-only child received every core schema and had the command refused at
+        # call time: a wasted turn, and a list that advertised what it may not do.
+        fb._SUB_CAPS["sub-1-1"] = "read"
+        try:
+            _ro = [x["function"]["name"] for x in fb.select_tool_schemas("sub-1-1")]
+        finally:
+            fb._SUB_CAPS.pop("sub-1-1", None)
+        check("shell" not in _ro and "write_file" not in _ro and "execute_code" not in _ro,
+              "a read-only child is not SENT the shell or write schemas", _ro)
+        check("read_file" in _ro and "search_files" in _ro,
+              "...and keeps the read tools its task needs", _ro)
+        fb._SUB_CAPS["sub-1-2"] = "write"
+        try:
+            _wr = [x["function"]["name"] for x in fb.select_tool_schemas("sub-1-2")]
+        finally:
+            fb._SUB_CAPS.pop("sub-1-2", None)
+        check("write_file" in _wr and "shell" not in _wr,
+              "a write child gets the write tools but no command door", _wr)
+        check("shell" in [x["function"]["name"] for x in fb.select_tool_schemas("main")],
+              "the parent still gets its whole list")
+
         # ---- one child: context rides the prompt, budget and prompt go to run()
         seen = {}
 
         def fake_run(session_key, user_text, **kw):
             seen["text"] = user_text
             seen["kw"] = kw
+            seen["caps"] = fb._SUB_CAPS.get(session_key)
             A.last_usage[session_key] = {"calls": 2, "prompt": 100, "completion": 20}
             return CONTRACT_ANSWER
 
@@ -122,6 +145,9 @@ def main():
         check(seen["kw"].get("system_prompt") == sub_prompt,
               "the child gets the subagent prompt")
         check(seen["kw"].get("depth") == 1, "depth advances", seen["kw"].get("depth"))
+        check(seen.get("caps") == "read",
+              "...and the ceiling is on record for the session its tool list is built for",
+              seen.get("caps"))
         check("sub-agent cost" in out and "2 call(s)" in out,
               "the cost line is attached", out[-200:])
         check("status ok" in out, "the typed result is rendered", out[:160])

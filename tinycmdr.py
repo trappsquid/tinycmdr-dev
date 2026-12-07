@@ -18208,6 +18208,10 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
     write or full when the task genuinely needs it.
     """
     key = "sub-%d-%d" % (int(time.time()), next(_SUB_KEYS))
+    # The child's CEILING is recorded before its first payload, so the tool list it is
+    # sent names only what it may call (see select_tool_schemas). The exec-time refusal
+    # stays underneath: a model can still spell a name that is not in the list.
+    _SUB_CAPS[key] = str(capabilities or "read").strip().lower()
     inherited = model or CONFIG["agent"].get("subagent_model") or ctx.get("model")
     if inherited:
         AGENT.model_overrides[key] = inherited
@@ -18253,6 +18257,7 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
     finally:
         AGENT.model_overrides.pop(key, None)
         usage = AGENT.last_usage.pop(key, None)
+        _SUB_CAPS.pop(key, None)
         AGENT.reset(key)  # sub-agent context is throwaway
     typed, why = parse_subagent_result(answer)
     out = render_subagent_result(typed, why, answer,
@@ -22550,10 +22555,38 @@ def visible_tool_names(session_key=None):
     return set(core_tool_names()) | revealed_tools(session_key)
 
 
+# A delegated child's capability ceiling, recorded when it is minted (sub-<epoch>-<n> ->
+# "read" | "write" | "full"). See select_tool_schemas.
+_SUB_CAPS = {}
+
+
+def _capability_filters_schemas(session_key, name):
+    """True when this session's ceiling says `name` may not be CALLED, so it is not shown.
+
+    A read-only child used to receive every core schema - shell, execute_code, the write
+    tools - and the ceiling only refused them at call time: a wasted turn, and a tool
+    list that advertised capabilities the child does not have. The exec-time refusal
+    stays (a name can still be called), so this is a smaller list, not a new boundary.
+    """
+    cap = _SUB_CAPS.get(str(session_key or ""))
+    if not cap or cap not in _CAPABILITIES:
+        return False
+    tier = tool_tier(name)
+    if cap == "read":
+        return tier != "read"
+    if cap == "write":
+        return tier == "exec"
+    return False
+
+
 def select_tool_schemas(session_key=None):
     """What the payload sends for this session. The whole registry when disclosure is
-    off, so the off switch is a true rollback."""
-    return REGISTRY.schemas_for(visible_tool_names(session_key))
+    off, so the off switch is a true rollback - and, for a delegated child, only what its
+    capability ceiling allows it to call."""
+    names = visible_tool_names(session_key)
+    if _SUB_CAPS.get(str(session_key or "")):
+        names = {n for n in names if not _capability_filters_schemas(session_key, n)}
+    return REGISTRY.schemas_for(names)
 
 
 # The wire's tool block as the LAST request carried it, per session. A change between two
