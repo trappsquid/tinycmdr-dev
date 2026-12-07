@@ -16267,7 +16267,7 @@ def _cohort_handoff(url, token, timeout=4.0):
 def a2a_post(url, token, payload, timeout):
     """One JSON-RPC POST to a peer: (status, data or None). Raises like requests does."""
     r = requests.post(url + "/a2a", json=payload, headers=a2a_headers(token),
-                      timeout=timeout)
+                      timeout=timeout, allow_redirects=False)
     try:
         return r.status_code, r.json()
     except Exception:                                            # noqa: BLE001
@@ -16301,8 +16301,12 @@ def _a2a_closed_door_hint(url, status):
 def a2a_fetch_card(url, token, timeout):
     """(card, error) for a peer's AgentCard - the one card reader, tool and relay both."""
     try:
+        # The card is public by design. Sending the peer's bearer to a public URL -
+        # and following a redirect with it - handed the token to wherever the URL
+        # pointed. No redirect is followed here; a card that moved is an error.
         r = requests.get(url + "/.well-known/agent-card.json",
-                         headers=a2a_headers(token), timeout=timeout)
+                         headers={"Accept": "application/json"},
+                         timeout=timeout, allow_redirects=False)
     except Exception as e:                                       # noqa: BLE001
         return None, str(e)
     if r.status_code != 200:

@@ -109,6 +109,34 @@ fb._A2A_BUCKETS["198.51.100.7"] = (0.0, time.monotonic() - 3600)
 check("...and refills after the window", fb._a2a_rate_ok("198.51.100.7"))
 check("another peer is unaffected", fb._a2a_rate_ok("198.51.100.8"))
 
+# ---------------------------------------------------------------- A2A client hygiene
+class _A2AResp:
+    status_code = 200
+
+    def json(self):
+        return {"name": "peer", "version": fb.VERSION}
+
+
+_a2a_calls = []
+_saved_get, _saved_post = fb.requests.get, fb.requests.post
+try:
+    fb.requests.get = lambda url, **kw: (_a2a_calls.append(("get", url, kw)), _A2AResp())[1]
+    fb.requests.post = lambda url, **kw: (_a2a_calls.append(("post", url, kw)), _A2AResp())[1]
+    card, err = fb.a2a_fetch_card("https://peer.example", "PEER-TOKEN", 5)
+    check("a public card fetch succeeds", card and not err, (card, err))
+    get_kw = _a2a_calls[-1][2]
+    check("a public card fetch sends no bearer",
+          "Authorization" not in (get_kw.get("headers") or {}), get_kw)
+    check("a public card fetch does not follow redirects",
+          get_kw.get("allow_redirects") is False, get_kw)
+    fb.a2a_post("https://peer.example", "PEER-TOKEN",
+                {"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {}}, 5)
+    post_kw = _a2a_calls[-1][2]
+    check("an A2A POST does not follow redirects",
+          post_kw.get("allow_redirects") is False, post_kw)
+finally:
+    fb.requests.get, fb.requests.post = _saved_get, _saved_post
+
 # ---------------------------------------------------------------- sub-agent ceilings
 read_ctx = {"capabilities": "read"}
 write_ctx = {"capabilities": "write"}
