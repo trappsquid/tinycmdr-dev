@@ -36851,8 +36851,11 @@ function paintChan(opening){
  if(opening){chanEl.textContent='OPENING '+String(opening).toUpperCase()+' \u2026';return;}
  chanEl.textContent='COMMAND CHANNEL'+(pageHost?' \u00b7 '+pageHost:'');
 }
-// The token comes from the link first (the installer prints one that contains it), then from
-// last time. A RAIL PICK from another box carries a one-time code instead (`#code=`), never
+// The token comes from the link (the installer prints one that contains it) or from the
+// operator's answer to this page's prompt - never from last time. A remembered token
+// used to live in localStorage, where any script on the page could read it; the login
+// is now the HttpOnly cookie the handover POST sets, and the token itself is dropped.
+// A RAIL PICK from another box carries a one-time code instead (`#code=`), never
 // that box's token: the code buys this one login and is burned by it.
 // The old prompt said "leave empty if loopback", which was wrong the moment an
 // install HAD a token: empty means unauthorized, and nothing said where the token was.
@@ -36913,7 +36916,10 @@ try{
  }
  pageSession=safeName(frag.get('session'));
 }catch(e){}
-if(!token){token=localStorage.fb_token||'';}
+// A token an older page left in localStorage is a leftover, not a login: remove it, and
+// let GET /api/login say whether the cookie still authenticates (it is unreadable to a
+// script, and that is the point - the browser's login is the HttpOnly cookie only).
+try{localStorage.removeItem('fb_token');}catch(e){}
 function askToken(retry){
  const msg=retry
    ? 'That token was not accepted.\\n\\nIt is the TINYCMDR_WEB_TOKEN line in .env on that '
@@ -36926,7 +36932,21 @@ function askToken(retry){
  if(a){token=a;}
  return a;
 }
-if(token){localStorage.fb_token=token;}
+// The ONE way a token becomes a login: POST /api/login takes it in a HEADER and answers
+// with the HttpOnly cookie. On success the token is dropped from this page's memory too,
+// so nothing readable keeps it; on refusal it stays in memory only long enough for the
+// 401 path to ask again (localStorage is never written either way).
+async function handOver(){
+ try{
+  const r=await fetch('/api/login',{method:'POST',headers:H()});
+  if(r.ok){
+   try{localStorage.removeItem('fb_token');}catch(e){}
+   token='';
+   return true;
+  }
+ }catch(e){}
+ return false;
+}
 // A one-time code from another box's rail: sent back in a HEADER (never the URL,
 // never localStorage) and traded for the same HttpOnly cookie the token buys. One
 // retry for a network blip; a refused code is used or expired and is not retried.
@@ -36982,23 +37002,10 @@ async function login(){
  }
  if(!token){
   if(!askToken(false)){return;}
-  // Do NOT persist before the server accepts it: a failed POST left the token in
-  // localStorage for the next script on the page to read.
  }
- try{
-  const r=await fetch('/api/login',{method:'POST',headers:H()});
-  if(r.ok){
-   // The handover landed: the HttpOnly cookie authenticates from here, so the token
-   // leaves localStorage AND this page's memory - the comment above promises that,
-   // and H() sending it anyway meant a tab opened from a link never actually used
-   // the cookie (A-2026-10-08-162).
-   try{localStorage.removeItem('fb_token');}catch(e){}
-   token='';
-  }else{
-   // A rejected token must not survive in localStorage either.
-   try{localStorage.removeItem('fb_token');}catch(e){}
-  }
- }catch(e){}
+ // The handover is the login: it drops the token and sets the HttpOnly cookie. A
+ // refusal leaves the token in memory for the 401 path to ask again.
+ if(!await handOver()){note('that token was not accepted - check the TINYCMDR_WEB_TOKEN line in .env');}
 }
 // Keep the address bar usable as a bookmark without a secret sitting in it - and
 // scrub both carriers: ?token= reached the server's log, #token= and #code= never did.
@@ -37016,12 +37023,12 @@ function H(extra){
  if(extra)for(const k in extra)h[k]=extra[k];
  return h;
 }
-// A GET/HEAD that answers 401 is the stale-token case: clear it, ask ONCE, and retry
-// that call with the new token. It used to surface a bare "unauthorized" note with no
-// way back (2026-10-04: "why do all my pages to tinycmdr webui say
-// unauthorized now"). POSTs are left to their own handlers: their bodies were written
-// for the failed attempt and are not replayable from here, and send() already asks with
-// the message it can say.
+// A GET/HEAD that answers 401 is the stale-login case: ask ONCE, hand the token over
+// the way the boot does (POST /api/login, HttpOnly cookie back), and retry that call
+// ON THE COOKIE. It used to surface a bare "unauthorized" note with no way back
+// (2026-10-04: "why do all my pages to tinycmdr webui say unauthorized now"). POSTs are
+// left to their own handlers: their bodies were written for the failed attempt and are
+// not replayable from here, and send() already asks with the message it can say.
 let authAsking=false;
 globalThis.fetch=(function(orig){
  return async function(u,o){
@@ -37031,9 +37038,14 @@ globalThis.fetch=(function(orig){
      ||String(u).indexOf('/api/login')===0){return r;}
   authAsking=true;
   try{
-   delete localStorage.fb_token;token='';
+   token='';
    if(!askToken(true)){return r;}
-   localStorage.fb_token=token;
+   // No localStorage: the handover sets the cookie and drops the token, and the retried
+   // call below carries no token header at all - the cookie is the login.
+   if(!await handOver()){
+    note('that token was not accepted - check the TINYCMDR_WEB_TOKEN line in .env');
+    return r;
+   }
    return orig(u,Object.assign({},o||{},{headers:H()}));
   }finally{authAsking=false;}
  };
@@ -37968,11 +37980,14 @@ async function send(){
 async function start(t){
  const {status:code,j}=await post('/api/run',{message:t,session:sessionKey});
  if(code===401){
-   // The server wants a token and this browser does not have the right one: ask again, once,
-   // instead of printing "unauthorized" at somebody who was never told what to type.
-   delete localStorage.fb_token;token='';
-   if(askToken(true)){localStorage.fb_token=token;note('token saved - try that again');}
-   else{note('no token given - this install needs one (.env: TINYCMDR_WEB_TOKEN)');}
+   // The server wants a token and this browser does not have the right one: ask again,
+   // once, instead of printing "unauthorized" at somebody who was never told what to
+   // type - and hand it over the boot's way, so the cookie is the login (the token is
+   // never written to localStorage).
+   token='';
+   if(!askToken(true)){note('no token given - this install needs one (.env: TINYCMDR_WEB_TOKEN)');return;}
+   if(await handOver()){note('token accepted - try that again');}
+   else{note('that token was not accepted - check the TINYCMDR_WEB_TOKEN line in .env');}
    return;
  }
  if(code!==200||j.error){note('could not send: '+(j.error||code));return;}

@@ -175,12 +175,17 @@ globalThis.document = {
   createTextNode: (t) => { const e = new El('#text'); e._text = String(t); return e; },
   body: new El('body'),
 };
-const store = { fb_token: 'test-token' };
+const store = {};
 // scenario.store seeds what the browser remembers for THIS origin (the way-back
-// address, a session key); scenario.no_token deletes the token below.
+// address, a session key). The LOGIN is not in there any more: it is an HttpOnly
+// cookie, so `res.token` is what localStorage holds, and it must stay empty.
 Object.assign(store, scenario.store || {});
 store.removeItem = (k) => { delete store[k]; };
 globalThis.localStorage = store;
+// The cookie the page cannot read and the server can. A profile that signed in before
+// has one (the default); scenario.no_token is a fresh browser, which has none unless
+// scenario.login_ok says its cookie already authenticates.
+let cookieAuth = scenario.no_token ? !!scenario.login_ok : true;
 // the page remembers a reload attempt per version in sessionStorage; a plain object
 // carries property reads and writes the same way the browser object does. `removeItem`
 // is what the HUB link and an explicit empty `from` use to consume the way back.
@@ -216,9 +221,8 @@ globalThis.setInterval = () => 0;
 // the address bar again, so it reads location.search at load and calls
 // history.replaceState. A shim missing either one throws at load and the page
 // reads as dead - which is what the real defect looked like in a browser.
-// scenario.no_token starts the browser with nothing remembered, which is the
-// install whose page has to ASK.
-if (scenario.no_token) { delete store.fb_token; }
+// scenario.no_token starts the browser with no cookie, which is the install whose
+// page has to ASK (see `cookieAuth` above).
 globalThis.location = { search: scenario.query || '', hash: scenario.hash || '',
                         pathname: '/',
                         // a browser always has an origin; the page hands it to a
@@ -464,19 +468,21 @@ function fetchShim(url, opts) {
                                json: () => Promise.resolve({ error: 'unauthorized' }) });
     }
     // GET is the page's "does this browser already authenticate?" probe (the HttpOnly
-    // cookie is unreadable to the page, readable to the server). A browser with no
-    // token and no cookie is refused - the default, and what a fresh profile looks
-    // like; scenario.login_ok marks one whose cookie already authenticates.
+    // cookie is unreadable to the page, readable to the server). A fresh profile has
+    // no cookie and is refused; scenario.login_ok marks one whose cookie works.
     if ((opts && opts.method) === 'GET' && scenario.login_status) {
       // a server that refuses the page itself (the Host/Origin check): the page must
       // name the address, not the token
       return Promise.resolve({ ok: false, status: scenario.login_status,
                                json: () => Promise.resolve({ error: 'refused' }) });
     }
-    if ((opts && opts.method) === 'GET' && !scenario.login_ok) {
+    if ((opts && opts.method) === 'GET' && !cookieAuth) {
       return Promise.resolve({ ok: false, status: 401,
                                json: () => Promise.resolve({ error: 'unauthorized' }) });
     }
+    // A POST is the handover itself: it answers with the cookie, so this browser is
+    // authenticated from here on.
+    cookieAuth = true;
     return jres({ ok: true });
   }
   if (url.indexOf('/api/log') === 0) { return jres({ lines: [], path: 'tinycmdr.log' }); }

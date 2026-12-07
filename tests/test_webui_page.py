@@ -20,6 +20,7 @@ green 0) when node is not installed.
 """
 import ast
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -38,6 +39,9 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 BASE = Path(__file__).resolve().parent.parent
+# TINYCMDR_SRC points the page reader at a reverted build, so a fix can be watched
+# going red (tests/run_all.py clears it for a normal run).
+SRC = BASE / (os.environ.get("TINYCMDR_SRC") or "tinycmdr.py")
 HARNESS = Path(__file__).resolve().parent / "webui_page_harness.js"
 NODE = shutil.which("node") or shutil.which("node.exe")
 
@@ -69,7 +73,7 @@ def page_script():
     because the early script never ran). Evaluate the literal instead, so what
     is graded here is the string the browser receives.
     """
-    src = (BASE / "tinycmdr.py").read_text(encoding="utf-8")
+    src = SRC.read_text(encoding="utf-8")
     page = None
     for node in ast.walk(ast.parse(src)):
         if (isinstance(node, ast.Assign) and node.targets
@@ -175,6 +179,15 @@ def main():
     print(f"node {NODE}")
     print(f"page script: {len(script)} chars")
 
+    # The token is never persisted: the login is the HttpOnly cookie POST /api/login
+    # answers with, and localStorage - readable by any script on the page - is not a
+    # place for it (audit 2026-12-06, 2.8). Every scenario below also reads the store
+    # back (`res.token`); this catches a write on a path no scenario walks.
+    _writes = [l.strip() for l in script.splitlines()
+               if "localStorage.fb_token" in l and "removeItem" not in l]
+    check(not _writes,
+          f"the page never writes its token to localStorage ({_writes[:1]})")
+
     # -- 1. two runs in one page: the second must not overwrite the first -----
     sc = {
         "runs": [
@@ -231,14 +244,20 @@ def main():
           f"and a browser the server refuses IS asked, and the handover drops it again "
           f"({res['prompts']} prompt(s), token {res.get('token')!r})")
 
-    # -- 1c. a stale token on any GET: one prompt, one retry, the page recovers ---
+    # -- 1c. a stale login on any GET: one prompt, a handover POST, one retry --------
     # The bare "unauthorized" note with no way back was reported
     # (2026-10-04: "why do all my pages to tinycmdr webui say unauthorized now"). The
-    # page clears the token, asks once with the way back named, and retries the GET.
+    # page clears the token, asks once with the way back named, hands the answer over
+    # through POST /api/login (the HttpOnly cookie; the token is never persisted), and
+    # retries the GET on the cookie.
     sc = {"runs": [], "steps": [{"kind": "polls", "n": 3}], "auth_401_once": True}
     res = run_page(sc, script)
     check(res["prompts"] == 1 and not res["errors"],
           f"a refused GET prompts once and is retried ({res['prompts']} prompt(s))")
+    check("POST:hdr" in res["logins"],
+          f"...through the /api/login handover, not a stored token ({res['logins']})")
+    check(res.get("token") is None,
+          f"...and the answer never reaches localStorage ({res.get('token')!r})")
 
     # -- 1d. a model's markdown renders (Mattermost always did; the page printed it
     # raw - "tried to use a markdown table but in the webui it looks all stupid") -----
@@ -794,9 +813,9 @@ def main():
     sc = {"runs": [[["final", "hi"]]],
           "steps": [{"kind": "message", "text": "hello", "polls": 6}]}
     res = run_page(sc, script)
-    check(res["auth"] and res["auth"][0] == "test-token"
-          and all(not t for t in res["auth"][1:]),
-          f"the token rides the handover POST alone ({res['auth'][:3]})")
+    check(res.get("token") is None and not any(res["auth"]),
+          f"a browser whose cookie authenticates sends no token at all "
+          f"({res['auth'][:3]})")
 
     # -- the download name: filename* carries the real (non-ASCII) one -------------------
     sc = {"runs": [],
