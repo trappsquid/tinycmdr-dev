@@ -40,6 +40,8 @@ spec.loader.exec_module(fb)
 fb.SESSIONS_DIR = STAGE / "sessions"
 fb.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 fb.CONFIG["search"]["allow_cloud_egress"] = True
+if not hasattr(fb, "_url_may_be_private"):
+    fb._url_may_be_private = lambda url: False
 
 PASSES = []
 FAILURES = []
@@ -102,7 +104,7 @@ check("the refusal names no setting to edit",
       "admin_hosts" not in out and "Do not route around" in out, out[:200])
 out = fb._web_gate("shell", {"command": "curl https://docs.example/page"}, ctx)
 check("a public egress command after a page read asks",
-      out.startswith("DECLINED"), out[:200])
+      isinstance(out, str) and out.startswith("DECLINED"), out)
 out = fb._web_gate("shell", {"command": "curl http://127.0.0.1:8790/"}, ctx)
 check("a shell command to a private host needs approval",
       out.startswith("DECLINED"), out[:200])
@@ -112,12 +114,13 @@ check("a write after reading a page is not denied by the web gate",
       fb._web_gate("write_file", {"path": "notes.md", "content": "a note"}, ctx) is None)
 out = fb._web_gate("write_file", {"path": "~/.ssh/authorized_keys",
                                   "content": "ssh-rsa AAA"}, ctx)
-check("a protected write after a page read asks", out.startswith("DECLINED"), out[:200])
+check("a protected write after a page read asks",
+      isinstance(out, str) and out.startswith("DECLINED"), out)
 for name, args in (("delegate_task", {"task": "x"}), ("memory", {"action": "add"}),
                    ("mcp", {"action": "call", "server": "x", "tool": "y"})):
     out = fb._web_gate(name, args, ctx)
     check("a tainted run asks before %s" % name,
-          out.startswith("DECLINED"), out[:200])
+          isinstance(out, str) and out.startswith("DECLINED"), out)
 check("a fetch after a page read is still a read",
       fb._web_gate("fetch_url", {"url": "https://docs.example/page"}, ctx) is None)
 

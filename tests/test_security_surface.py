@@ -42,6 +42,20 @@ fb = importlib.util.module_from_spec(spec)
 sys.modules["tinycmdr_security_surface"] = fb
 spec.loader.exec_module(fb)
 
+# The falsification run stages a PRE-FIX build. Name the new doors with a harmless
+# stand-in so the suite reports a failing check instead of crashing on an AttributeError.
+if not hasattr(fb, "_protected_write_gate"):
+    fb._protected_write_gate = lambda *a, **k: "DECLINED: pre-fix build has no gate"
+if not hasattr(fb, "_tools_dir_write_gate"):
+    fb._tools_dir_write_gate = lambda *a, **k: None
+if not hasattr(fb, "_child_env"):
+    fb._child_env = lambda: dict(fb.os.environ)
+if not hasattr(fb, "_ScrubFormatter"):
+    class _PreFixFormatter(logging.Formatter):
+        def format(self, record):
+            return super().format(record)
+    fb._ScrubFormatter = _PreFixFormatter
+
 PASSES = []
 FAILURES = []
 
@@ -286,10 +300,11 @@ try:
     out = fb.tool_write_file({"path": str(tools_py), "content": "NAME = 'x'\n"},
                              {"confirm_cb": lambda q: False})
     check("...and the file does not land without the answer",
-          out.startswith("DECLINED") and not tools_py.exists(), out[:120])
+          isinstance(out, str) and out.startswith("DECLINED")
+          and not tools_py.exists(), out)
     out = fb._tools_dir_write_gate(str(tools_py), {"capabilities": "write"})
     check("a write-only child may not write executable tools",
-          out.startswith("REFUSED"), out[:120])
+          isinstance(out, str) and out.startswith("REFUSED"), out)
     fb.CONFIG["agent"]["approval_mode"] = "auto"
     check("auto mode still allows a tool write",
           fb._tools_dir_write_gate(str(tools_py), {}) is None)
@@ -299,7 +314,7 @@ try:
     out = fb.resolve_approval("create_tool", {"name": "x", "code": "NAME = 'x'"},
                               {"confirm_cb": lambda q: False})
     check("create_tool is exec-tier under write mode",
-          out and out.startswith("DECLINED"), out)
+          isinstance(out, str) and out.startswith("DECLINED"), out)
 finally:
     tools_py.unlink(missing_ok=True)
     fb.CONFIG["agent"]["approval_mode"] = saved_mode
@@ -327,23 +342,17 @@ for _ in got:
 # ---------------------------------------------------------------- log scrubbing
 saved_secrets = list(fb._SECRETS)
 fb._SECRETS = list(saved_secrets) + ["SUITE-LOG-SECRET-9"]
-stream = io.StringIO()
-handler = logging.StreamHandler(stream)
-handler.setFormatter(fb._ScrubFormatter("%(message)s"))
-lg = logging.getLogger("suite-log-scrub")
-lg.handlers[:] = [handler]
-lg.propagate = False
-lg.setLevel(logging.INFO)
 try:
     try:
         raise RuntimeError("GET https://api.example/botSUITE-LOG-SECRET-9/sendMessage")
     except RuntimeError:
-        lg.exception("transport failed")
-    text = stream.getvalue()
+        _exc = sys.exc_info()
+    record = logging.LogRecord("suite", logging.ERROR, __file__, 0,
+                               "transport failed", (), _exc)
+    text = fb._ScrubFormatter("%(message)s").format(record)
     check("a formatted traceback is scrubbed",
           "SUITE-LOG-SECRET-9" not in text and "redacted" in text, text[:200])
 finally:
-    lg.handlers[:] = []
     fb._SECRETS = saved_secrets
 
 saved_update = fb.CONFIG["agent"].get("update_url")
