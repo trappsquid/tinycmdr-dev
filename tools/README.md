@@ -64,6 +64,9 @@ description points at):
     shell        ctx["shell"](cmd) runs a command the way the shell tool does (guards and all)
     shell_argv   the box's real shell as an argv prefix (PowerShell on Windows, bash elsewhere)
     shell_guard  run one command through the same guard the shell tool applies
+    child_env    returns this process's environment minus harness secrets for spawned children
+    file_path_gate  checks secret, surface, tools-dir and protected-path gates before a file edit
+    file_write_gate checks path, confirm and script-content gates on post-edit content before writing
     cancel_event set by /stop: check it in any loop and return early
     report       {"say","progress","note","narration","drop","tool_done"}: the run's reporting callbacks
     ask_door     how this run asks the operator a question (None when the lane has no door)

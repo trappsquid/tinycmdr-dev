@@ -190,6 +190,9 @@ network, no model, no durable state.
         d._is_dm = lambda channel_id: True          # no channel lookup over the network
         recovered = d._catch_up_once()
         check("recovery: the missed post is recovered", recovered == 1, recovered)
+        deadline = time.monotonic() + 1.0
+        while not d.handled and time.monotonic() < deadline:
+            time.sleep(0.01)
         check("recovery: it goes through the normal path",
               d.handled and d.handled[0][0] == "chan-A", d.handled)
         asked = d.driver.posts.calls[-1][1]

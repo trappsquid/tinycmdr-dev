@@ -396,7 +396,7 @@ for _ in got:
     fb._A2A_RUN_SLOTS.release()
 
 # ---------------------------------------------------------------- log scrubbing
-saved_secrets = list(fb._SECRETS)
+saved_secrets = fb._SECRETS
 fb._SECRETS = list(saved_secrets) + ["SUITE-LOG-SECRET-9"]
 try:
     try:
@@ -484,16 +484,16 @@ try:
     check("multi-segment script run scans past the first benign script",
           bool(ref_multi) and "BLOCKED" in ref_multi, ref_multi)
 
-    # _SecretSet.replace keeps scrubbing atomic and _env_set updates os.environ + _SECRETS.
+    # _SecretSet.replace keeps scrubbing atomic and _env_set masks newly written secrets
+    # without polluting os.environ for unrelated subprocesses.
     _tmp_env = fb.ENV_FILE
     fb.ENV_FILE = work / ".env"
     try:
         fb._env_set("TINYCMDR_SUITE_TEMP_TOKEN", "topsecret-v124-tok")
-        check("_env_set puts the secret into os.environ and _SECRETS immediately",
-              fb.os.environ.get("TINYCMDR_SUITE_TEMP_TOKEN") == "topsecret-v124-tok"
+        check("_env_set masks the secret immediately without mutating os.environ",
+              "TINYCMDR_SUITE_TEMP_TOKEN" not in fb.os.environ
               and "topsecret-v124-tok" not in fb.scrub("leaked topsecret-v124-tok"))
     finally:
-        fb.os.environ.pop("TINYCMDR_SUITE_TEMP_TOKEN", None)
         fb.ENV_FILE = _tmp_env
         fb._refresh_secrets()
 

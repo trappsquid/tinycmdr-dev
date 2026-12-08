@@ -21274,9 +21274,8 @@ CORE_TOOLS = {
     "edit_file": {
         "fn": tool_edit_file,
         "schema": _schema(
-                                                    "Edit a file by replacing exact strings; old_string must match "
-            "exactly (read the section first). `edits` applies several pairs in "
-            "ONE call. A .bak backup is automatic.",
+            "Replace exact strings in a file (read first). `edits` applies "
+            "several pairs in one call. Auto .bak.",
             {"path": {"type": "string"},
              "old_string": {"type": "string"},
              "new_string": {"type": "string"},
@@ -34799,6 +34798,7 @@ def _secret_form_submit(sid, form):
         _model_wizard_end(rec.get("session") or "")
         return 500, "<p class=\"bad\">Could not write .env - the add ended.</p>"
     os.environ[rec["env"]] = value
+    _refresh_secrets()
     ids = [str(i) for i in res["ids"]] if res["ok"] else []
     if len(ids) > 1:
         _secret_door_update(sid, stage="model", ids=ids[:12])
@@ -36655,6 +36655,7 @@ def legion_add_remote(name, url, token, page_host=""):
     except Exception as e:                                       # noqa: BLE001
         return {"error": "could not write %s: %s" % (ENV_FILE.name, e)}, 500
     os.environ[token_env] = token    # .env is read once, at import
+    _refresh_secrets()
     raw, err = _config_raw()
     if err:
         return {"error": err}, 500
@@ -36810,6 +36811,7 @@ def legion_update_remote(name, url, token, page_host=""):
         except Exception as e:                                   # noqa: BLE001
             return {"error": "could not write %s: %s" % (ENV_FILE.name, e)}, 500
         os.environ[token_env] = supplied
+        _refresh_secrets()
     raw, err = _config_raw()
     if err:
         return {"error": err}, 500
@@ -53131,6 +53133,7 @@ def _verb_model_add_interactive(opts):
         _key_saved = bool(key) and _env_set_safe("TINYCMDR_LLM_API_KEY", key)
         if _key_saved:
             os.environ["TINYCMDR_LLM_API_KEY"] = key
+            _refresh_secrets()
         line = "primary: %s -> %s%s" % (url, want,
                                         " (key in .env as TINYCMDR_LLM_API_KEY)"
                                         if _key_saved else "")
@@ -53155,6 +53158,7 @@ def _verb_model_add_interactive(opts):
             entry["api_key_env"] = key_env
             if _env_set_safe(key_env, key):
                 os.environ[key_env] = key
+                _refresh_secrets()
         fbs.append(entry)
         line = "fallback: %s -> %s%s%s" % (
             url, want, " (alias %s)" % alias if alias else "",
@@ -54234,11 +54238,11 @@ def _env_set(name, value):
         os.chmod(ENV_FILE, 0o600)
     except OSError:
         pass
-    os.environ[name] = value
-    try:
-        _refresh_secrets()
-    except Exception:                                        # noqa: BLE001
-        pass
+    if len(value) >= 6 and _SECRET_NAME_RX.search(name):
+        if hasattr(_SECRETS, "add"):
+            _SECRETS.add(value)
+        elif hasattr(_SECRETS, "append") and value not in _SECRETS:
+            _SECRETS.append(value)
 
 
 def _env_unset(name):
