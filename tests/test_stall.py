@@ -4742,6 +4742,44 @@ def test_a_run_that_complies_after_the_ask_is_delivered_untouched():
           "still unresolved" in out, out[:200])
     check("and it is NOT labelled as stopping short", "stopped short" not in out, out[:250])
 
+
+def test_stop_outcome_and_empty_queue_worker_gen():
+    """Waking a parked confirm with /stop must record wait_outcome='stopped', and
+    abandoning a wedged run with an empty queue must still bump worker_gen."""
+    if not hasattr(fb, "MattermostDispatcher"):
+        return
+    d = fb.MattermostDispatcher()
+    d._post = lambda *a, **kw: "p1"
+    dest = fb.MattermostDestination(d, "ch-stop-1", "")
+    out = [None]
+    def _ask():
+        out[0] = dest.ask("run?", wait=10)
+    t = threading.Thread(target=_ask, daemon=True)
+    t.start()
+    deadline = time.time() + 3.0
+    while "ch-stop-1" not in d.pending and time.time() < deadline:
+        time.sleep(0.01)
+    d._stop_channel("ch-stop-1", "")
+    t.join(timeout=3.0)
+    check("MattermostDestination.ask reports wait_outcome='stopped' on /stop",
+          dest.wait_outcome == "stopped" and out[0] is None,
+          (dest.wait_outcome, out[0]))
+    d.worker_gen["ch-stall-empty"] = 3
+    d.active["ch-stall-empty"] = {"started": 0.0, "last": 0.0}
+    d.queues["ch-stall-empty"] = fb.queue.Queue()
+    d._stall_tick(warn_m=1, kill_m=2, now=600.0)
+    check("_stall_tick bumps worker_gen even when the queue is empty",
+          d.worker_gen.get("ch-stall-empty") == 4, d.worker_gen.get("ch-stall-empty"))
+
+
+def test_responses_bare_error_event():
+    kind, payload = fb.responses_stream_event(
+        {"type": "error", "error": {"message": "bad request"}})
+    check("responses_stream_event maps bare 'error' SSE events",
+          kind == "error" and "bad request" in (payload or {}).get("text", ""),
+          (kind, payload))
+
+
 def main():
     # The chat-only tests are skipped when this build has no chat layer at all.
     CHATLESS = not hasattr(fb, "MattermostDispatcher")

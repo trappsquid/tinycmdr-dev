@@ -5487,6 +5487,7 @@ class _SecretSet(set):
     """
 
     def __init__(self, values=()):
+        self._lock = threading.RLock()
         super().__init__(values)
         self._forms = None
 
@@ -5494,42 +5495,61 @@ class _SecretSet(set):
         self._forms = None
 
     def add(self, value):
-        super().add(value)
-        self._forget()
+        with self._lock:
+            super().add(value)
+            self._forget()
 
     def discard(self, value):
-        super().discard(value)
-        self._forget()
+        with self._lock:
+            super().discard(value)
+            self._forget()
 
     def remove(self, value):
-        super().remove(value)
-        self._forget()
+        with self._lock:
+            super().remove(value)
+            self._forget()
 
     def update(self, *others):
-        super().update(*others)
-        self._forget()
+        with self._lock:
+            super().update(*others)
+            self._forget()
 
     def clear(self):
-        super().clear()
-        self._forget()
+        with self._lock:
+            super().clear()
+            self._forget()
+
+    def replace(self, values):
+        """Atomically swap the set contents under the lock so concurrent scrub()
+        never observes an empty window or Set changed size during iteration."""
+        new_vals = set(values)
+        with self._lock:
+            super().clear()
+            super().update(new_vals)
+            self._forget()
 
     def __ior__(self, other):
-        super().__ior__(other)
-        self._forget()
-        return self
+        with self._lock:
+            super().__ior__(other)
+            self._forget()
+            return self
 
     def forms(self):
         """The spellings to look for, longest first, built once per change."""
-        if self._forms is None:
-            forms = {}
-            for s in self:
-                if not isinstance(s, str) or not s:
-                    continue
-                for form in (s, _url_quote(s, safe=""), _url_quote_plus(s)):
-                    if form:
-                        forms[form] = None
-            self._forms = tuple(sorted(forms, key=len, reverse=True))
-        return self._forms
+        cached = self._forms
+        if cached is not None:
+            return cached
+        with self._lock:
+            if self._forms is None:
+                forms = {}
+                for s in list(self):
+                    if not isinstance(s, str) or not s:
+                        continue
+                    for form in (s, _url_quote(s, safe=""), _url_quote_plus(s)):
+                        if form:
+                            forms[form] = None
+                self._forms = tuple(sorted(forms, key=len, reverse=True))
+            return self._forms
 
 
 _SECRETS = _SecretSet(_secret_values())
@@ -5543,10 +5563,17 @@ def _refresh_secrets():
     (measured 2026-09-29), an endpoint reload, and the page token _web_token_mint has
     just put into os.environ (measured 2026-10-09 - the mint wrote .env and the
     environment and left _SECRETS stale for the rest of the process). The set object is
-    kept (callers hold it) and refilled, which also drops its cached forms.
+    kept (callers hold it) and replaced atomically under its lock.
     """
-    _SECRETS.clear()
-    _SECRETS.update(_secret_values())
+    vals = _secret_values()
+    if hasattr(_SECRETS, "replace"):
+        _SECRETS.replace(vals)
+    elif hasattr(_SECRETS, "clear"):
+        _SECRETS.clear()
+        if hasattr(_SECRETS, "update"):
+            _SECRETS.update(vals)
+        elif hasattr(_SECRETS, "extend"):
+            _SECRETS.extend(vals)
 
 
 def scrub(text):
@@ -6337,16 +6364,35 @@ def _substitution_bodies(text):
             continue
         if body.startswith("$(", i):
             depth, j = 0, i + 1
+            quote = ""
             while j < n:
-                if body[j] == "(":
-                    depth += 1
-                elif body[j] == ")":
-                    depth -= 1
-                    if depth == 0:
-                        break
+                ch = body[j]
+                if quote:
+                    if ch == "\\" and quote == '"' and j + 1 < n:
+                        j += 2
+                        continue
+                    if ch == quote:
+                        quote = ""
+                else:
+                    if ch == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if ch in ("'", '"'):
+                        quote = ch
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
                 j += 1
             if j < n:
-                out.append(body[i + 2:j])
+                sub = body[i + 2:j]
+                out.append(sub)
+                # Also surface nested substitutions ($(echo $(cmd))) so single-pass
+                # callers (is_blocked) grade every level, not just the outer wrapper.
+                if "$(" in sub or "`" in sub:
+                    out.extend(_substitution_bodies(sub))
                 i = j + 1
                 continue
         i += 1
@@ -9336,6 +9382,13 @@ def _child_env():
     return env
 
 
+_RUN_CAPTURE_SEQ = itertools.count()
+
+
+def _next_capture_stem():
+    return f"{int(now_wall())}-{os.getpid()}-{threading.get_ident()}-{next(_RUN_CAPTURE_SEQ)}"
+
+
 def run_capture(argv, timeout, cwd=None, cancel=None, stdin_text=None):
     """Run argv, capture output, and never block past the timeout.
     stdin_text (when given) arrives on the child's stdin from a TEMP FILE, not
@@ -9361,7 +9414,7 @@ def run_capture(argv, timeout, cwd=None, cancel=None, stdin_text=None):
     files have no such coupling, and the tree kill reaps the grandchildren.
     """
     run_dir = _run_dir()
-    stem = f"{int(now_wall())}-{os.getpid()}-{threading.get_ident()}"
+    stem = _next_capture_stem()
     out_path = run_dir / f"{stem}.out"
     err_path = run_dir / f"{stem}.err"
     kwargs = hidden_proc_kwargs()
@@ -11403,6 +11456,29 @@ def _edit_diff(old_text, new_text, path, limit=60):
     return "\n".join(rows)
 
 
+def _edit_find_fuzzy_all(lines, old_lines):
+    """All non-overlapping window indices matching `old_lines` ignoring edge whitespace."""
+    def norm(ls):
+        return [ln.strip() for ln in ls]
+    want = norm(old_lines)
+    if not any(want):
+        return [], "old_string is whitespace only"
+    n = len(want)
+    hits = []
+    i = 0
+    while i <= len(lines) - n:
+        if norm(lines[i:i + n]) == want:
+            hits.append(i)
+            i += n
+        else:
+            i += 1
+    if len(hits) == 1:
+        return hits, "whitespace/indentation-insensitive match"
+    if not hits:
+        return [], "no match"
+    return hits, "ambiguous (%d candidate regions)" % len(hits)
+
+
 def _edit_find_fuzzy(lines, old_lines):
     """Index of the unique window in `lines` matching `old_lines` once line edges and
     indentation are ignored. Returns (index, reason) or (None, reason).
@@ -11411,18 +11487,10 @@ def _edit_find_fuzzy(lines, old_lines):
     whitespace character or one newline off failed outright, and the model then re-read
     the file and retried - which reads as stupidity but is a missing capability.
     """
-    def norm(ls):
-        return [ln.strip() for ln in ls]
-    want = norm(old_lines)
-    if not any(want):
-        return None, "old_string is whitespace only"
-    hits = [i for i in range(len(lines) - len(want) + 1)
-            if norm(lines[i:i + len(want)]) == want]
+    hits, why = _edit_find_fuzzy_all(lines, old_lines)
     if len(hits) == 1:
-        return hits[0], "whitespace/indentation-insensitive match"
-    if not hits:
-        return None, "no match"
-    return None, "ambiguous (%d candidate regions)" % len(hits)
+        return hits[0], why
+    return None, why
 
 
 def _indent_of(lines):
@@ -12433,25 +12501,16 @@ def _script_write_gate(path, text, subject, ctx):
                          (ctx or {}).get("confirm_cb"))
 
 
-def _wrapped_script_file(command, key=None, _depth=0):
-    """The file an interpreter is about to run, when this process just made it.
+def _wrapped_script_files(command, key=None, _depth=0):
+    """All recently-written script files an interpreter is about to run.
 
     `bash run.sh` is a command line with no delete verb in it; the verb sits in the file
-    the run itself wrote. The tokens are unwrapped by the same prefix rule every guard
-    reads (sudo, env, glue); a run-the-rest switch (`sh -c`, `cmd /c`) contributes its
-    payload as a command of its own - recursively, so `bash -c "bash f.sh"` still lands on
-    f.sh; `source f` and `. f` name a file directly; an interpreter's own option VALUES
-    are skipped (`bash -o posix run.sh` pointed at a file called `posix`, `python3 -W
-    ignore x.py` at `ignore`); a redirection states its own file (`bash < run.sh`); and a
-    command with NO interpreter prefix contributes argv[0] itself, which is how directly
-    executed scripts are reached.
-
-    A file older than this process is the box's own, not something this run put out of
-    sight - that mtime test is why a hand-written script keeps running without a question.
-    The exception is a path THIS session wrote, tracked in run state: a `touch -t 20200101
-    run.sh` after the write used to put the file back in the "not mine" bucket.
+    the run itself wrote. Returning every matching file across all segments means
+    `bash ok.sh && bash bad.sh` cannot hide behind the first benign script.
     """
     written = _written_paths(key)
+    found = []
+    seen = set()
     for segment in _SEGMENT_RX.split(_guard_join_continuations(str(command or ""))):
         argv = _shlex_words(segment)
         if not argv:
@@ -12460,12 +12519,11 @@ def _wrapped_script_file(command, key=None, _depth=0):
         cand = None
         if payload:
             if _depth < 3:
-                # The payload is a command line in its own right: `sh -c "bash f.sh"`.
-                inner = _wrapped_script_file(payload, key, _depth + 1)
-                if inner is not None:
-                    return inner
-            # ...and the payload's first word may BE the script file
-            # (`sh -c "/tmp/x.sh arg"`); a word that is not a file falls out at the stat.
+                for inner in _wrapped_script_files(payload, key, _depth + 1):
+                    rk = os.path.normcase(os.path.realpath(inner))
+                    if rk not in seen:
+                        seen.add(rk)
+                        found.append(inner)
             words = _shlex_words(payload)
             cand = words[0] if words else None
         elif argv and (_guard_interpreter(argv[0]) is not None
@@ -12473,10 +12531,6 @@ def _wrapped_script_file(command, key=None, _depth=0):
                        or _guard_verb(argv[0]) in _INTERP_VALUE_SWITCHES):
             cand = _interp_file_arg(argv)
         if not cand and payload is None and argv:
-            # Direct execution (`/tmp/x.sh`, `./run.ps1`): there is no interpreter
-            # prefix to unwrap, so the file the run just wrote IS argv[0] - and it was
-            # never read back, which is the interpreter rule one spelling away
-            # (A-2026-10-14-44).
             cand = argv[0]
         if not cand:
             continue
@@ -12491,8 +12545,16 @@ def _wrapped_script_file(command, key=None, _depth=0):
         if (st.st_mtime < START_TIME - _WRAPPER_NEW_GRACE
                 and real not in written):
             continue
-        return p
-    return None
+        if real not in seen:
+            seen.add(real)
+            found.append(p)
+    return found
+
+
+def _wrapped_script_file(command, key=None, _depth=0):
+    """The first recently-written script file this command hands to an interpreter, or None."""
+    files = _wrapped_script_files(command, key=key, _depth=_depth)
+    return files[0] if files else None
 
 
 def _interp_file_arg(argv):
@@ -12621,28 +12683,28 @@ def _note_written(path, ctx):
 
 
 def _script_run_refusal(command, subject, ctx):
-    """The command tier over the file an interpreter is about to run, or None.
+    """The command tier over every file an interpreter is about to run, or None.
 
-    The run-time half of the same rule: a file this process wrote is read back when an
-    interpreter is pointed at it, so `bash run.sh` asks the question the command line
-    itself cannot.
+    The run-time half of the same rule: every file this process wrote is read back when
+    an interpreter is pointed at it, so `bash ok.sh && bash bad.sh` checks both rather
+    than stopping at the first benign file.
     """
-    path = _wrapped_script_file(command, (ctx or {}).get("session_key"))
-    if path is None:
-        return None
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            content = fh.read(_SCRIPT_SCAN_BYTES)
-    except OSError:
-        return None
-    risk = _shell_text_risk(content)
-    if not risk:
-        return None
-    kind, why, line = risk
-    if kind == "block":
-        return _blocked_answer(why)
-    return endpoint_gate(subject, "%s - in %s: %s" % (why, path, line[:120]),
-                         (ctx or {}).get("confirm_cb"))
+    paths = _wrapped_script_files(command, (ctx or {}).get("session_key"))
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read(_SCRIPT_SCAN_BYTES)
+        except OSError:
+            continue
+        risk = _shell_text_risk(content)
+        if not risk:
+            continue
+        kind, why, line = risk
+        if kind == "block":
+            return _blocked_answer(why)
+        return endpoint_gate(subject, "%s - in %s: %s" % (why, path, line[:120]),
+                             (ctx or {}).get("confirm_cb"))
+    return None
 
 
 _PATH_LOCKS = {}
@@ -13217,30 +13279,34 @@ def _edit_apply_one(lf_text, lf_old, lf_new, replace_all):
     wording is the caller's, so a single edit reads exactly as it always did.
     """
     # ---- 1. exact, on the LF view (so a CRLF old_string from a read still matches)
+    if not lf_old:
+        return lf_text, 0, "exact", ("notfound", "old_string is empty")
     count = lf_text.count(lf_old)
     strategy = "exact"
     if count == 0:
         # ---- 2. line-window match, ignoring indentation and edge whitespace
         lines = lf_text.split("\n")
-        idx, why = _edit_find_fuzzy(lines, lf_old.split("\n"))
-        if idx is None:
-            return lf_text, 0, strategy, ("notfound", why)
-        if why.startswith("ambiguous") and not replace_all:
-            return lf_text, 0, strategy, ("ambiguous", why)
         old_lines = lf_old.split("\n")
-        new_lines = lf_new.split("\n") if lf_new else []
-        # A fuzzy match means the disk's indentation differs from the anchor's, and the
-        # new block belongs at the DISK's depth: spliced as typed, a 4-space block landed
-        # inside an 8-space method - a Python/YAML syntax error paid with a repair turn
-        # (A-2026-10-14-39).
-        if new_lines:
-            _disk_ind = _indent_of(lines[idx:idx + len(old_lines)])
-            _old_ind = _indent_of(old_lines)
-            if _disk_ind != _old_ind:
-                new_lines = [_reindent_line(_l, _old_ind, _disk_ind)
-                             for _l in new_lines]
-        lines = lines[:idx] + new_lines + lines[idx + len(old_lines):]
-        return "\n".join(lines), 1, why, None
+        hits, why = _edit_find_fuzzy_all(lines, old_lines)
+        if not hits:
+            return lf_text, 0, strategy, ("notfound", why)
+        if len(hits) > 1 and not replace_all:
+            return lf_text, 0, strategy, ("ambiguous", why)
+        base_new = lf_new.split("\n") if lf_new else []
+        _old_ind = _indent_of(old_lines)
+        for idx in reversed(hits):
+            new_lines = list(base_new)
+            # A fuzzy match means the disk's indentation differs from the anchor's, and the
+            # new block belongs at the DISK's depth: spliced as typed, a 4-space block landed
+            # inside an 8-space method - a Python/YAML syntax error paid with a repair turn
+            # (A-2026-10-14-39).
+            if new_lines:
+                _disk_ind = _indent_of(lines[idx:idx + len(old_lines)])
+                if _disk_ind != _old_ind:
+                    new_lines = [_reindent_line(_l, _old_ind, _disk_ind)
+                                 for _l in new_lines]
+            lines = lines[:idx] + new_lines + lines[idx + len(old_lines):]
+        return "\n".join(lines), len(hits), why, None
     if count > 1 and not replace_all:
         return lf_text, count, strategy, ("multiple", count)
     if lf_new == "" and not lf_old.endswith("\n"):
@@ -13307,7 +13373,9 @@ def tool_edit_file(args, ctx):
                         % i)
             pairs.append((entry["old_string"], entry["new_string"],
                           bool(entry.get("replace_all"))))
-        if args.get("old_string") not in (None, ""):
+        if (args.get("old_string") not in (None, "")
+                or args.get("new_string") not in (None, "")
+                or args.get("replace_all") is not None):
             return ("ERROR: give `edits` OR old_string/new_string, not both - the list "
                     "already carries every replacement.")
     else:
@@ -13317,16 +13385,11 @@ def tool_edit_file(args, ctx):
                     "list of {old_string, new_string} objects.")
         pairs = [(args["old_string"], args["new_string"],
                   bool(args.get("replace_all")))]
-    joined_new = "\n".join(p[1] for p in pairs)
-    joined_old = "\n".join(p[0] for p in pairs)
-    refusal = confirm_gate(joined_new, "edit_file %s" % path, ctx)
-    if refusal:
-        return refusal
-    refusal = _script_write_gate(path, joined_new,
-                                 "edit_file %s" % path, ctx)
-    if refusal:
-        return refusal
-    _note_written(path, ctx)
+    for i, (old_s, _new_s, _ra) in enumerate(pairs):
+        if not old_s:
+            where = ("edits[%d] " % i) if len(pairs) > 1 else ""
+            return ("ERROR: %sold_string cannot be empty - include the text to replace."
+                    % where)
     refusal = _surface_write_gate(path, "edit_file", ctx)
     if refusal:
         return refusal
@@ -13389,6 +13452,22 @@ def tool_edit_file(args, ctx):
         work = out
         total += count if replace_all else 1
         strategies.append(strategy)
+
+    if work == lf_text:
+        return ("ERROR: the combined edits leave the file byte-identical, so nothing "
+                "was written." + stale)
+    # Gate the RESULTING file content (not just the new_string fragments) so a batch
+    # edit cannot split a blocked command across two entries or uncomment a live command.
+    joined_new = "\n".join(p[1] for p in pairs)
+    for _check_text in (joined_new, work):
+        refusal = confirm_gate(_check_text, "edit_file %s" % path, ctx)
+        if refusal:
+            return refusal
+        refusal = _script_write_gate(path, _check_text,
+                                     "edit_file %s" % path, ctx)
+        if refusal:
+            return refusal
+    _note_written(path, ctx)
 
     # ---- 3. write back atomically, in the file's own newline convention
     out = work.replace("\n", nl) if nl != "\n" else work
@@ -14377,20 +14456,19 @@ def _web_gate(name, args, ctx):
         return _web_taint_refusal(name, args, ctx, _untrusted_state(ctx))
     if name in ("shell", "execute_code"):
         text = str((args or {}).get("command") or (args or {}).get("code") or "")
-        if not _WEB_EGRESS_RX.search(text):
-            return None
-        asks = 0
-        for host in _web_private_hosts(text):
-            if _web_host_approved(host, session_key):
-                continue
-            if asks >= 2:
-                return _web_deny("a command touching %s" % host,
-                                 "more than two private hosts needed an answer in one "
-                                 "call")
-            ok, why = _web_confirm_host(host, ctx)
-            asks += 1
-            if not ok:
-                return _web_deny("a command touching %s" % host, why)
+        if _WEB_EGRESS_RX.search(text):
+            asks = 0
+            for host in _web_private_hosts(text):
+                if _web_host_approved(host, session_key):
+                    continue
+                if asks >= 2:
+                    return _web_deny("a command touching %s" % host,
+                                     "more than two private hosts needed an answer in one "
+                                     "call")
+                ok, why = _web_confirm_host(host, ctx)
+                asks += 1
+                if not ok:
+                    return _web_deny("a command touching %s" % host, why)
         return _web_taint_refusal(name, args, ctx, _untrusted_state(ctx))
     return _web_taint_refusal(name, args, ctx, _untrusted_state(ctx))
 
@@ -14484,6 +14562,39 @@ def _protected_write_path(path):
         return str(real)
 
 
+def _file_path_gate(path, subject, ctx):
+    """Pre-read gate for drop-in file editors: blocks secret files and surface trust roots."""
+    p = _tool_path(str(path))
+    if _secret_path(p):
+        return ("REFUSED: %s is a credential file. The model may not read or edit "
+                "secrets; the operator sets them with the token/config doors." % p)
+    for gate in (
+            lambda: _surface_write_gate(p, subject, ctx),
+            lambda: _tools_dir_write_gate(p, ctx),
+            lambda: _protected_write_gate(p, subject, ctx)):
+        refusal = gate()
+        if refusal:
+            return refusal
+    return None
+
+
+def _file_write_gate(path, content, subject, ctx):
+    """Post-edit gate for drop-in file writers: applies content, script and path tiers."""
+    p = _tool_path(str(path))
+    refusal = _file_path_gate(p, subject, ctx)
+    if refusal:
+        return refusal
+    text = str(content or "")
+    refusal = confirm_gate(text, "%s %s" % (subject, p), ctx)
+    if refusal:
+        return refusal
+    refusal = _script_write_gate(p, text, "%s %s" % (subject, p), ctx)
+    if refusal:
+        return refusal
+    _note_written(p, ctx)
+    return None
+
+
 def _protected_write_gate(path, subject, ctx):
     """Confirm a write outside the install that changes how this box starts or trusts."""
     real = _protected_write_path(path)
@@ -14550,7 +14661,8 @@ def _web_inherit(parent_key, child_key):
         return
     parent = _web_load(parent_key)
     rows = list(parent.get("items") or [])
-    if not rows:
+    quarantined = bool(parent.get("quarantined"))
+    if not rows and not quarantined:
         return
     child = _web_load(child_key)
     for row in rows:
@@ -14558,10 +14670,30 @@ def _web_inherit(parent_key, child_key):
             child["items"].append(row)
     if len(child["items"]) > _WEB_LEDGER_MAX:
         del child["items"][:len(child["items"]) - _WEB_LEDGER_MAX]
-    child["quarantined"] = bool(parent.get("quarantined")
-                               or child.get("quarantined"))
+    child["quarantined"] = bool(quarantined or child.get("quarantined"))
     child["session_key"] = str(child_key)
     _web_save(child)
+
+
+def _web_return(child_key, parent_key, ctx=None):
+    """Propagate taint learned inside a sub-agent back to its parent before child reset."""
+    if not child_key or not parent_key or child_key == parent_key:
+        return
+    child = _web_load(child_key)
+    rows = list(child.get("items") or [])
+    quarantined = bool(child.get("quarantined"))
+    if not rows and not quarantined:
+        return
+    parent = _untrusted_state(ctx) if isinstance(ctx, dict) else _web_load(parent_key)
+    for row in rows:
+        if row not in parent["items"]:
+            parent["items"].append(row)
+    if len(parent["items"]) > _WEB_LEDGER_MAX:
+        del parent["items"][:len(parent["items"]) - _WEB_LEDGER_MAX]
+    if quarantined:
+        parent["quarantined"] = True
+    parent["session_key"] = str(parent_key)
+    _web_save(parent)
 
 
 def _web_clear(session_key):
@@ -17405,19 +17537,12 @@ def _mcp_open(name, ctx=None):
     risk = _mcp_risk_error(key, spec)
     if risk:
         return None, risk
+    cmd = [str(spec["command"])] + [str(a) for a in (spec.get("args") or [])]
     with _MCP_LOCK:
         ent = _MCP_PROCS.get(name)
         if ent and ent["proc"].poll() is None:
             if (ent.get("stdin_closed") and ent.get("fail_until", 0.0)
                     <= time.time()):
-                # The handshake failed, stdin was closed off (EOF is the polite exit -
-                # a server that honours it has already exited and was caught by poll()
-                # above), and the window that answers the next call from memory has
-                # passed: this one is wedged. Reap the direct child and spawn fresh
-                # below instead of re-paying the handshake against a corpse for ever.
-                # A wedged server may ignore SIGTERM. Kill the tree, close the pipes
-                # and reap it before dropping the only reference, or the child stays
-                # alive with three open descriptors.
                 try:
                     _kill_tree(ent["proc"])
                 except Exception:                            # noqa: BLE001
@@ -17435,13 +17560,16 @@ def _mcp_open(name, ctx=None):
                 _MCP_PROCS.pop(name, None)
             else:
                 return ent, ""
-        cmd = [str(spec["command"])] + [str(a) for a in (spec.get("args") or [])]
-        # The confirm tier runs at the spawn, where a door exists to ask the operator: the
-        # absolute tier above is already answered at read time, so what is left is the
-        # question this text would raise from the shell tool.
-        refusal = shell_guard(" ".join(cmd), ctx, subject="mcp server %r: " % key)
-        if refusal:
-            return None, refusal
+    # Confirm tier runs OUTSIDE _MCP_LOCK: asking the operator can block up to 5 minutes,
+    # and holding the global table lock stalled every other MCP server in every session.
+    refusal = shell_guard(" ".join(cmd), ctx, subject="mcp server %r: " % key)
+    if refusal:
+        return None, refusal
+    with _MCP_LOCK:
+        ent = _MCP_PROCS.get(name)
+        if ent and ent["proc"].poll() is None and not (
+                ent.get("stdin_closed") and ent.get("fail_until", 0.0) <= time.time()):
+            return ent, ""
         env = _mcp_env(spec)
         try:
             # encoding/errors and hidden_proc_kwargs, the same contract run_capture's
@@ -18743,6 +18871,18 @@ def _spill_subagent_answer(answer, ctx, cap=2000):
         return ""
 
 
+def _routed_endpoint_url(model_name=None):
+    """The endpoint URL `model_name` routes to, or the configured primary."""
+    if model_name:
+        try:
+            url, _mod, _hdrs = model_route_for(model_name)
+            if url:
+                return url
+        except Exception:                                    # noqa: BLE001
+            pass
+    return AGENT.llm_url
+
+
 def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
     """One child run, always returning a parseable result. Never raises (except /stop).
 
@@ -18753,6 +18893,9 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
     write or full when the task genuinely needs it.
     """
     key = "sub-%d-%d" % (int(time.time()), next(_SUB_KEYS))
+    # Snapshot the parent's window BEFORE the child runs on this thread and overwrites
+    # _PROMPT_ENV with its own endpoint's window.
+    parent_win = _parent_window(ctx)
     # The child's CEILING is recorded before its first payload, so the tool list it is
     # sent names only what it may call (see select_tool_schemas). The exec-time refusal
     # stays underneath: a model can still spell a name that is not in the list.
@@ -18760,6 +18903,7 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
     inherited = model or CONFIG["agent"].get("subagent_model") or ctx.get("model")
     if inherited:
         AGENT.model_overrides[key] = inherited
+    child_url = _routed_endpoint_url(inherited)
     sub_src = "sub:" + " ".join(str(task).split())[:24]
     body = task + _SUBAGENT_RESULT_CONTRACT
     if context:
@@ -18782,11 +18926,9 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
     usage = None
     answer = ""
     try:
-        # The box's own concurrency, process-wide (see _delegate_gate): the pools in
-        # _run_delegate_batch are sized per CALL, so without this a second
-        # delegate_task call in the same turn - or a second lane delegating at once -
-        # would run its own pool alongside this one.
-        with _delegate_gate(AGENT.llm_url):
+        # The box's own concurrency, process-wide (see _delegate_gate): sized to the
+        # child's routed endpoint so a DeepSeek child under a local primary gets cloud_slots.
+        with _delegate_gate(child_url):
             answer = AGENT.run(key, body,
                                depth=ctx.get("depth", 0) + 1,
                                source=sub_src,
@@ -18801,12 +18943,16 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
         log.warning("sub-agent %s raised %s: %s", sub_src, type(e).__name__, e)
         answer = "The sub-agent failed: %s: %s" % (type(e).__name__, e)
     finally:
+        try:
+            _web_return(key, ctx.get("session_key"), ctx=ctx)
+        except Exception:                                        # noqa: BLE001
+            log.debug("web ledger return failed", exc_info=True)
         AGENT.model_overrides.pop(key, None)
         usage = AGENT.last_usage.pop(key, None)
         _SUB_CAPS.pop(key, None)
         AGENT.reset(key)  # sub-agent context is throwaway
     typed, why = parse_subagent_result(answer)
-    _render_cap = subagent_result_cap(_parent_window(ctx))
+    _render_cap = subagent_result_cap(parent_win)
     out = render_subagent_result(typed, why, answer, cap=_render_cap,
                                  spill=_spill_subagent_answer(answer, ctx,
                                                               cap=_render_cap))
@@ -18832,7 +18978,10 @@ def _run_delegate_batch(items, context, ctx, capabilities="read"):
                     "self-contained instruction (and may carry name / model / "
                     "timeout_seconds)." % i)
         clean.append(item)
-    slots = endpoint_slots(AGENT.llm_url) or 1
+    base_model = CONFIG["agent"].get("subagent_model") or (ctx or {}).get("model")
+    slot_counts = [endpoint_slots(_routed_endpoint_url(it.get("model") or base_model)) or 1
+                   for it in clean]
+    slots = max(slot_counts) if slot_counts else (endpoint_slots(AGENT.llm_url) or 1)
     workers = max(1, min(len(clean), BATCH_MAX_WORKERS, slots))
     log.info("delegating %d task(s) with %d worker(s), capabilities=%s "
              "(endpoint slots: %s)", len(clean), workers, capabilities, slots)
@@ -19146,7 +19295,9 @@ _BUILD_SHELL_WRITE_RX = re.compile(
     r"dotnet|go|make|cmake|ninja|meson|pyinstaller|nuitka|gcc|clang|javac|mvn|"
     r"gradle)(?![\w.-])"
     r"|\bgit\s+(?:add|commit|checkout|switch|merge|reset|clean|apply|am|rebase|"
-    r"clone|init|rm)\b"
+    r"clone|init|rm|pull|revert)\b"
+    r"|\b(?:systemctl\s+(?:restart|reload|start|stop|enable|disable)|"
+    r"launchctl\s+(?:kickstart|load|unload|bootout|bootstrap))\b"
     r"|(?:^|[;&|]\s*)(?:python3?|node|ruby|perl)\s+(?![-\s])"
 )
 
@@ -21135,7 +21286,8 @@ CORE_TOOLS = {
                        "items": {"type": "object",
                                  "properties": {"old_string": {"type": "string"},
                                                 "new_string": {"type": "string"},
-                                                "replace_all": {"type": "boolean"}}}}},
+                                                "replace_all": {"type": "boolean"}},
+                                 "required": ["old_string", "new_string"]}}},
             ["path"]),
     },
     "search_files": {
@@ -23220,6 +23372,11 @@ def visible_tool_names(session_key=None, disclose=None):
 _SUB_CAPS = {}
 
 
+# Operator-facing doors a delegated sub-agent cannot use (no operator is attached to
+# its run, and its prompt forbids ask_user). Excluded from child tool schemas.
+_SUBAGENT_FORBIDDEN_TOOLS = frozenset(("ask_user", "render_ui", "send_file"))
+
+
 def _capability_filters_schemas(session_key, name):
     """True when this session's ceiling says `name` may not be CALLED, so it is not shown.
 
@@ -23231,6 +23388,8 @@ def _capability_filters_schemas(session_key, name):
     cap = _SUB_CAPS.get(str(session_key or ""))
     if not cap or cap not in _CAPABILITIES:
         return False
+    if name in _SUBAGENT_FORBIDDEN_TOOLS:
+        return True
     tier = tool_tier(name)
     if cap == "read":
         return tier != "read"
@@ -25868,7 +26027,7 @@ def responses_stream_event(event):
         resp = event.get("response") or {}
         usage = resp.get("usage") if isinstance(resp, dict) else None
         return "done", {"usage": usage or {}, "response": resp}
-    if etype in ("response.failed", "response.error"):
+    if etype in ("response.failed", "response.error", "error"):
         # A server-announced failure is NOT an empty answer: with no mapping the adapter
         # ended the stream silently and the partial text could pass the terminal checks.
         resp = event.get("response") if isinstance(event.get("response"), dict) else {}
@@ -26537,6 +26696,7 @@ class Agent:
     def __init__(self):
         self.histories = {}          # session_key -> list[message]
         self.locks = {}
+        self._locks_guard = threading.Lock()
         # session_key -> model name (via /model), reloaded from state.json so
         # a restart doesn't silently drop every conversation back to the
         # config default. _OverrideMap, not dict: _save_overrides merges only the
@@ -26621,7 +26781,8 @@ class Agent:
         return self.histories.setdefault(key, [])
 
     def _lock(self, key):
-        return self.locks.setdefault(key, threading.Lock())
+        with self._locks_guard:
+            return self.locks.setdefault(key, threading.Lock())
 
     def _run_lock_wait_secs(self):
         """How long a run waits for its session's lock before it stops waiting.
@@ -27640,7 +27801,7 @@ class Agent:
             # endpoint. Ask each endpoint for its own envelope, and cut the payload to
             # the box that will actually read it.
             env = self._envelope(session_key, endpoint=url)
-            messages = self._fit_payload(messages, session_key, url)
+            ep_messages = self._fit_payload(messages, session_key, url)
             # The output cap is the ENVELOPE's clamped reply (min(configured
             # max_tokens, window // 4)) unless a caller names one deliberately. The two
             # callers that name one are BOTH recovery paths, and they are bounded
@@ -27663,20 +27824,19 @@ class Agent:
                 # renamed reasoning key: build it whole (input items, flattened tools,
                 # max_output_tokens) rather than posting a chat payload that 400s.
                 payload = responses_payload(
-                    ep_model, _messages_for_wire(messages, url),
+                    ep_model, _messages_for_wire(ep_messages, url),
                     tools=_wire_tools, max_output_tokens=cap or None,
                     stream=bool(stream_on and url not in _STREAM_UNSUPPORTED))
                 cap_field = "max_output_tokens"
             else:
                 payload = {
                     "model": ep_model,
-                    "messages": _messages_for_wire(messages, url),
+                    "messages": _messages_for_wire(ep_messages, url),
                 }
                 cap_field = "max_tokens"
-            _cap_fact = _endpoint_facts(url).get("cap_field")
-            if _cap_fact in ("max_tokens", "max_completion_tokens",
-                             "max_output_tokens"):
-                cap_field = _cap_fact
+                _cap_fact = _endpoint_facts(url).get("cap_field")
+                if _cap_fact in ("max_tokens", "max_completion_tokens"):
+                    cap_field = _cap_fact
             _ck = _cache_key_for(url, session_key)
             if _ck:
                 payload["prompt_cache_key"] = _ck
@@ -27734,13 +27894,16 @@ class Agent:
             _dropped = set(_endpoint_facts(url).get("drop") or ())
             for _f in _dropped:
                 payload.pop(_f, None)
+            if "stream" in _dropped:
+                for _sf in ("stream_options", "return_progress", "sse_ping_interval"):
+                    payload.pop(_sf, None)
             # After every optional field, so the dump is the REQUEST and not most of it:
             # it is documented as the ground truth about what the model was shown, and
             # everything below this line (stream, tools, extensions) used to be missing.
             dump_payload(payload, ep_model)
             escalated = False
             waited_after_429 = False
-            dropped_optional = False
+            dropped_fields = set()
             handled_reasoning_400 = False
             # Set when a tools+reasoning_effort 400 has been answered by switching this
             # call to the endpoint's /responses sibling - tried once, never in a loop.
@@ -27781,18 +27944,24 @@ class Agent:
                             except Exception:      # noqa: BLE001 - already failing
                                 pass
                     else:
-                        resp.raise_for_status()
-                        # The Responses SSE stream is translated to chat chunks by the
-                        # adapter; _stream_chat's machinery is otherwise untouched.
-                        _stream_src = (_ResponsesStreamAdapter(resp)
-                                       if wire == "responses" else resp)
-                        data, sstats = _stream_chat(
-                            _stream_src, cancel_event=cancel_event,
-                            idle_seconds=CONFIG["llm"].get("stream_idle_seconds", 120),
-                            on_delta=on_delta,
-                            # The prefill wait is bounded by the request timeout, NOT by
-                            # the idle gap.
-                            first_byte_seconds=CONFIG["llm"].get("request_timeout", 600))
+                        try:
+                            resp.raise_for_status()
+                            # The Responses SSE stream is translated to chat chunks by the
+                            # adapter; _stream_chat's machinery is otherwise untouched.
+                            _stream_src = (_ResponsesStreamAdapter(resp)
+                                           if wire == "responses" else resp)
+                            data, sstats = _stream_chat(
+                                _stream_src, cancel_event=cancel_event,
+                                idle_seconds=CONFIG["llm"].get("stream_idle_seconds", 120),
+                                on_delta=on_delta,
+                                # The prefill wait is bounded by the request timeout, NOT by
+                                # the idle gap.
+                                first_byte_seconds=CONFIG["llm"].get("request_timeout", 600))
+                        finally:
+                            try:
+                                resp.close()
+                            except Exception:      # noqa: BLE001 - already failing
+                                pass
                         if usage is not None:
                             usage["streamed"] = usage.get("streamed", 0) + 1
                             if sstats.get("ttft"):
@@ -27906,7 +28075,7 @@ class Agent:
                             url = _sibling
                             wire = "responses"
                             payload = responses_payload(
-                                ep_model, _messages_for_wire(messages, url),
+                                ep_model, _messages_for_wire(ep_messages, url),
                                 tools=_wire_tools, max_output_tokens=cap or None,
                                 stream=bool(stream_on
                                             and url not in _STREAM_UNSUPPORTED))
@@ -27945,7 +28114,7 @@ class Agent:
                         elif wire == "chat":
                             # Only the chat body carries `messages`; the Responses body
                             # was already rebuilt from the same history.
-                            payload["messages"] = _messages_for_wire(messages, url)
+                            payload["messages"] = _messages_for_wire(ep_messages, url)
                         _record_attempt(usage, url, "retry",
                                         f"400 says reasoning_content {_r400}: {body}", secs)
                         log.warning("LLM %s %s reasoning_content - retrying the same "
@@ -27955,40 +28124,32 @@ class Agent:
                                     else "cannot combine tools with")
                         last_err = e
                         continue
-                    if status == 400 and not dropped_optional:
+                    if status == 400 and len(dropped_fields) < 4:
                         # A 400 that NAMES one of the optional fields we added is the
                         # provider saying "unknown argument", not "your request is
-                        # wrong": `stream_options` and `chat_template_kwargs` are
-                        # sent where they are known to help, and a provider that
-                        # rejects them used to be classified FATAL, so the run died on
-                        # a cosmetic difference. Drop what it named and
-                        # retry the SAME endpoint once.
-                        # `\b` so "stream" does not match inside "stream_options": the
-                        # provider complained about ONE field, and dropping both would
-                        # turn a stream request into a blocking one.
+                        # wrong": drop what it named and retry the SAME endpoint (up
+                        # to 4 distinct fields so providers validating one field per
+                        # 400 settle cleanly).
                         named = [k for k in ("stream_options", "chat_template_kwargs",
                                              "prompt_cache_key",
                                              "return_progress", "sse_ping_interval",
                                              "stream", "tool_choice",
-                                             # Reasoning hints are optional by
-                                             # construction - a proxy or provider that
-                                             # does not take the field says so with a
-                                             # 400 naming it, and that is a retry, not
-                                             # an endpoint death (the learned
-                                             # reasoning_content verdict above covers
-                                             # the field itself).
                                              "thinking", "reasoning",
                                              "reasoning_effort")
-                                 if k in payload
+                                 if k in payload and k not in dropped_fields
                                  and re.search(r"\b%s\b" % re.escape(k), body)]
                         if named:
                             for k in named:
                                 payload.pop(k, None)
+                                if k == "stream":
+                                    for _sf in ("stream_options", "return_progress",
+                                                "sse_ping_interval"):
+                                        payload.pop(_sf, None)
                             # Remember EVERY field it named, not just the cache key:
                             # a server that rejects stream_options or thinking paid the
                             # same 400 on every step before this.
                             _endpoint_note(url, drop=sorted(named))
-                            dropped_optional = True
+                            dropped_fields.update(named)
                             _model_notice(url, "drop:" + ",".join(sorted(named)),
                                           "this endpoint rejected %s; the harness "
                                           "stopped sending %s - nothing to set"
@@ -28291,11 +28452,10 @@ class Agent:
                     log.warning("tool call cut at max_tokens=%s and no larger call "
                                 "fits - dropping the partial call", cap)
                     msg["tool_calls"] = []
-                    msg["content"] = ((msg.get("content") or "").strip()
-                                      + "\n\n[HARNESS: your tool call was cut off at "
-                                        "the output limit, so it did not run. Reissue "
-                                        "it with a smaller payload, or split the work "
-                                        "into smaller calls.]").strip()
+                    msg["content"] = (msg.get("content") or "").strip()
+                    msg["_tool_call_truncated"] = True
+                    if usage is not None:
+                        usage["finish_reason"] = "tool_calls_truncated"
                 return msg
         if fatal_notes:
             # Every endpoint refused the same way: a config/credential problem,
@@ -28701,6 +28861,16 @@ class Agent:
                 _st0["order_is_lookup"] = 1
                 log.info("[%s] order reads as a durable-fact lookup", session_key)
             self._trim_history(session_key)
+            if system_prompt is None:
+                # Seed the thread-local envelope BEFORE reveal/prompt/carry read it so
+                # Run 1 on a small window agrees with Run 2 (no Run 1->2 cache bust).
+                try:
+                    self._envelope(
+                        session_key,
+                        endpoint=_routed_endpoint_url(
+                            self.model_overrides.get(session_key)))
+                except Exception:                                # noqa: BLE001
+                    pass
             # A tool the operator names in the order is visible to this run from its first
             # payload: the alternative, measured three times on 2026-09-24, is a run that
             # substitutes a verb it holds for a tool it cannot see.
@@ -28748,6 +28918,9 @@ class Agent:
                    # os.environ all over (tools/README.md). Same resolver the
                    # requires_env gate uses, so a declaration and an access agree.
                    "credential": tool_credential,
+                   "child_env": _child_env,
+                   "file_path_gate": lambda p, subj="tool": _file_path_gate(p, subj, ctx),
+                   "file_write_gate": lambda p, body, subj="tool": _file_write_gate(p, body, subj, ctx),
                    "shell_argv": _shell_argv,
                    "shell_guard": lambda text: shell_guard(text, ctx),
                    "config": CONFIG, "depth": depth,
@@ -29136,6 +29309,14 @@ class Agent:
                                      "call(s) queued",
                                      session_key, _run["announced"], len(tool_calls))
                     if not tool_calls:
+                        if reply.pop("_tool_call_truncated", False):
+                            if nudged < nudge_retries and (now_mono() - t0) < max_seconds:
+                                nudged += 1
+                                messages.append({"role": "user", "content": (
+                                    "[HARNESS: your tool call was cut off at the output "
+                                    "limit, so it did not run. Reissue it with a smaller "
+                                    "payload, or split the work into smaller calls.]")})
+                                continue
                         # A correction that arrived while the model was writing this answer
                         # gets a turn of its own: an answer composed before the correction is
                         # an answer to the old instruction.
@@ -29796,7 +29977,9 @@ class Agent:
                         # batch (up to subagent_timeout_seconds per child) hung while its
                         # workers were inside their own legitimate deadlines
                         # (A-2026-10-14-38).
-                        _workers = max(1, batch_workers(tool_calls, self.llm_url))
+                        _workers = max(1, batch_workers(
+                            tool_calls,
+                            _routed_endpoint_url(self.model_overrides.get(session_key))))
                         _ceiling = max(_batch_call_ceiling(tc) for tc in tool_calls)
                         _waves = -(-len(tool_calls) // _workers)      # ceil
                         _batch_timeout = (_ceiling * _waves
@@ -29988,7 +30171,7 @@ class Agent:
                             # command would defeat the loop guard.
                             _cmd = str((args or {}).get("command")
                                        or (args or {}).get("code") or "")
-                            if name in ("changes", "build_project") \
+                            if name in ("changes", "build_project", "execute_code") \
                                     or _SHELL_FIX_RX.search(_cmd):
                                 with dedupe_lock:
                                     executed.clear()
@@ -30218,7 +30401,7 @@ class Agent:
                                         else f" (and {len(_open) - 4} more)."))
                         _wrap_line = (
                             "SYSTEM: your task budget is exhausted."
-                            if why in ("step budget", "time budget")
+                            if why in ("step budget", "time budget", "turn budget")
                             else ("SYSTEM: you repeated the same call with identical "
                                   "arguments and results without moving on."
                                   if spun and spun_tool else
@@ -30359,17 +30542,22 @@ class Agent:
         # so the next runs used the default while a restart would have resurrected the
         # old model (measured 2026-10-20). Derived keys are transient and never saved.
         dropped = self.model_overrides.pop(session_key, None)
-        if dropped is not None and not str(session_key or "").startswith(
-                ("sub-", "bg-", "sched-")):
+        _sk_s = str(session_key or "")
+        if dropped is not None and not (
+                _sk_s.startswith(("sub-", "bg-", "sched-"))
+                or "-bg-" in _sk_s or _sk_s.endswith("-bg")):
             _save_overrides()
         # A lock key was only ever set (self._lock), never removed, so every session key
         # this process touched - including the throwaway sub-<epoch> sessions delegate_task
         # mints and resets - left a Lock behind for the life of the process. Drop ours on
-        # reset, but never out from under a holder: an abandoned worker may still be inside
-        # its run and would then hand its lock to a second holder.
-        lock = self.locks.get(session_key)
-        if lock is not None and not lock.locked():
-            self.locks.pop(session_key, None)
+        # reset under _locks_guard, and never out from under a live holder.
+        with self._locks_guard:
+            lock = self.locks.get(session_key)
+            if lock is not None and lock.acquire(blocking=False):
+                try:
+                    self.locks.pop(session_key, None)
+                finally:
+                    lock.release()
         _carry_reset(session_key)
         _changes_clear(session_key)
         _run_state_reset(session_key)
@@ -30649,9 +30837,9 @@ def _save_overrides(replace=False):
                 or "-bg-" in str(k) or str(k).endswith("-bg"))
 
     def _mine(mapping):
-        touched = set(getattr(mapping, "touched", None) or ())
+        touched = getattr(mapping, "touched", None)
         return {k: v for k, v in (mapping or {}).items()
-                if not _derived(k) and (not touched or k in touched)}
+                if not _derived(k) and (touched is None or k in touched)}
 
     touched = set(getattr(AGENT.model_overrides, "touched", None) or ())
     touched_r = set(getattr(getattr(AGENT, "reasoning_overrides", None), "touched", ()) or ())
@@ -35737,8 +35925,8 @@ class WebRun:
         but whose text changed since rev: the streamed narration that became the
         final answer. Both lists are ordered, so the page can draw in order."""
         with self.lock:
-            return {"lines": [l for l in self.lines if l["i"] >= since],
-                    "updates": [l for l in self.lines
+            return {"lines": [dict(l) for l in self.lines if l["i"] >= since],
+                    "updates": [dict(l) for l in self.lines
                                 if l["i"] < since and l["r"] > rev],
                     "rev": self.rev,
                     "done": self.done,
@@ -42531,11 +42719,11 @@ class MattermostDestination(Destination):
         # one took the slot used to pop the newer row, so its answer landed nowhere.
         if self.d.pending.get(self.channel_id) is row:
             self.d.pending.pop(self.channel_id, None)
-        if answered:
-            self.wait_outcome = "answered"
-        elif row.get("stopped"):
+        if row.get("stopped"):
             self.wait_outcome = "stopped"
             return None
+        if answered:
+            self.wait_outcome = "answered"
         else:
             self.wait_outcome = "timeout"
         return row.get("answer") if answered else None
@@ -43273,7 +43461,10 @@ class MattermostDispatcher:
                 # run by up to 10s waiting on an empty queue, so a message
                 # landing in that window was wrongly told it was queued behind a
                 # task that had already finished.
-                self.running.add(channel_id)
+                with self.workers_lock:
+                    if self.worker_gen.get(channel_id) != gen:
+                        return
+                    self.running.add(channel_id)
                 try:
                     self._handle(channel_id, sender, text, msg_id, thread_root,
                                  is_dm, gen)
@@ -43350,15 +43541,16 @@ class MattermostDispatcher:
                            f"(`/tinycmdr status` for state.)")
                 with self.workers_lock:
                     self.active.pop(channel_id, None)
-                    # The run is written off, so it must stop counting as "busy": while
-                    # this stayed set, a later plain message was STEERED into a run that
-                    # was never going to read it, and a later /new queued behind a task
-                    # the watchdog had already abandoned it.
+                    # The run is written off, so it must stop counting as "busy" AND bump
+                    # worker_gen even when the queue is empty so the abandoned worker cannot
+                    # post a stale answer or overlap a later worker on the same channel.
                     self.running.discard(channel_id)
                     self.workers.discard(channel_id)
                     q = self.queues.get(channel_id)
                     if q is not None and not q.empty():
                         self._spawn_worker(channel_id, q)
+                    else:
+                        self.worker_gen[channel_id] = self.worker_gen.get(channel_id, 0) + 1
                 continue
             if warn_m and quiet > warn_m * 60 and not a.get("warned"):
                 a["warned"] = True
@@ -54042,6 +54234,7 @@ def _env_set(name, value):
         os.chmod(ENV_FILE, 0o600)
     except OSError:
         pass
+    os.environ[name] = value
     try:
         _refresh_secrets()
     except Exception:                                        # noqa: BLE001

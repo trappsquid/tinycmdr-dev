@@ -282,6 +282,44 @@ def main():
         relay["progress_done_cb"]("shell", {}, "out", 1.0)
         check(seen_relay and seen_relay[0][1] == "sub:t",
               "the child's completed tool calls reach the parent lane", seen_relay)
+
+        # Operator-only doors must not be handed to a sub-agent even under read/write tiers.
+        fb._SUB_CAPS["sub-schema-check"] = "read"
+        try:
+            sub_names = {s["function"]["name"]
+                         for s in fb.select_tool_schemas("sub-schema-check", disclose=False)}
+            check("ask_user" not in sub_names and "render_ui" not in sub_names
+                  and "send_file" not in sub_names,
+                  "sub-agent schemas exclude operator-only doors", sorted(sub_names))
+        finally:
+            fb._SUB_CAPS.pop("sub-schema-check", None)
+
+        # _run_delegate_one sizes its answer cap to the PARENT's window, not the child's.
+        _saved_env_cache = getattr(fb.AGENT, "_envelope_cache", None)
+        fb._PROMPT_ENV.window = 200000
+        fb._PROMPT_ENV.source = "server"
+        fb.AGENT._envelope_cache = {
+            "window": 200000, "source": "server", "at": fb.now_mono(),
+            "_thread": threading.get_ident(),
+        }
+        orig_run = fb.AGENT.run
+        def _fake_child_run(k, *a, **kw):
+            fb._PROMPT_ENV.window = 8192
+            fb._PROMPT_ENV.source = "server"
+            fb.AGENT._envelope_cache = {
+                "window": 8192, "source": "server", "at": fb.now_mono(),
+                "_thread": threading.get_ident(),
+            }
+            return "x" * 6000
+        fb.AGENT.run = _fake_child_run
+        try:
+            res = fb._run_delegate_one("work", "", "", 30, {"session_key": "p-win"}, "read")
+            check("x" * 5000 in res and "sub-agent answer trimmed" not in res,
+                  "sub-agent render cap uses parent window captured before child ran",
+                  len(res))
+        finally:
+            fb.AGENT.run = orig_run
+            fb.AGENT._envelope_cache = _saved_env_cache
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

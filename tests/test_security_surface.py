@@ -467,6 +467,48 @@ try:
         check("the handler's file is owner-only",
               stat.S_IMODE(hpath.stat().st_mode) == 0o600,
               oct(stat.S_IMODE(hpath.stat().st_mode)))
+
+    # Quoted unbalanced parens and nested substitutions must not blind is_blocked.
+    check("quoted '(' inside $(...) does not blind is_blocked",
+          fb.is_blocked('echo "$(echo "(" ; sudo wipefs -a /dev/sda)"') is not None)
+    check("nested $(echo $(...)) is scanned by is_blocked",
+          fb.is_blocked("echo $(echo $(sudo wipefs -a /dev/sda))") is not None)
+
+    # Multi-segment script invocations must scan every script, not stop at the first.
+    ok_sh = work / "ok_multi.sh"
+    bad_sh = work / "bad_multi.sh"
+    ok_sh.write_text("echo ok\n", encoding="utf-8")
+    bad_sh.write_text("sudo wipefs -a /dev/sda\n", encoding="utf-8")
+    ref_multi = fb._script_run_refusal(
+        f"bash {ok_sh} && bash {bad_sh}", "shell", {"session_key": "sec-multi"})
+    check("multi-segment script run scans past the first benign script",
+          bool(ref_multi) and "BLOCKED" in ref_multi, ref_multi)
+
+    # _SecretSet.replace keeps scrubbing atomic and _env_set updates os.environ + _SECRETS.
+    _tmp_env = fb.ENV_FILE
+    fb.ENV_FILE = work / ".env"
+    try:
+        fb._env_set("TINYCMDR_SUITE_TEMP_TOKEN", "topsecret-v124-tok")
+        check("_env_set puts the secret into os.environ and _SECRETS immediately",
+              fb.os.environ.get("TINYCMDR_SUITE_TEMP_TOKEN") == "topsecret-v124-tok"
+              and "topsecret-v124-tok" not in fb.scrub("leaked topsecret-v124-tok"))
+    finally:
+        fb.os.environ.pop("TINYCMDR_SUITE_TEMP_TOKEN", None)
+        fb.ENV_FILE = _tmp_env
+        fb._refresh_secrets()
+
+    # Stock patch.py must honor file_path_gate / file_write_gate from ctx.
+    import importlib.util as _ilu
+    _pspec = _ilu.spec_from_file_location("patch_sec_probe", BASE / "tools" / "patch.py")
+    _pmod = _ilu.module_from_spec(_pspec)
+    _pspec.loader.exec_module(_pmod)
+    _pctx = {"file_path_gate": lambda p, subj="tool": fb._file_path_gate(p, subj, {}),
+             "file_write_gate": lambda p, body, subj="tool": fb._file_write_gate(p, body, subj, {})}
+    _env_p = work / ".env"
+    _env_p.write_text("K=1\n", encoding="utf-8")
+    _pout = _pmod.run({"path": str(_env_p), "old_string": "K=1", "new_string": "K=2"}, _pctx)
+    check("tools/patch.py refuses editing .env under file_path_gate",
+          _pout.startswith("REFUSED"), _pout)
 finally:
     shutil.rmtree(work, ignore_errors=True)
 

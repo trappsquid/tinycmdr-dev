@@ -563,6 +563,29 @@ produces on a real box.
                              edits=[{"old_string": "two", "new_string": "TWO"}])
             check(out.startswith("ERROR") and "not both" in out,
                   "edits and old_string together are refused", out[:180])
+            out = edit_multi(path=str(multi), edits=[
+                {"old_string": "", "new_string": "X", "replace_all": True}])
+            check(out.startswith("ERROR") and "empty" in out,
+                  "empty old_string with replace_all is refused", out[:180])
+            out = edit_multi(path=str(multi), edits=[
+                {"old_string": "one", "new_string": "ONE"},
+                {"old_string": "ONE", "new_string": "one"}])
+            check(out.startswith("ERROR") and "byte-identical" in out,
+                  "net-noop cancelling batch edits are refused", out[:180])
+            fuzzy_f = workdir / "fuzzy_multi.txt"
+            fuzzy_f.write_text("  alpha\nmid\n    alpha\n", encoding="utf-8")
+            out = edit_multi(path=str(fuzzy_f), old_string="alpha", new_string="beta",
+                             replace_all=True)
+            check(out.startswith("OK") and fuzzy_f.read_text(encoding="utf-8").count("beta") == 2,
+                  "replace_all replaces all exact/fuzzy matches", out[:180])
+            split_sh = workdir / "split_gate.sh"
+            split_sh.write_text("# sudo wipefs -a /dev/sda\n", encoding="utf-8")
+            out = fb.tool_edit_file(
+                {"path": str(split_sh), "edits": [{"old_string": "# ", "new_string": ""}]},
+                dict(ctx))
+            check("BLOCKED" in out or "DECLINED" in out or "REFUSED" in out,
+                  "batch edit_file gates post-edit script content (uncomment blocked command)",
+                  out[:180])
 
             # ---- A-2026-10-08-99: a PowerShell 5.1 `>` redirect is UTF-16
             # Decoded as UTF-8 with errors="replace" it read as NUL-interleaved text and
