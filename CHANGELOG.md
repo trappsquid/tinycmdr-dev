@@ -5,6 +5,18 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.4] - 2026-12-07
+
+### Fixed
+- **Taint gate:** Quarantined shell and execute_code calls touching persistence or credentials without network egress no longer short-circuit past the taint gate, and quarantine now inherits across empty-artifact and delegated runs (tests/test_web_boundary.py).
+- **Secret scrubbing:** Secret-set refreshes now swap atomically under a lock and _env_set writes os.environ before refreshing so concurrent log scrubbing never drops masks or raises on mutation (tests/test_security_surface.py).
+- **Command and script guards:** Quoted parentheses and nested command substitutions are now parsed inside is_blocked, and multi-segment script runs now inspect every written script file rather than stopping at the first (tests/test_security_surface.py).
+- **Stock tools:** tools/patch.py now enforces core path and write gates, tools/toolsmith.py avoids template/snippet injection and scrubs probe env, and tools/process.py drains probe buffers across handoff, serializes retention under the table lock, and scrubs detached child env (tests/test_security_surface.py, tests/test_process_surface.py).
+- **Batch edit_file:** Multi-edit calls now gate the resulting file content instead of only new fragments, reject empty anchors and net-noop batches, replace all fuzzy matches under replace_all, and record written paths only after validation succeeds (tests/test_harness_surface.py).
+- **Sub-agent routing and caps:** Delegated batches and tool batches now resolve slots against the routed model endpoint, sub-agent answer caps snapshot the parent window before child execution, and sub-agent schemas exclude operator-only tools (tests/test_delegation.py).
+- **Streaming and concurrency:** Truncated tool calls retry through a harness user nudge instead of leaking into operator text continuation, bare Responses error events map cleanly, streaming HTTP errors close responses, _chat drops multiple optional fields across 400s without mutating failover messages, Mattermost stop wakes record the stopped outcome, stall abandonment bumps worker_gen on empty queues, MCP confirm prompts run outside the global lock, and override saves no longer clobber untouched maps (tests/test_stall.py).
+- **CI leak gate:** New-branch scans in CI now exclude the pushed remote ref so multi-commit branches are scanned across their full lineage after checkout (tests/test_leak_gate.py).
+
 ## [1.2.3] - 2026-12-07
 
 ### Added
