@@ -820,6 +820,41 @@ def _suite_test_jobs_race():
           "held=%s waited=%.2fs out=%s"
           % (held, waited, (kid.stdout.read() if kid.stdout else "")[:120]))
 
+    # promote_probe must flush chunks buffered while log_path was written, and
+    # spawn_detached must scrub TINYCMDR_* secrets by default.
+    _s = {"buf": bytearray(b"head-"), "lock": threading.Lock(), "sink": None,
+          "done": threading.Event(), "spool": ""}
+    _orig_write = Path.write_bytes
+    _injected = [False]
+    def _mid_write(self, data):
+        rc = _orig_write(self, data)
+        if not _injected[0] and self.name.startswith("proc-"):
+            _injected[0] = True
+            with _s["lock"]:
+                _s["buf"].extend(b"mid-window-tail")
+                _s["done"].set()
+        return rc
+    class _FakeProc:
+        pid = 999999
+    Path.write_bytes = _mid_write
+    try:
+        _lp, _sp = proc.promote_probe("b9999", _FakeProc(), _s, "probe")
+    finally:
+        Path.write_bytes = _orig_write
+    check("promote_probe drains bytes buffered during initial file write",
+          _lp.read_bytes() == b"head-mid-window-tail", repr(_lp.read_bytes()))
+    _saved_tok = os.environ.get("TINYCMDR_WEB_TOKEN")
+    os.environ["TINYCMDR_WEB_TOKEN"] = "detached-secret-xyz"
+    try:
+        _env = proc._scrubbed_env()
+        check("tools/process.py _scrubbed_env strips TINYCMDR_WEB_TOKEN",
+              "TINYCMDR_WEB_TOKEN" not in _env)
+    finally:
+        if _saved_tok is None:
+            os.environ.pop("TINYCMDR_WEB_TOKEN", None)
+        else:
+            os.environ["TINYCMDR_WEB_TOKEN"] = _saved_tok
+
     print()
     print("%d passed, %d failed" % (len(PASSES), len(FAILS)))
     return 1 if FAILS else 0

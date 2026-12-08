@@ -220,7 +220,28 @@ def _scan_objects(rev_args: list[str]) -> list[str]:
     return problems
 
 
-def scan_range(ranges: list[str], new_branches: list[str] | None = None) -> list[str]:
+def _new_branch_rev_args(rev: str, exclude_ref: str = "") -> list[str]:
+    """Rev-list arguments for a new branch: every commit not on any OTHER remote ref.
+
+    Locally in pre-push, `--not --remotes` works directly because origin/<branch> does
+    not exist yet. On a CI runner after `actions/checkout`, `refs/remotes/origin/<branch>`
+    already points at `rev`, so `--not --remotes` excludes the whole branch and scans zero
+    commits. Excluding only the remote refs other than `exclude_ref` grades the full
+    branch lineage in CI too.
+    """
+    if not exclude_ref:
+        return [rev, "--not", "--remotes"]
+    refs = [r.strip() for r in git("for-each-ref", "--format=%(refname)",
+                                   "refs/remotes/").stdout.splitlines()
+            if r.strip() and r.strip() != exclude_ref
+            and not r.strip().endswith("/HEAD")]
+    if not refs:
+        return [rev + "^!"]
+    return [rev, "--not", *refs]
+
+
+def scan_range(ranges: list[str], new_branches: list[str] | None = None,
+               exclude_ref: str = "") -> list[str]:
     """The gate over what a set of rev ranges ADDS: the tree, their blobs, their messages.
 
     One implementation for the callers that ask "is what I am about to publish clean?" -
@@ -240,7 +261,7 @@ def scan_range(ranges: list[str], new_branches: list[str] | None = None) -> list
     for rng in ranges:
         problems += _scan_objects([rng])
     for rev in (new_branches or []):
-        problems += _scan_objects([rev, "--not", "--remotes"])
+        problems += _scan_objects(_new_branch_rev_args(rev, exclude_ref=exclude_ref))
     return problems
 
 
@@ -278,11 +299,17 @@ def main() -> int:
             return 2
         where = lambda: scan_range(ranges)                            # noqa: E731
     elif mode == "--new-branch":
-        revs = [a for a in sys.argv[2:] if a.strip()]
+        exclude_ref = ""
+        revs = []
+        for a in sys.argv[2:]:
+            if a.startswith("--exclude-ref="):
+                exclude_ref = a.split("=", 1)[1].strip()
+            elif a.strip():
+                revs.append(a)
         if not revs:
             print("leak-gate --new-branch needs a revision; refusing to report clean")
             return 2
-        where = lambda: scan_range([], revs)                         # noqa: E731
+        where = lambda: scan_range([], revs, exclude_ref=exclude_ref)    # noqa: E731
     elif mode == "--file":
         files = [a for a in sys.argv[2:] if a.strip()]
         if not files:

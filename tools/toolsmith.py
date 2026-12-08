@@ -91,7 +91,7 @@ _TYPES = {"str": "string", "string": "string", "int": "integer", "bool": "boolea
           "array": "array", "object": "object"}
 _NAME_RX = re.compile(r"^[a-z][a-z0-9_]*$")
 
-_NATIVE_TEMPLATE = '''"""{description}
+_NATIVE_TEMPLATE = '''"""{doc_description}
 
 Written by toolsmith. The four names below are the whole contract: NAME is the
 FILE name, SCHEMA is a JSON object, run(args, ctx) returns text (an exception
@@ -153,17 +153,34 @@ _BODY_STUB = '''    raise SystemExit(
 _CHECK_SNIPPET = '''import importlib.util, json, sys
 from pathlib import Path
 
-app = Path(r"{app}")
+app = Path(sys.argv[1])
+target = Path(sys.argv[2])
 spec = importlib.util.spec_from_file_location("toolsmith_probe", app)
 m = importlib.util.module_from_spec(spec)
 sys.modules["toolsmith_probe"] = m
 spec.loader.exec_module(m)
 try:
-    defs = m.load_tool_defs(Path(r"{target}"))
+    defs = m.load_tool_defs(target)
     print("OK " + json.dumps([str(d[0]) for d in defs]))
 except Exception as exc:
     print("REFUSED " + str(exc))
 '''
+
+_ENV_SECRET_WORDS = ("TOKEN", "API_KEY", "SECRET", "PASSWORD",
+                     "CREDENTIAL", "PASSWD")
+
+
+def _scrubbed_env(ctx=None):
+    make_env = (ctx or {}).get("child_env")
+    if callable(make_env):
+        base = dict(make_env())
+    else:
+        base = {k: v for k, v in os.environ.items()
+                if not str(k).upper().startswith("TINYCMDR_COHORT_")
+                and not (str(k).upper().startswith("TINYCMDR_")
+                         and any(w in str(k).upper() for w in _ENV_SECRET_WORDS))}
+    base["TINYCMDR_NO_MATERIALIZE"] = "1"
+    return base
 
 
 def _tools_dir(args):
@@ -246,11 +263,10 @@ def _load_check(target, ctx):
     app = _app_path()
     if app is None:
         return "check unavailable: no build beside tools/ (call it in the install folder)"
-    snippet = _CHECK_SNIPPET.format(app=str(app), target=str(target))
     fd, tmp = tempfile.mkstemp(suffix=".py", prefix="toolsmith-check-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-            f.write(snippet)
+            f.write(_CHECK_SNIPPET)
         # An argv LIST, never a shell string: a quoted interpreter path with spaces is
         # mangled by the platform's parser (measured on Windows: PowerShell answered
         # "Unexpected token 'C:\Users\...'" and the check reported no verdict at all).
@@ -258,9 +274,10 @@ def _load_check(target, ctx):
         # (soul.md, theme.toml from their shipped seeds) into the tree beside it - right
         # for a real start, and exactly the dirt a check against a fresh checkout must
         # not create (A-2026-10-11-05); the guard the suites use rides in explicitly.
-        proc = subprocess.run([sys.executable, tmp], capture_output=True, text=True,
+        proc = subprocess.run([sys.executable, tmp, str(app), str(target)],
+                              capture_output=True, text=True,
                               timeout=120,
-                              env={**os.environ, "TINYCMDR_NO_MATERIALIZE": "1"},
+                              env=_scrubbed_env(ctx),
                               **_hidden())
         out = (proc.stdout or "") + (proc.stderr or "")
     except Exception as exc:
@@ -376,10 +393,12 @@ def run(args, ctx):
             # pprint, not json: this is a PYTHON file, and a JSON `true` in a dict literal
             # is a NameError at import (the tool's own `check` caught exactly that on the
             # first scaffold it wrote).
+            desc_str = str(args.get("description") or "TODO: one line, what this does")
+            doc_desc = desc_str.replace("\\", "\\\\").replace('"""', r'\"\"\"')
             text = _NATIVE_TEMPLATE.format(
                 name=name,
-                description=repr(str(args.get("description")
-                                     or "TODO: one line, what this does")),
+                doc_description=doc_desc,
+                description=repr(desc_str),
                 schema=pprint.pformat(_schema_for(args), indent=4, sort_dicts=False),
                 mutates=repr(bool(args.get("mutates"))),
                 body=_BODY_STUB.format(name=name))
@@ -394,6 +413,13 @@ def run(args, ctx):
                 return ("ERROR: wrap needs command= - the argv list that runs the script, "
                         "e.g. [\"bash\", \"greet.sh\"]. It runs with tools/ as the working "
                         "directory.")
+            guard = (ctx or {}).get("shell_guard")
+            if callable(guard):
+                cmd_text = (" ".join(str(a) for a in command)
+                            if isinstance(command, (list, tuple)) else str(command))
+                refusal = guard(cmd_text)
+                if refusal:
+                    return refusal
             manifest = dict(_MANIFEST_TEMPLATE)
             manifest.update({"name": name,
                              "description": str(args.get("description")
@@ -402,6 +428,11 @@ def run(args, ctx):
                              "command": command,
                              "mutates": bool(args.get("mutates"))})
             text = json.dumps(manifest, indent=2) + "\n"
+        write_gate = (ctx or {}).get("file_write_gate")
+        if callable(write_gate):
+            refusal = write_gate(path, text, "toolsmith")
+            if refusal:
+                return refusal
         err = _write(path, text, args)
         if err:
             return err

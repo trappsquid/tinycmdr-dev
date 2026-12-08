@@ -94,6 +94,11 @@ def run(args, ctx):
     replace_all = bool(args.get("replace_all"))
     if old == new:
         return "ERROR: old_string and new_string are identical"
+    pre_gate = (ctx or {}).get("file_path_gate")
+    if callable(pre_gate):
+        refusal = pre_gate(path, "patch")
+        if refusal:
+            return refusal
     if not path.is_file():
         return f"ERROR: {path} does not exist"
     try:
@@ -142,7 +147,7 @@ def run(args, ctx):
                 # `after[b-1]` carries the \r of a CRLF that ended the match: it belongs
                 # to the replaced text, not to the line after it.
                 out = _splice(out, start[a], after[b - 1], replacement)
-            return _finish(path, raw, text, out, strategy, len(spans), enc)
+            return _finish(path, raw, text, out, strategy, len(spans), enc, ctx)
 
     lines = lf.split("\n")
     starts = [0]
@@ -166,15 +171,20 @@ def run(args, ctx):
                 if end < len(lf) and text[tail - 1:tail] == "\r":
                     tail -= 1
                 out = _splice(out, start[starts[a]], tail, replacement)
-            return _finish(path, raw, text, out, strategy, len(hits), enc)
+            return _finish(path, raw, text, out, strategy, len(hits), enc, ctx)
     return ("ERROR: old_string not found in any of the four match modes "
             "(exact, case, whitespace, blank lines). Read the section with "
             "read_file and copy a shorter unique anchor.")
 
 
-def _finish(path, raw, before, out, strategy, count, enc="utf-8"):
+def _finish(path, raw, before, out, strategy, count, enc="utf-8", ctx=None):
     if out == before:
         return "OK: nothing changed"
+    write_gate = (ctx or {}).get("file_write_gate")
+    if callable(write_gate):
+        refusal = write_gate(path, out, "patch")
+        if refusal:
+            return refusal
     try:
         data = out.encode(enc)
     except UnicodeEncodeError as e:

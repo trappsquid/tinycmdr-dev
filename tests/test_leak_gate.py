@@ -339,6 +339,43 @@ def main():
               done.returncode == 2 and "not a git work tree" in done.stdout
               and "leak-gate --tree: clean" not in done.stdout,
               "%s: %s" % (done.returncode, done.stdout.strip()[:200]))
+
+    # CI after actions/checkout already has refs/remotes/origin/<branch> == HEAD:
+    # --exclude-ref must still catch a secret added in commit 1 and removed in commit 2.
+    with tempfile.TemporaryDirectory(prefix="tinycmdr-leak-ci-") as tmp:
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        def _g(*a):
+            subprocess.run(["git", "-C", str(repo), *a], check=True,
+                           capture_output=True, text=True)
+        _g("init", "-b", "main")
+        _g("config", "user.email", "t@example.invalid")
+        _g("config", "user.name", "Test")
+        (repo / "maintenance").mkdir()
+        shutil.copy2(GATE, repo / "maintenance" / "leak-gate.py")
+        (repo / "a.txt").write_text("clean\n", encoding="utf-8")
+        _g("add", ".")
+        _g("commit", "-m", "base")
+        _g("update-ref", "refs/remotes/origin/main", "HEAD")
+        _g("checkout", "-b", "topic")
+        (repo / "a.txt").write_text("leaked CANARY_TOKEN_VALUE_12345\n", encoding="utf-8")
+        _g("add", "a.txt")
+        _g("commit", "-m", "add secret")
+        (repo / "a.txt").write_text("clean again\n", encoding="utf-8")
+        _g("add", "a.txt")
+        _g("commit", "-m", "remove secret")
+        _g("update-ref", "refs/remotes/origin/topic", "HEAD")
+        c_rules = Path(tmp) / "rules.py"
+        c_rules.write_text('PUBLIC_RULES = ()\nPUBLIC_FORBIDDEN = (r"CANARY_TOKEN_VALUE_12345",)\n',
+                           encoding="utf-8")
+        done = subprocess.run(
+            [sys.executable, str(repo / "maintenance" / "leak-gate.py"),
+             "--new-branch", "HEAD", "--exclude-ref=refs/remotes/origin/topic"],
+            capture_output=True, text=True,
+            env={**os.environ, "TINYCMDR_LEAK_RULES": str(c_rules)})
+        check("--new-branch with --exclude-ref catches earlier commit on fetched branch",
+              done.returncode == 1 and "CANARY_TOKEN_VALUE_12345" in done.stdout,
+              "%s: %s" % (done.returncode, (done.stdout + done.stderr).strip()[:200]))
     if FAILS:
         print("\n%d check(s) failed: %s" % (len(FAILS), ", ".join(FAILS)))
         return 1

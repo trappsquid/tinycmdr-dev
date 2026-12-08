@@ -307,7 +307,25 @@ def _drop_reserved(jid):
             _save(jobs)
 
 
-def spawn_detached(jid, argv, shell):
+_ENV_SECRET_WORDS = ("TOKEN", "API_KEY", "SECRET", "PASSWORD",
+                     "CREDENTIAL", "PASSWD")
+
+
+def _scrubbed_env():
+    """This process's environment minus the harness's own secrets."""
+    out = {}
+    for key, value in os.environ.items():
+        upper = str(key).upper()
+        if upper.startswith("TINYCMDR_COHORT_"):
+            continue
+        if upper.startswith("TINYCMDR_") and any(
+                w in upper for w in _ENV_SECRET_WORDS):
+            continue
+        out[key] = value
+    return out
+
+
+def spawn_detached(jid, argv, shell, env=None):
     """Start a wrapped job WITHOUT touching the table. Returns (proc, log_path, spool).
 
     The shell tool's auto-background probes a command with this: a command that finishes
@@ -323,13 +341,14 @@ def spawn_detached(jid, argv, shell):
         _owner_only(spool)
     except OSError:
         pass
+    child_env = _scrubbed_env() if env is None else env
     with open(log_path, "wb") as fout:
         _owner_only(log_path)
         proc = subprocess.Popen(
             [sys.executable, "-c", _WRAPPER, json.dumps(argv),
              "1" if shell else "0", str(spool), _HIDE_CHILD],
             stdout=fout, stderr=fout, stdin=subprocess.DEVNULL,
-            cwd=str(BASE), **_hidden())
+            cwd=str(BASE), env=child_env, **_hidden())
     return proc, log_path, spool
 
 
@@ -395,11 +414,12 @@ def spawn_probe(argv, shell, env=None):
         state["spool"] = str(spool)
     except OSError:
         state["spool"] = ""
+    child_env = _scrubbed_env() if env is None else env
     proc = subprocess.Popen(
         [sys.executable, "-c", _WRAPPER, json.dumps(argv), "1" if shell else "0",
          state["spool"] or "", _HIDE_CHILD],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL, cwd=str(BASE), env=env, **_hidden())
+        stdin=subprocess.DEVNULL, cwd=str(BASE), env=child_env, **_hidden())
 
     def drain():
         sink = None
@@ -452,6 +472,11 @@ def promote_probe(jid, proc, state, cmd_text):
     _owner_only(log_path)
     fh = open(log_path, "ab", buffering=0)
     with state["lock"]:
+        if state["buf"]:
+            # Drain any chunks the reader appended while log_path was being written
+            # above, before handing fh over (or closing it if EOF already landed).
+            fh.write(bytes(state["buf"]))
+            state["buf"].clear()
         if state["done"].is_set():
             # The reader already hit EOF: no thread is left to close this handle.
             fh.close()
@@ -484,20 +509,20 @@ _RETENTION_DONE = False   # once per process: the prune is not repeated on every
 def _load():
     """The table, under the same lock the writers take (re-entrant, so a caller already
     inside a read-modify-write does not re-take the file lock)."""
+    global _RETENTION_DONE
     with _table_lock():
         try:
             jobs = json.loads(JOBS_FILE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-    global _RETENTION_DONE
-    if not _RETENTION_DONE:
-        _RETENTION_DONE = True
-        try:
-            if _retention(jobs):
-                _save(jobs)
-        except Exception:                                    # noqa: BLE001
-            pass          # retention is housekeeping; it never breaks a tool call
-    return jobs
+        if not _RETENTION_DONE:
+            _RETENTION_DONE = True
+            try:
+                if _retention(jobs):
+                    _save(jobs)
+            except Exception:                                    # noqa: BLE001
+                pass          # retention is housekeeping; it never breaks a tool call
+        return jobs
 
 
 _SAVE_LOCK = threading.Lock()      # one writer at a time; see _save
@@ -793,8 +818,10 @@ def run(args, ctx):
             argv = cmd
             shell = False
         jid = next_jid()               # allocated AND saved under the table lock
+        make_env = (ctx or {}).get("child_env")
+        child_env = make_env() if callable(make_env) else _scrubbed_env()
         try:
-            proc, log_path, spool = spawn_detached(jid, argv, shell)
+            proc, log_path, spool = spawn_detached(jid, argv, shell, env=child_env)
         except OSError as e:
             _drop_reserved(jid)
             return f"ERROR: could not start: {e}"
