@@ -719,6 +719,7 @@ def _suite_test_jobs_race():
     proc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(proc)
     work = Path(_tempfile.mkdtemp(prefix="fbproc-race-"))
+    proc.BASE = work
     proc.JOBS_FILE = work / "logs" / "process-jobs.json"
     # The lock file is derived at import, so the redirect must carry it too - otherwise
     # this member locks the checkout's own logs/ while the checks below stage a child
