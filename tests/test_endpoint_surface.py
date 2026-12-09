@@ -355,8 +355,9 @@ What this suite guards, in order of what would hurt most:
             fb.CONFIG["llm"]["base_url"] = "https://api.example.com/v1"
             fb.AGENT._envelope_cache = None
             _penv3 = fb.AGENT._envelope("unknown-sess")
-            check("an unknown host still assumes, and says so",
-                  _penv3["source"] == "assumed" and _penv3["budget"] == 8000, _penv3)
+            check("an unknown off-LAN host assumes the cloud floor, and says so",
+                  _penv3["source"] == "assumed" and _penv3["window"] == 131072
+                  and _penv3["reply"] == 16384, _penv3)
             fb.CONFIG["llm"]["max_context_tokens"] = 20000
             fb.CONFIG["llm"]["base_url"] = "https://api.deepseek.com/v1"
             fb.AGENT._envelope_cache = None
@@ -787,6 +788,127 @@ if a host names it in a 400, and never goes to a local endpoint.
                     fb.CONFIG["llm"].pop("prompt_cache_key", None)
                 else:
                     fb.CONFIG["llm"]["prompt_cache_key"] = saved
+
+            # --- cloud active-loop reasoning echo, thinking modes, vision & decode tok/s ---
+            (work / "assets").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(BASE / "assets" / "model-profiles.json",
+                         work / "assets" / "model-profiles.json")
+            fb._MODEL_PROFILES_CACHE = None
+            ds_url = "https://api.deepseek.com/v1"
+            fb._apply_profile(fb.model_profile_row("deepseek"), ds_url)
+            check("deepseek profile keeps complete_message False (prior turns drop reasoning)",
+                  fb._replay_completed_ok(ds_url) is False)
+            wire_ds = fb._messages_for_wire(loop, ds_url)
+            check("remote active tool loop keeps reasoning_content on EVERY step of the turn",
+                  wire_ds[1].get("reasoning_content") == "R1"
+                  and wire_ds[3].get("reasoning_content") == "R2", wire_ds)
+            done_turns = [{"role": "user", "content": "q1"},
+                          {"role": "assistant", "content": "a1", "reasoning_content": "old_r"},
+                          {"role": "user", "content": "q2"}]
+            wire_done = fb._messages_for_wire(done_turns, ds_url)
+            check("...and drops reasoning_content from completed prior turns when complete_message is False",
+                  "reasoning_content" not in wire_done[1], wire_done)
+
+            qwen_url = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+            fb._apply_profile(fb.model_profile_row("qwen"), qwen_url)
+            _saved_r_lvl = fb.CONFIG["llm"].get("reasoning")
+            fb.CONFIG["llm"]["reasoning"] = "high"
+            try:
+                q_payload = {}
+                fb.apply_reasoning(q_payload, qwen_url, "whatever")
+                check("DashScope / qwen profile emits top-level enable_thinking",
+                      q_payload.get("enable_thinking") is True, q_payload)
+                check("DashScope preset window resolves to 131072",
+                      fb._preset_window(qwen_url)[0] == 131072, fb._preset_window(qwen_url))
+
+                glm_url = "https://api.z.ai/api/paas/v4"
+                fb._apply_profile(fb.model_profile_row("glm"), glm_url)
+                g_payload = {}
+                fb.apply_reasoning(g_payload, glm_url, "whatever")
+                fb._apply_reasoning_flags(g_payload, glm_url)
+                check("Z.AI / glm profile emits thinking enabled with clear_thinking False",
+                      g_payload.get("thinking") == {"type": "enabled"}
+                      and g_payload.get("clear_thinking") is False, g_payload)
+            finally:
+                fb.CONFIG["llm"]["reasoning"] = _saved_r_lvl or "auto"
+
+            # Off-LAN _detect_window and _probe_image_input never probe /props, /api/ps, /get_server_info, /health.
+            _off_asked = []
+            _saved_rq_get = fb.requests.get
+            try:
+                def _spy_off_get(u, **kw):
+                    _off_asked.append(u)
+                    raise fb.requests.exceptions.ConnectionError("stub")
+                fb.requests.get = _spy_off_get
+                fb._detect_window("https://unknown-cloud.example.com/v1", {})
+                fb._probe_image_input("https://unknown-cloud.example.com/v1")
+            finally:
+                fb.requests.get = _saved_rq_get
+            check("off-LAN window and vision probes never touch /props, /api/ps, /get_server_info, or /health",
+                  all(not any(p in u for p in ("/props", "/api/ps", "/get_server_info", "/health"))
+                      for u in _off_asked), _off_asked)
+            check("image_switch is optimistic for unknown off-LAN endpoints in auto mode",
+                  fb.image_switch("https://fresh-cloud.example.com/v1") == (True, ""))
+
+            # 400 max_tokens cap auto-learning + 400 image_url fallback + post-TTFT decode rate.
+            _cap_url = "https://cap-learn.example.com/v1"
+            _posted_bodies = []
+            _saved_pw = fb._post_watchdog
+            _saved_dw = fb._detect_window
+            _saved_base = fb.CONFIG["llm"].get("base_url")
+            _saved_llm_url = fb.AGENT.llm_url
+            _saved_stream = fb.CONFIG["llm"].get("stream")
+            try:
+                class _StubResp:
+                    def __init__(self, code, body):
+                        self.status_code = code
+                        self._body = body
+                        self.text = json.dumps(body)
+                        self.headers = {}
+                    def json(self):
+                        return self._body
+                    def raise_for_status(self):
+                        if self.status_code >= 400:
+                            raise fb.requests.HTTPError(f"HTTP {self.status_code}", response=self)
+
+                def _fake_pw(url, headers, payload, timeout, grace, cancel_event=None, stream=False):
+                    _posted_bodies.append(json.loads(json.dumps(payload)))
+                    if payload.get("max_tokens", 0) > 8192:
+                        return _StubResp(400, {"error": {
+                            "message": "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]"}})
+                    for m in payload.get("messages") or []:
+                        c = m.get("content")
+                        if isinstance(c, list) and any(p.get("type") == "image_url" for p in c if isinstance(p, dict)):
+                            return _StubResp(400, {"error": {
+                                "message": "Invalid content type image_url: model does not support vision"}})
+                    return _StubResp(200, {
+                        "choices": [{"message": {"role": "assistant", "content": "ok"},
+                                     "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 10}})
+
+                fb._post_watchdog = _fake_pw
+                fb._detect_window = lambda *a, **k: 131072
+                fb.CONFIG["llm"]["base_url"] = _cap_url
+                fb.AGENT.llm_url = _cap_url + "/chat/completions"
+                fb.CONFIG["llm"]["stream"] = False
+                fb.AGENT._window_cache, fb.AGENT._envelope_cache = {}, None
+                _ans = fb.AGENT._chat(
+                    [{"role": "user", "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}],
+                    use_tools=False, max_tokens=16384)
+                check("_chat learns 8192 max_output_tokens cap and falls back from image_url 400",
+                      _ans.get("content") == "ok"
+                      and fb._endpoint_facts(_cap_url).get("max_output_tokens") == 8192
+                      and (fb._remembered_vision(_cap_url) or (None,))[0] is False,
+                      (_ans, fb._endpoint_facts(_cap_url)))
+            finally:
+                fb._post_watchdog = _saved_pw
+                fb._detect_window = _saved_dw
+                fb.CONFIG["llm"]["base_url"] = _saved_base
+                fb.AGENT.llm_url = _saved_llm_url
+                fb.CONFIG["llm"]["stream"] = _saved_stream
+                fb.AGENT._window_cache, fb.AGENT._envelope_cache = {}, None
 
             if FAILS:
                 print("\n%d FAILED: %s" % (len(FAILS), "; ".join(FAILS)))

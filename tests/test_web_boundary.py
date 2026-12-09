@@ -428,6 +428,96 @@ check("a cleared session loses its ledger", not fb._web_ledger_path("ing").exist
 check(".web.json is a session sidecar, not a conversation",
       ".web.json" in fb._SESSION_SIDECAR_SUFFIXES)
 
+# ------------------------------------------------------------------ overlay/VPN, per-run reset, DNS pin
+check("Tailscale MagicDNS suffix is treated as private",
+      fb._url_may_be_private("http://peer.tailnet-abc.ts.net:8080/api"))
+check("WireGuard overlay suffix is treated as private",
+      fb._url_may_be_private("http://node1.wg:8790/status"))
+check("single-label peer hostname is treated as private for taint gating",
+      fb._url_may_be_private("http://wg-peer:8790/hooks"))
+_saved_cidrs = list(fb.CONFIG.get("web", {}).get("private_cidrs") or [])
+try:
+    fb.CONFIG.setdefault("web", {})["private_cidrs"] = ["198.18.0.0/15"]
+    check("web.private_cidrs extends private address classification",
+          fb._addr_is_local("198.18.1.5") and fb._url_may_be_private("http://198.18.1.5/"))
+finally:
+    fb.CONFIG.setdefault("web", {})["private_cidrs"] = _saved_cidrs
+
+_v6_hosts = fb._web_private_hosts(
+    "curl http://[fd12:3456:789a::1]:8080/x && ping fd12:3456:789a::2 && ssh node.ts.net")
+check("bare IPv6 ULA literals and overlay hosts are extracted for taint confirmation",
+      "fd12:3456:789a::1" in _v6_hosts and "fd12:3456:789a::2" in _v6_hosts
+      and "node.ts.net" in _v6_hosts, _v6_hosts)
+check("a Python env shebang does not trip the credential command matcher",
+      not fb._WEB_CREDENTIAL_RX.search("#!/usr/bin/env python3\nprint('hello')\n"))
+check("a standalone env dump still trips the credential command matcher",
+      bool(fb._WEB_CREDENTIAL_RX.search("env | sort")))
+
+# Per-run quarantine reset preserves 24h artifacts while lifting blanket quarantine on the next run.
+_run_ctx = {"session_key": "per-run-reset", "confirm_cb": lambda *a, **kw: False}
+fb._web_ingest("visit https://safe.example/doc and http://10.20.30.40:8080/hook",
+               "https://safe.example/doc", "web", _run_ctx, remote=True)
+check("run is quarantined right after untrusted web ingest",
+      fb._web_load("per-run-reset").get("quarantined") is True)
+fb._web_reset_run_quarantine("per-run-reset")
+_after_new_run = fb._web_load("per-run-reset")
+check("_web_reset_run_quarantine clears blanket quarantine for the next operator turn",
+      _after_new_run.get("quarantined") is False)
+check("...while keeping extracted untrusted artifacts guarded inside their 24h TTL",
+      any("10.20.30.40" in str(it.get("v")) for it in (_after_new_run.get("items") or [])))
+fb._web_clear("per-run-reset")
+
+# DNS rebinding protection in _fetch_page_raw: public hostname resolving to loopback is blocked,
+# and an approved/public resolution is resolved once and pinned at connect time.
+import http.server
+import socketserver
+
+class _PinHandler(http.server.BaseHTTPRequestHandler):
+    seen_hosts = []
+    def do_GET(self):
+        _PinHandler.seen_hosts.append(self.headers.get("Host", ""))
+        body = b"<html><body>pinned response ok</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+
+_pin_srv = socketserver.TCPServer(("127.0.0.1", 0), _PinHandler)
+threading.Thread(target=_pin_srv.serve_forever, daemon=True).start()
+_pin_port = _pin_srv.server_address[1]
+_orig_res = fb._resolve_fetch_ips
+try:
+    _res_calls = []
+    def _rebind_attempt(host, port):
+        _res_calls.append((host, port))
+        return ["127.0.0.1"]
+    fb._resolve_fetch_ips = _rebind_attempt
+    _blk_txt, _blk_err = fb._fetch_page_raw(
+        f"http://rebind.public.example:{_pin_port}/secret", 4000,
+        {"session_key": "dns-pin", "confirm_cb": lambda *a, **kw: False})
+    check("DNS rebinding from a public hostname to 127.0.0.1 is blocked before connect",
+          _blk_err and "BLOCKED" in _blk_txt and not _PinHandler.seen_hosts,
+          (_blk_txt, _PinHandler.seen_hosts))
+
+    # Once approved, DNS is resolved ONCE and the TCP connection uses the pinned IP
+    # while preserving the original Host header.
+    _res_calls.clear()
+    fb.confirm_allow("always", subject="lan:rebind.public.example")
+    _ok_txt, _ok_err = fb._fetch_page_raw(
+        f"http://rebind.public.example:{_pin_port}/ok", 4000,
+        {"session_key": "dns-pin"})
+    check("pinned fetch resolves DNS once, connects to the pinned IP, and preserves Host",
+          not _ok_err and "pinned response ok" in _ok_txt and len(_res_calls) == 1
+          and _PinHandler.seen_hosts == [f"rebind.public.example:{_pin_port}"],
+          (_ok_err, _ok_txt, _res_calls, _PinHandler.seen_hosts))
+finally:
+    fb._resolve_fetch_ips = _orig_res
+    fb.confirm_allow("clear")
+    _pin_srv.shutdown()
+
 print()
 if FAILURES:
     for what, detail in FAILURES:

@@ -175,8 +175,21 @@ def _scrubbed_env(ctx=None):
     if callable(make_env):
         base = dict(make_env())
     else:
+        dotenv_keys = {"SUDO_PASSWORD"}
+        here = Path(__file__).resolve().parent.parent / ".env"
+        try:
+            if here.is_file():
+                for ln in here.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                    ln = ln.strip()
+                    if ln and not ln.startswith("#") and "=" in ln:
+                        k = ln.split("=", 1)[0].strip()
+                        if k:
+                            dotenv_keys.add(k.upper())
+        except OSError:
+            pass
         base = {k: v for k, v in os.environ.items()
-                if not str(k).upper().startswith("TINYCMDR_COHORT_")
+                if str(k).upper() not in dotenv_keys
+                and not str(k).upper().startswith("TINYCMDR_COHORT_")
                 and not (str(k).upper().startswith("TINYCMDR_")
                          and any(w in str(k).upper() for w in _ENV_SECRET_WORDS))}
     base["TINYCMDR_NO_MATERIALIZE"] = "1"

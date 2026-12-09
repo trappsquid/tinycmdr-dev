@@ -53,12 +53,54 @@ import functools
 import time
 import traceback
 import urllib.parse
+import weakref
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote as _url_quote, quote_plus as _url_quote_plus
 
 import requests
+import urllib3.util.connection as _urllib3_conn
+
+_ORIG_REQUESTS_MODULE = requests
+_ORIG_REQUESTS_POST = requests.post
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_URLLIB3_CREATE_CONNECTION = _urllib3_conn.create_connection
+_DNS_PIN_LOCAL = threading.local()
+_HTTP_POOL_LOCAL = threading.local()
+
+
+def _pinned_create_connection(address, *args, **kwargs):
+    """Connect to the IP already validated for this hop, closing the DNS-rebinding window."""
+    pins = getattr(_DNS_PIN_LOCAL, "pins", None)
+    if pins and isinstance(address, tuple) and len(address) == 2:
+        host_key = str(address[0] or "").strip("[]").lower()
+        ips = pins.get(host_key)
+        if ips:
+            last_err = None
+            for ip in ips:
+                try:
+                    return _ORIG_URLLIB3_CREATE_CONNECTION((ip, address[1]), *args, **kwargs)
+                except OSError as exc:
+                    last_err = exc
+            if last_err is not None:
+                raise last_err
+    return _ORIG_URLLIB3_CREATE_CONNECTION(address, *args, **kwargs)
+
+
+_urllib3_conn.create_connection = _pinned_create_connection
+
+
+def _http_pool_session():
+    """One keep-alive Session per thread so multi-step runs reuse TCP and TLS sockets."""
+    sess = getattr(_HTTP_POOL_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        _HTTP_POOL_LOCAL.session = sess
+    return sess
 
 # A Windows console still defaults to a legacy code page (cp437/cp1252), and this
 # file prints em dashes and warning glyphs. Consequences, both seen on a fresh host:
@@ -491,6 +533,7 @@ DEFAULT_CONFIG = {
         # for runs that arrived over /a2a while this box's own page keeps all of
         # them. A cohort that a hub only ever asks questions should hold this.
         "a2a_policy": "full",
+        "private_cidrs": [],
     },
     "search": {
         # PROVIDERS, in order: the first that answers wins. `kind` picks the adapter,
@@ -708,7 +751,8 @@ DEFAULT_CONFIG = {
         # now: nothing reads it back and no prompt or history derives from it. Arguments
         # are scrubbed and digested, never stored raw, so a .env read cannot land in the
         # file. Off unless a host turns it on in its own config.json.
-        "event_log": True,
+        "event_log": False,
+        "expose_env": [],
         # plan_from_request: when a request lists its own steps ("1. ... 2. ..."), the
         # harness parses them into the plan. Measured necessity: the model was offered the
         # plan tool in 16 graded runs and called it zero times.
@@ -1165,6 +1209,9 @@ def secret_check(name, value):
     return text, note
 
 
+_DOTENV_KEYS = set()
+
+
 def _load_env_file():
     """Read BASE_DIR/.env into os.environ (real env wins).
 
@@ -1202,6 +1249,7 @@ def _load_env_file():
                 v = v.strip('"').strip("'")
             if not k:
                 continue
+            _DOTENV_KEYS.add(k)
             if k not in os.environ:
                 os.environ[k] = v
             elif k in _SECRET_SHAPES or _SECRET_NAME_RX.search(k):
@@ -1398,14 +1446,14 @@ _KNOWN_CONFIG_KEYS = {
     "llm": frozenset({
         "allow_cloud_fallback", "api_key", "base_url",
         "cloud_slots", "context_window", "fallbacks", "final_max_tokens",
-        "llama_extensions", "max_call_seconds", "max_context_tokens",
+        "llama_extensions", "local", "max_call_seconds", "max_context_tokens",
         "max_tokens", "max_tokens_ceiling", "max_turns",
         "model", "no_think", "profiles",
         "prompt_cache_key", "reasoning", "reasoning_flags",
         "reasoning_mode", "reasoning_wire", "replay_reasoning",
         "replay_reasoning_max_chars", "request_grace", "request_timeout",
         "retry_after_max", "retry_base_ms", "retry_jitter_pct",
-        "retry_max_ms", "same_endpoint_retries", "sse_ping_interval",
+        "retry_max_ms", "same_endpoint_retries", "slots", "sse_ping_interval",
         "stream", "stream_idle_seconds", "think_fence",
         "thinking_budgets", "window_presets", "window_profiles",
     }),
@@ -1419,7 +1467,7 @@ _KNOWN_CONFIG_KEYS = {
     }),
     "web": frozenset({
         "a2a_policy", "enabled", "host",
-        "port", "token",
+        "port", "private_cidrs", "token",
     }),
     "search": frozenset({
         "allow_cloud_egress", "max_results", "providers",
@@ -1443,7 +1491,7 @@ _KNOWN_CONFIG_KEYS = {
         "context_files", "context_files_max_chars", "core_tools",
         "debug_dump_dir", "digest_enabled", "digest_lines",
         "digest_min_chars", "disclosure_max", "done_gate",
-        "endpoint_tools", "event_log", "fetch_max_chars",
+        "endpoint_tools", "event_log", "expose_env", "fetch_max_chars",
         "field_notes_enabled", "field_notes_file", "field_notes_max",
         "history_exchanges", "idle_turn_nudge", "idle_turn_stop",
         "jobs_push_window_minutes", "loop_dedupe_after", "loop_stop_repeats",
@@ -1858,8 +1906,16 @@ def _models_image_input(base_url, timeout=5):
                 break
     if pick is None and len(rows) == 1:
         pick = rows[0]               # a one-model server has no ambiguity to resolve
+    if isinstance(pick, dict):
+        caps = pick.get("capabilities")
+        if isinstance(caps, dict) and isinstance(caps.get("vision"), bool):
+            return caps["vision"]
+        if isinstance(pick.get("supports_vision"), bool):
+            return pick["supports_vision"]
     arch = pick.get("architecture") if isinstance(pick, dict) else None
-    mods = arch.get("input_modalities") if isinstance(arch, dict) else None
+    mods = (arch.get("input_modalities") if isinstance(arch, dict) else None)
+    if not isinstance(mods, list) and isinstance(pick, dict):
+        mods = pick.get("input_modalities") or pick.get("modalities")
     if not isinstance(mods, list):
         return None
     return any(str(m).strip().lower() in ("image", "images", "vision") for m in mods)
@@ -1946,10 +2002,13 @@ def _probe_image_input(base):
     """
     state, source = None, ""
     why = "the endpoint does not declare image input"
-    try:
-        props = _llama_props(base)
-    except Exception:                            # noqa: BLE001 - a probe must not break a run
-        props = None
+    is_local = _is_local_url(base)
+    props = None
+    if is_local:
+        try:
+            props = _llama_props(base)
+        except Exception:                        # noqa: BLE001 - a probe must not break a run
+            props = None
     if isinstance(props, dict):
         mods = props.get("modalities")
         if isinstance(mods, dict) and "vision" in mods:
@@ -1958,7 +2017,7 @@ def _probe_image_input(base):
             why = "" if state else "the endpoint's /props reports modalities.vision=false"
         elif props.get("media_marker"):
             state, source = True, "/props media_marker"
-    if state is None:
+    if state is None and is_local:
         said = _health_image_input(base)
         if said is not None:
             state = said
@@ -2060,8 +2119,10 @@ def image_switch(url=None):
         return True, ""
     if state is False:
         return False, why
-    return False, ("the endpoint does not declare image input (set agent.vision true "
-                   "to attach anyway)")
+    base = str(url or CONFIG["llm"].get("base_url") or "").rstrip("/")
+    if base and not _is_local_url(base):
+        return True, ""
+    return False, "the endpoint does not declare image input"
 
 
 def _image_spec(entry):
@@ -2352,15 +2413,57 @@ def _stat_sig(path):
 _LOCAL_URL_CACHE = {}
 
 
+_PRIVATE_OVERLAY_SUFFIXES = (
+    ".local", ".lan", ".internal", ".home", ".localhost", ".localdomain",
+    ".ts.net", ".tailscale.net", ".netbird.cloud", ".netbird.selfhosted",
+    ".wg", ".vpn", ".mesh", ".priv", ".intranet", ".corp",
+)
+_PRIVATE_CIDR_CACHE = {"raw": None, "nets": ()}
+
+
+def _configured_private_nets():
+    """Operator-declared VPN/overlay CIDRs from web.private_cidrs."""
+    raw = tuple(str(x).strip() for x in ((CONFIG.get("web") or {}).get("private_cidrs") or ())
+                if str(x or "").strip())
+    if _PRIVATE_CIDR_CACHE["raw"] == raw:
+        return _PRIVATE_CIDR_CACHE["nets"]
+    nets = []
+    for item in raw:
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+    _PRIVATE_CIDR_CACHE["raw"] = raw
+    _PRIVATE_CIDR_CACHE["nets"] = tuple(nets)
+    return _PRIVATE_CIDR_CACHE["nets"]
+
+
+def _endpoint_config_entry(url):
+    """Matching llm primary or fallback config dict for `url`, or None."""
+    if not url:
+        return None
+    want = _endpoint_root(url)
+    if not want:
+        return None
+    llm = CONFIG.get("llm") or {}
+    for fb in (llm.get("fallbacks") or ()):
+        if isinstance(fb, dict) and _endpoint_root(fb.get("base_url") or "") == want:
+            return fb
+    if _endpoint_root(llm.get("base_url") or "") == want:
+        return llm
+    return None
+
+
 def _is_local_url(url):
-    """True for loopback/private endpoints - i.e. the LAN boxes. Cached per host.
+    """True for loopback/private/fleet endpoints - LAN, WireGuard, Tailscale/CGNAT. Cached per host.
 
     Classified by RESOLUTION, not only by spelling: `127.1`, `[::1]`,
     `0.0.0.0`, a `.local` name and a bare LAN hostname (`llama-box`) are all local, and
     the old spelling test called the last three remote - which silently disabled
     failover AND `stream_options` on exactly the boxes this build targets. A name that
     cannot be resolved is treated as REMOTE (pessimistic: no off-LAN send is ever
-    invented out of a failure to answer).
+    invented out of a failure to answer). An explicit `local` boolean on the matching
+    llm/fallback config entry overrides auto-detection.
 
     The verdict is cached per host for WINDOW_TTL, not for the life of the process: a
     hostname that first resolved private and later points off-LAN (DNS moved) would
@@ -2368,6 +2471,12 @@ def _is_local_url(url):
     gate - saying "local", so traffic leaves the box with `allow_cloud_egress: false`.
     Same TTL and same reason as static_prompt_tokens (2026-09-29).
     """
+    ent = _endpoint_config_entry(url)
+    if isinstance(ent, dict):
+        explicit_local = ent.get("local") if ent is not CONFIG.get("llm") \
+            else CONFIG["llm"].get("local")
+        if isinstance(explicit_local, bool):
+            return explicit_local
     try:
         # The authority is parsed with urlsplit - the same RFC 3986 authority the HTTP
         # clients we hand the URL to use. The old hand split ended it at the first '/'
@@ -2463,9 +2572,13 @@ def _addr_is_local(addr):
     # RFC 5737 documentation ranges, 240/4) - and doctor's off-LAN/on-LAN advice is
     # keyed on this verdict (the gate caught a documentation-range fixture reading as
     # on-LAN, 2026-10-14).
+    if any(ip in net for net in _configured_private_nets()):
+        return True
     if ip.version == 4:
         a, b = ip.packed[0], ip.packed[1]
-        return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+        return (a == 10 or (a == 172 and 16 <= b <= 31)
+                or (a == 192 and b == 168)
+                or (a == 100 and 64 <= b <= 127))
     return (ip.packed[0] & 0xfe) == 0xfc
 
 
@@ -2944,6 +3057,10 @@ def mem_limit_chars(key, default, ceiling=None):
     window = _active_env()[0]
     if window <= 0:
         return configured
+    if _assumed_window():
+        if ceiling and configured == int(default):
+            return max(configured, min(int(ceiling), window // 8))
+        return configured
     _band = _band_override(key, window)
     if _band is not None:
         try:
@@ -2955,8 +3072,6 @@ def mem_limit_chars(key, default, ceiling=None):
         # Nobody chose this number, and the result rides exactly one request: follow the
         # window, up to the ceiling. Below the ceiling this is the old rule unchanged.
         return max(512, min(int(ceiling), scaled))
-    if _assumed_window():
-        return configured
     return max(512, min(configured, scaled))
 
 
@@ -3028,9 +3143,10 @@ def _band_value(key, default):
     way: by the window the calling lane is building for.
     """
     window = _active_env()[0]
-    override = _band_override(key, window) if window > 0 else None
-    if override is not None:
-        return override
+    if window > 0 and not _assumed_window():
+        override = _band_override(key, window)
+        if override is not None:
+            return override
     return CONFIG["agent"].get(key, default)
 
 
@@ -3271,8 +3387,12 @@ def _post_watchdog(url, headers, payload, timeout, grace, cancel_event=None,
             # suites fake requests.post with a fixed signature, and every
             # non-streaming call must stay byte-identical to what they expect.
             extra = {"stream": True} if stream else {}
-            box["resp"] = requests.post(url, headers=headers, json=payload,
-                                        timeout=timeout, **extra)
+            _post_fn = (_http_pool_session().post
+                        if (requests is _ORIG_REQUESTS_MODULE
+                            and getattr(requests, "post", None) is _ORIG_REQUESTS_POST)
+                        else requests.post)
+            box["resp"] = _post_fn(url, headers=headers, json=payload,
+                                   timeout=timeout, **extra)
         except BaseException as e:   # handed back to the caller below
             box["err"] = e
 
@@ -3648,10 +3768,13 @@ def _profile_summary(row):
         bits.append("a messages-only endpoint, reached through a translating gateway")
     level = str(row.get("reasoning") or "auto").lower()
     if level != "auto":
-        bits.append({"on": "history carries reasoning_content (the endpoint requires it)",
-                     "off": "history carries no reasoning_content (the endpoint rejects it)",
-                     "none": "no reasoning effort goes with tools"}.get(
-                         level, "reasoning %s" % level))
+        if level == "on" and row.get("complete_message") is False:
+            bits.append("the active tool loop echoes reasoning_content (prior turns drop it)")
+        else:
+            bits.append({"on": "history carries reasoning_content (the endpoint requires it)",
+                         "off": "history carries no reasoning_content (the endpoint rejects it)",
+                         "none": "no reasoning effort goes with tools"}.get(
+                             level, "reasoning %s" % level))
     try:
         ctx = int(row.get("context") or 0)
     except (TypeError, ValueError):
@@ -3681,6 +3804,14 @@ def _apply_profile(row, url):
     level = str(row.get("reasoning") or "auto").strip().lower()
     if level and level != "auto":
         seed["reasoning"] = level
+    if "complete_message" in row and level == "on":
+        seed["complete_message"] = bool(row.get("complete_message"))
+    rmode = str(row.get("reasoning_mode") or "").strip().lower()
+    if rmode in ("effort", "responses", "budget", "thinking", "enable_thinking"):
+        seed["reasoning_mode"] = rmode
+    rflags = row.get("reasoning_flags")
+    if isinstance(rflags, dict) and rflags:
+        seed["reasoning_flags"] = dict(rflags)
     drop = [str(x) for x in (row.get("drop") or []) if str(x)]
     if drop:
         seed["drop"] = drop
@@ -3699,7 +3830,8 @@ def _apply_profile(row, url):
             if k in ent and ent.get(k) != old_seed.get(k):
                 kept.append(k)       # the endpoint taught this; the profile does not undo it
                 continue
-            ent[k] = list(v) if isinstance(v, list) else v
+            ent[k] = (list(v) if isinstance(v, list)
+                      else dict(v) if isinstance(v, dict) else v)
             applied[k] = v
         for k in list(old_seed):
             if k not in seed and k in ent and ent.get(k) == old_seed[k]:
@@ -3708,6 +3840,9 @@ def _apply_profile(row, url):
                           "label": str(row.get("label") or row.get("id") or ""),
                           "seed": {k: v for k, v in seed.items() if k in applied}}
     _endpoint_update(url, mutate)
+    if row.get("vision") in (True, False) and _remembered_vision(url) is None:
+        _remember_vision(url, bool(row["vision"]), "profile")
+        _IMAGE_INPUT_CACHE.pop(str(url or "").rstrip("/"), None)
     return applied, kept
 
 
@@ -3853,9 +3988,10 @@ def _replay_completed_ok(url=None):
     if cfg == "always":
         return True
     url = url or CONFIG["llm"].get("base_url", "")
-    if not _replay_reasoning_ok(url):
+    if _is_local_url(url) or not _replay_reasoning_ok(url):
         return False
-    return str((_endpoint_facts(url) or {}).get("reasoning") or "") == "on"
+    facts = _endpoint_facts(url) or {}
+    return facts.get("complete_message") is not False
 
 
 def _reasoning_400_verdict(body):
@@ -3956,21 +4092,21 @@ def _messages_for_wire(messages, url):
     """
     replay = _replay_reasoning_ok(url)
     replay_done = _replay_completed_ok(url)
+    cfg_replay = str(CONFIG["llm"].get("replay_reasoning", True)).strip().lower()
+    replay_loop = bool(
+        replay and (cfg_replay == "always"
+                    or str((_endpoint_facts(url) or {}).get("reasoning") or "") == "on"))
     last_user = -1
     for i, m in enumerate(messages):
         if _operator_user(m):
             last_user = i
-    # THE TURN THE SERVER JUST GENERATED is the NEWEST assistant message in flight, not
-    # every assistant message since the operator spoke: one tool loop puts a dozen turns
-    # "in flight", and replaying each one's reasoning makes every new call read its own
-    # earlier thoughts and think longer (measured 2026-10-20 on a local server: 23.8k
-    # chars of reasoning in one call, 62k by the third, 115k over a 25-call run, and one
-    # turn spent six minutes thinking for a 300-char reply). Only the newest one has to
-    # stay byte-identical for the template's <think> rebuild; the ones before it are
-    # stale context and follow the completed policy (dropped unless the endpoint proved
-    # it needs the field), so the loop cannot compound its own thinking.
+    # Local templates replay only the newest in-flight assistant turn (`active`) so a
+    # 25-call loop does not compound its own thinking; remote thinking endpoints that
+    # require or preserve interleaved reasoning (`reasoning == "on"`) keep every assistant
+    # turn of the active tool loop (`i > last_user`) whole while dropping prior completed
+    # exchanges (`i < last_user`) unless `complete_message` is true.
     active = -1
-    if not replay_done:
+    if not replay_loop:
         for i, m in enumerate(messages):
             if (i > last_user and isinstance(m, dict)
                     and m.get("role") == "assistant"
@@ -3983,14 +4119,17 @@ def _messages_for_wire(messages, url):
             if not replay:
                 m = {k: v for k, v in m.items() if k != "reasoning_content"}
                 changed = True
-            elif replay_done:
-                if i < last_user:
+            elif i < last_user:
+                if replay_done:
                     capped = _reasoning_for_replay(m)
                     if capped != m.get("reasoning_content"):
                         m = ({**m, "reasoning_content": capped} if capped else
                              {k: v for k, v in m.items() if k != "reasoning_content"})
                         changed = True
-            elif i != active:
+                else:
+                    m = {k: v for k, v in m.items() if k != "reasoning_content"}
+                    changed = True
+            elif not replay_loop and i != active:
                 m = {k: v for k, v in m.items() if k != "reasoning_content"}
                 changed = True
         if (isinstance(m, dict) and m.get("role") == "user" and out
@@ -4168,7 +4307,7 @@ def _history_assistant(reply, text):
     msg = {"role": "assistant", "content": text}
     rc = (reply or {}).get("reasoning_content") if isinstance(reply, dict) else None
     if isinstance(rc, str) and rc:
-        msg["reasoning_content"] = rc
+        msg["reasoning_content"] = scrub(rc)
     return msg
 
 
@@ -4820,10 +4959,19 @@ def _detect_window(base_url, headers, timeout=10):
     # just multiplied the wait (see _probe_timeout). A refused/failed connection is
     # instant and does NOT set this - a freshly-started server still gets its retry.
     _down = [False]
+    is_local = _is_local_url(base)
+    def _is_blip_exc(exc):
+        if not isinstance(exc, requests.exceptions.RequestException):
+            return False
+        sc = getattr(getattr(exc, "response", None), "status_code", 0) or 0
+        return not (400 <= int(sc) < 500)
+
     try:
         _resp = requests.get(base + "/models", headers=headers,
                              timeout=_probe_timeout(timeout))
         _WINDOW_ANSWERED[root] = True
+        if int(getattr(_resp, "status_code", 200) or 200) >= 500:
+            _blip[0] = True
         models = (_resp.json().get("data") or [])
         entry = _pick_model(models, CONFIG["llm"]["model"])
         if entry is None:
@@ -4860,24 +5008,28 @@ def _detect_window(base_url, headers, timeout=10):
                 detected = (entry.get("context_window") or entry.get("context_length")
                             or entry.get("max_context_length"))
     except Exception as e:
-        _blip[0] = True
+        if _is_blip_exc(e):
+            _blip[0] = True
         if isinstance(e, requests.exceptions.ConnectTimeout):
             _down[0] = True
         log.debug("window detect: /models on %s did not answer: %s", base, e)
-    if not detected and not _down[0]:
+    if not detected and not _down[0] and is_local:
         try:
             _resp = requests.get(root + "/props", headers=headers,
                                  timeout=_probe_timeout(timeout))
             _WINDOW_ANSWERED[root] = True
+            if int(getattr(_resp, "status_code", 200) or 200) >= 500:
+                _blip[0] = True
             props = _resp.json()
             detected = ((props.get("default_generation_settings") or {})
                         .get("n_ctx") or props.get("n_ctx"))
         except Exception as e:
-            _blip[0] = True
+            if _is_blip_exc(e):
+                _blip[0] = True
             if isinstance(e, requests.exceptions.ConnectTimeout):
                 _down[0] = True
             log.debug("window detect: /props on %s did not answer: %s", base, e)
-    if not detected and not _down[0]:
+    if not detected and not _down[0] and is_local:
         # Ollama. Its OpenAI-compatible /v1 answers /models like everything else, but
         # the window it SERVES is its own API's business, and /api/ps reports exactly
         # that: the loaded model's context_length, which is the number the budget needs.
@@ -4894,17 +5046,20 @@ def _detect_window(base_url, headers, timeout=10):
             _resp = requests.get(root + "/api/ps", headers=headers,
                                  timeout=_probe_timeout(timeout))
             _WINDOW_ANSWERED[root] = True
+            if int(getattr(_resp, "status_code", 200) or 200) >= 500:
+                _blip[0] = True
             ps = _resp.json()
             for entry in (ps.get("models") or []):
                 if isinstance(entry, dict) and entry.get("context_length"):
                     detected = entry["context_length"]
                     break
         except Exception as e:
-            _blip[0] = True
+            if _is_blip_exc(e):
+                _blip[0] = True
             if isinstance(e, requests.exceptions.ConnectTimeout):
                 _down[0] = True
             log.debug("window detect: /api/ps on %s did not answer: %s", base, e)
-    if not detected and not _down[0]:
+    if not detected and not _down[0] and is_local:
         # SGLang answers /get_server_info at its root - the third fingerprint, beside
         # llama.cpp's /props and vLLM's /models. context_length is the served window,
         # and max_req_input_len is the same number written as an input cap, so it is the
@@ -4917,15 +5072,18 @@ def _detect_window(base_url, headers, timeout=10):
             _resp = requests.get(root + "/get_server_info", headers=headers,
                                  timeout=_probe_timeout(timeout))
             _WINDOW_ANSWERED[root] = True
+            if int(getattr(_resp, "status_code", 200) or 200) >= 500:
+                _blip[0] = True
             info = _resp.json()
             if isinstance(info, dict):
                 detected = info.get("context_length") or info.get("max_req_input_len")
         except Exception as e:
-            _blip[0] = True
+            if _is_blip_exc(e):
+                _blip[0] = True
             if isinstance(e, requests.exceptions.ConnectTimeout):
                 _down[0] = True
             log.debug("window detect: /get_server_info on %s did not answer: %s", base, e)
-    if not detected and not _down[0] and _is_local_url(base):
+    if not detected and not _down[0] and is_local:
         # LM Studio. Its OpenAI surface (/v1/models) carries no window at all and it
         # serves none of the routes above, so a local LM Studio took the ASSUMED 8,000
         # and every request went out over the real slot (measured 2026-11-21: an
@@ -4940,9 +5098,12 @@ def _detect_window(base_url, headers, timeout=10):
                 _resp = requests.get(root + route, headers=headers,
                                      timeout=_probe_timeout(timeout))
                 _WINDOW_ANSWERED[root] = True
+                if int(getattr(_resp, "status_code", 200) or 200) >= 500:
+                    _blip[0] = True
                 body = _resp.json()
             except Exception as e:
-                _blip[0] = True
+                if _is_blip_exc(e):
+                    _blip[0] = True
                 if isinstance(e, requests.exceptions.ConnectTimeout):
                     _down[0] = True
                 log.debug("window detect: %s on %s did not answer: %s", route, base, e)
@@ -5042,6 +5203,17 @@ _CLOUD_WINDOW_PRESETS = {
     "api.x.ai": 131072,
     "openrouter.ai": 200000,
     "generativelanguage.googleapis.com": 1000000,
+    "dashscope.aliyuncs.com": 131072,
+    "dashscope-intl.aliyuncs.com": 131072,
+    "dashscope-us.aliyuncs.com": 131072,
+    "api.z.ai": 131072,
+    "open.bigmodel.cn": 131072,
+    "api.siliconflow.cn": 131072,
+    "api.siliconflow.com": 131072,
+    "api.together.xyz": 131072,
+    "api.fireworks.ai": 131072,
+    "api.cerebras.ai": 131072,
+    "api.deepinfra.com": 131072,
 }
 
 
@@ -5180,6 +5352,16 @@ def endpoint_slots(url):
     provider served them in parallel). `llm.cloud_slots` is the declared width, 8 by
     default; a strict rate limit lowers it, and a 429 is still honoured and retried.
     """
+    ent = _endpoint_config_entry(url)
+    if isinstance(ent, dict):
+        raw_slots = ent.get("slots") if ent is not CONFIG.get("llm") \
+            else CONFIG["llm"].get("slots")
+        try:
+            pinned_slots = int(raw_slots or 0)
+        except (TypeError, ValueError):
+            pinned_slots = 0
+        if pinned_slots > 0:
+            return pinned_slots
     if not _is_local_url(url):
         try:
             cloud = int(CONFIG["llm"].get("cloud_slots") or 0)
@@ -9362,22 +9544,60 @@ _CHILD_ENV_SECRET_WORDS = ("TOKEN", "API_KEY", "SECRET", "PASSWORD",
                            "CREDENTIAL", "PASSWD")
 
 
-def _child_env():
-    """This process's environment minus the harness's own secrets.
+def _configured_secret_env_names():
+    """Environment variable names owned by .env or referenced as credentials in config.json."""
+    names = {str(k).upper() for k in _DOTENV_KEYS if k}
+    names.add("SUDO_PASSWORD")
+    try:
+        if ENV_FILE.is_file():
+            for ln in ENV_FILE.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                ln = ln.strip()
+                if ln and not ln.startswith("#") and "=" in ln:
+                    k = ln.split("=", 1)[0].strip()
+                    if k:
+                        names.add(k.upper())
+    except OSError:
+        pass
+    llm = CONFIG.get("llm") or {}
+    for fb in (llm.get("fallbacks") or ()):
+        if isinstance(fb, dict) and fb.get("api_key_env"):
+            names.add(str(fb["api_key_env"]).strip().upper())
+    for prv in ((CONFIG.get("search") or {}).get("providers") or ()):
+        if isinstance(prv, dict) and prv.get("api_key_env"):
+            names.add(str(prv["api_key_env"]).strip().upper())
+    remotes = (CONFIG.get("agent") or {}).get("a2a_remotes")
+    if isinstance(remotes, dict):
+        for rem in remotes.values():
+            if isinstance(rem, dict) and rem.get("token_env"):
+                names.add(str(rem["token_env"]).strip().upper())
+    return names
+
+
+def _child_env(extra_keep=()):
+    """This process's environment minus the harness's and .env's secrets.
 
     A shell command is a child process. It inherited TINYCMDR_WEB_TOKEN, the chat tokens
-    and the model key, so `printenv` or a one-line encoder could read them even though
-    the output scrubber only knows the literals. Keep everything else - PATH, HOME and
-    the operator's own tool variables - so ordinary commands still work.
+    and any provider or sudo key loaded from .env, so `printenv` or a one-line encoder
+    could read them even though the output scrubber only knows the literals. Keep ambient
+    OS tool variables - PATH, HOME, SSH_AUTH_SOCK - while stripping .env and configured
+    credential keys unless a manifest's requires_env or agent.expose_env names them.
     """
+    allowed = {str(k).strip().upper() for k in (extra_keep or ()) if str(k or "").strip()}
+    for k in ((CONFIG.get("agent") or {}).get("expose_env") or ()):
+        if str(k or "").strip():
+            allowed.add(str(k).strip().upper())
+    blocked = _configured_secret_env_names() - allowed
     env = {}
     for key, value in os.environ.items():
         upper = str(key).upper()
-        if upper.startswith("TINYCMDR_COHORT_"):
-            continue
-        if (upper.startswith("TINYCMDR_")
-                and any(word in upper for word in _CHILD_ENV_SECRET_WORDS)):
-            continue
+        if upper not in allowed:
+            if upper in blocked:
+                continue
+            if upper.startswith("TINYCMDR_COHORT_"):
+                continue
+            if (upper.startswith("TINYCMDR_")
+                    and any(word in upper for word in _CHILD_ENV_SECRET_WORDS)):
+                continue
         env[key] = value
     return env
 
@@ -9389,7 +9609,7 @@ def _next_capture_stem():
     return f"{int(now_wall())}-{os.getpid()}-{threading.get_ident()}-{next(_RUN_CAPTURE_SEQ)}"
 
 
-def run_capture(argv, timeout, cwd=None, cancel=None, stdin_text=None):
+def run_capture(argv, timeout, cwd=None, cancel=None, stdin_text=None, env=None):
     """Run argv, capture output, and never block past the timeout.
     stdin_text (when given) arrives on the child's stdin from a TEMP FILE, not
     a pipe: a grandchild that outlives the kill holds a pipe open for ever,
@@ -9440,7 +9660,7 @@ def run_capture(argv, timeout, cwd=None, cancel=None, stdin_text=None):
                                     stdin=fin if fin is not None
                                     else subprocess.DEVNULL,
                                     cwd=str(cwd or BASE_DIR),
-                                    env=_child_env(), **kwargs)
+                                    env=_child_env() if env is None else env, **kwargs)
             deadline = now_mono() + timeout
             stopped = False
             while True:
@@ -12707,7 +12927,8 @@ def _script_run_refusal(command, subject, ctx):
     return None
 
 
-_PATH_LOCKS = {}
+_PATH_LOCKS = weakref.WeakValueDictionary()
+_PATH_LOCKS_RECENT = deque(maxlen=256)
 _PATH_LOCKS_GUARD = threading.Lock()
 
 
@@ -12930,7 +13151,7 @@ class _FileLock:
     outermost entry - flock() treats a second fd on the same file as a DIFFERENT
     lock, so re-entering it inside one thread would deadlock against itself.
     """
-    __slots__ = ("key", "rlock", "depth")
+    __slots__ = ("key", "rlock", "depth", "__weakref__")
 
     def __init__(self, key):
         self.key = key
@@ -13118,7 +13339,9 @@ def _path_lock(path):
     with _PATH_LOCKS_GUARD:
         lock = _PATH_LOCKS.get(key)
         if lock is None:
-            lock = _PATH_LOCKS[key] = _FileLock(key)
+            lock = _FileLock(key)
+            _PATH_LOCKS[key] = lock
+        _PATH_LOCKS_RECENT.append(lock)
         return lock
 
 
@@ -13829,7 +14052,8 @@ _WEB_CREDENTIAL_RX = re.compile(
     r"(?i)(?:\.env\b|\.ssh\b|id_rsa|id_ed25519|id_ecdsa|authorized_keys|"
     r"known_hosts|\.netrc|\.git-credentials|credentials|secrets?|passwords?|"
     r"keychain|\.pem\b|\.key\b|\.p12\b|\.pfx\b|shadow\b|/etc/passwd|config\.json|"
-    r"printenv|\benv\b|/proc/[^\s]*/environ|find-(?:generic|internet)-password|"
+    r"printenv|(?<![/\\.\w-])env\b(?!\s+[A-Za-z_][A-Za-z0-9_]*=)|"
+    r"/proc/[^\s]*/environ|find-(?:generic|internet)-password|"
     r"Get-ChildItem\s+env:|Get-Item\s+env:)")
 _WEB_CREDENTIAL_PATH_RX = re.compile(
     r"(?i)(?:^|/)(?:\.env(?:$|\.)|\.ssh(?:/|$)|\.gnupg(?:/|$)|\.aws(?:/|$)|"
@@ -13898,6 +14122,31 @@ def _web_prune(st):
                 if now - float(x.get("t") or 0) <= _WEB_LEDGER_TTL]
         rows.sort(key=lambda x: float(x.get("t") or 0))
         st[key] = rows[-cap:] if len(rows) > cap else rows
+    updated = float(st.get("updated") or 0)
+    if updated and now - updated > _WEB_LEDGER_TTL and not st.get("items"):
+        st["quarantined"] = False
+
+
+def _web_reset_run_quarantine(session_key):
+    """Quarantine is per top-level run; extracted artifacts persist until their TTL."""
+    if not session_key:
+        return
+    path = _web_ledger_path(session_key)
+    if not path.exists():
+        return
+    with _WEB_LEDGER_LOCK:
+        st = _web_load(session_key)
+        if not st.get("quarantined"):
+            return
+        st["quarantined"] = False
+        try:
+            atomic_write_text(path, json.dumps(
+                {"v": 1, "updated": st.get("updated") or time.time(),
+                 "items": st["items"], "notices": st["notices"],
+                 "quarantined": False},
+                ensure_ascii=False))
+        except Exception:                                        # noqa: BLE001
+            log.debug("web ledger reset failed", exc_info=True)
 
 
 _WEB_LEDGER_LOCK = threading.Lock()
@@ -13982,7 +14231,8 @@ def _addr_may_be_private(addr):
         ip = ip.ipv4_mapped
     return bool(ip.is_private or ip.is_loopback or ip.is_link_local
                 or ip.is_unspecified or ip.is_reserved or ip.is_multicast
-                or ip in _CGNAT_NET)
+                or ip in _CGNAT_NET
+                or any(ip in net for net in _configured_private_nets()))
 
 
 def _url_may_be_private(url):
@@ -14012,8 +14262,7 @@ def _url_may_be_private(url):
     if low in ("localhost", "localhost.localdomain", "ip6-localhost",
                "metadata.google.internal"):
         return True
-    if low.endswith((".local", ".lan", ".internal", ".home", ".localhost",
-                     ".localdomain")):
+    if low.endswith(_PRIVATE_OVERLAY_SUFFIXES):
         return True
     if ":" in host:
         return _addr_may_be_private(host)
@@ -14023,6 +14272,8 @@ def _url_may_be_private(url):
             if any(o.startswith("0") and o != "0" for o in octets):
                 return True
             return _addr_may_be_private(host)
+        return True
+    if "." not in low:
         return True
     try:
         infos = socket.getaddrinfo(host, None)
@@ -14036,30 +14287,14 @@ def _url_may_be_private(url):
 
 
 def _web_private_url(url):
-    """A page-supplied destination that is this box or a private network.
+    """A page-supplied destination that is this box or a private/overlay network.
 
     Reading a page's public link is the browsing job; reading a page's link back into
-    localhost, the LAN, link-local or a cloud metadata address is how a read becomes an
-    SSRF probe. The operator's own message may still name a private URL explicitly.
+    localhost, the LAN, WireGuard/Tailscale/CGNAT, link-local or a cloud metadata
+    address is how a read becomes an SSRF probe. The operator's own message may still
+    name a private URL explicitly.
     """
-    try:
-        host = (urllib.parse.urlsplit(str(url or "")).hostname or "").strip("[]").lower()
-    except ValueError:
-        return True
-    if not host:
-        return True
-    if host in ("localhost", "localhost.localdomain", "ip6-localhost",
-                "metadata.google.internal"):
-        return True
-    if host.endswith((".local", ".lan", ".internal", ".home", ".localhost",
-                      ".localdomain")):
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return bool(ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+    return _url_may_be_private(url)
 
 
 def _web_add_item(st, kind, value, source="", sha=""):
@@ -14318,13 +14553,20 @@ def _web_destination_allowed(url, session_key=None):
 _WEB_PRIVATE_SUFFIXES = (".local", ".lan", ".internal", ".home", ".localhost",
                          ".localdomain")
 _WEB_IPV4_RX = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
+_WEB_IPV6_RX = re.compile(
+    r"(?<![0-9A-Fa-f:])(?:"
+    r"::1(?![0-9A-Fa-f:])"
+    r"|::ffff:(?:\d{1,3}\.){3}\d{1,3}"
+    r"|(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]*"
+    r")", re.I)
 _WEB_LOCAL_HOST_RX = re.compile(
-    r"(?i)(?<![\w.-])([a-z0-9](?:[a-z0-9.-]{0,61})?\.(?:local|lan|internal|home|"
-    r"localhost|localdomain))(?![\w.-])")
+    r"(?i)(?<![\w.-])([a-z0-9](?:[a-z0-9.-]{0,61})?(?:"
+    + "|".join(re.escape(s) for s in _PRIVATE_OVERLAY_SUFFIXES)
+    + r"))(?![\w.-])")
 
 
 def _web_private_hosts(text):
-    """Private/local hosts named in a shell command or code string."""
+    """Private/local/overlay hosts named in a shell command or code string."""
     body = str(text or "")
     out = []
     for match in _WEB_URL_RX.finditer(body):
@@ -14334,16 +14576,23 @@ def _web_private_hosts(text):
             continue
         if host and (_web_private_url(match.group(0))
                      or host.lower().endswith(_WEB_PRIVATE_SUFFIXES)
+                     or host.lower().endswith(_PRIVATE_OVERLAY_SUFFIXES)
                      or host.lower() == "localhost"):
             out.append(host.lower())
     for match in _WEB_IPV4_RX.finditer(body):
+        if _addr_may_be_private(match.group(0)):
+            try:
+                out.append(str(ipaddress.ip_address(match.group(0))))
+            except ValueError:
+                pass
+    for match in _WEB_IPV6_RX.finditer(body):
+        raw_v6 = match.group(0)
         try:
-            ip = ipaddress.ip_address(match.group(0))
+            ip6 = ipaddress.ip_address(raw_v6)
         except ValueError:
             continue
-        if (ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_reserved or ip.is_unspecified):
-            out.append(str(ip))
+        if _addr_may_be_private(str(ip6)):
+            out.append(str(ip6).lower())
     for match in _WEB_LOCAL_HOST_RX.finditer(body):
         out.append(match.group(1).lower())
     if re.search(r"(?i)(?:^|[\s;&|])localhost(?:[\s:;&|/]|$)", body):
@@ -15503,6 +15752,21 @@ def _fetch_thin_note(raw_bytes, text):
             "(or refused a plain fetch) - try another source]" % what)
 
 
+def _resolve_fetch_ips(host, port):
+    """Resolve `host` once for `fetch_url`, preserving unique IPs in answer order."""
+    infos = socket.getaddrinfo(host, int(port or 80), type=socket.SOCK_STREAM)
+    ips = []
+    for info in infos:
+        sockaddr = info[4] if len(info) > 4 else ()
+        ip = str(sockaddr[0] if sockaddr else "").split("%", 1)[0].strip()
+        if ip and ip not in ips:
+            ips.append(ip)
+    return ips
+
+
+_ORIG_RESOLVE_FETCH_IPS = _resolve_fetch_ips
+
+
 def _fetch_page_raw(url, max_chars, ctx=None):
     """The page as text, before the cap: the ingest scan needs the whole body."""
     try:
@@ -15525,10 +15789,51 @@ def _fetch_page_raw(url, max_chars, ctx=None):
             # 2026-10-09), so a local fetch stopped being local and could leave the LAN
             # through a proxy the gate never saw. Off-LAN hops keep the operator's proxy:
             # that is their setup, and the consent flag is what covers them.
-            direct = {"http": None, "https": None} if _is_local_url(url) else None
-            resp = requests.get(url, timeout=30, stream=True, allow_redirects=False,
-                                headers={"User-Agent": "Mozilla/5.0 (tinycmdr; ops agent)"},
-                                proxies=direct)
+            _use_real_http = (requests is _ORIG_REQUESTS_MODULE
+                              and getattr(requests, "get", None) is _ORIG_REQUESTS_GET)
+            _pins = None
+            _resolved_local = False
+            if _use_real_http or (_resolve_fetch_ips is not _ORIG_RESOLVE_FETCH_IPS):
+                try:
+                    _sp = urllib.parse.urlsplit(url)
+                    _fhost = (_sp.hostname or "").strip("[]")
+                    _fport = _sp.port or (443 if (_sp.scheme or "").lower() == "https" else 80)
+                except ValueError:
+                    _fhost, _fport = "", 80
+                _is_ip_literal = False
+                if _fhost:
+                    try:
+                        ipaddress.ip_address(_fhost.split("%", 1)[0])
+                        _is_ip_literal = True
+                    except ValueError:
+                        _is_ip_literal = False
+                if _fhost and not _is_ip_literal:
+                    _ips = _resolve_fetch_ips(_fhost, _fport)
+                    _priv_ip = next((ip for ip in _ips
+                                     if _addr_may_be_private(ip) or _addr_is_local(ip)), "")
+                    if _priv_ip and not (_url_may_be_private(url) or _is_local_url(url)):
+                        _skey = (ctx or {}).get("session_key")
+                        if not (_web_host_approved(_fhost, _skey)
+                                or _web_host_approved(_priv_ip, _skey)):
+                            ok, why = _web_confirm_host(_fhost, ctx)
+                            if not ok:
+                                return ("BLOCKED: %s resolves to private/local address %s "
+                                        "that the operator has not allowed (%s) - nothing "
+                                        "was fetched from it." % (url, _priv_ip, why), True)
+                    if any(_addr_is_local(ip) for ip in _ips):
+                        _resolved_local = True
+                    if _ips:
+                        _pins = {_fhost.lower(): _ips}
+            direct = ({"http": None, "https": None}
+                      if (_is_local_url(url) or _resolved_local) else None)
+            _get_fn = _http_pool_session().get if _use_real_http else requests.get
+            _DNS_PIN_LOCAL.pins = _pins
+            try:
+                resp = _get_fn(url, timeout=30, stream=True, allow_redirects=False,
+                               headers={"User-Agent": "Mozilla/5.0 (tinycmdr; ops agent)"},
+                               proxies=direct)
+            finally:
+                _DNS_PIN_LOCAL.pins = None
             location = (resp.headers.get("Location")
                         if resp.status_code in (301, 302, 303, 307, 308) else None)
             if not location:
@@ -18627,6 +18932,11 @@ def tool_schedule(args, ctx):
     return SCHEDULER.tool_action(args, ctx)
 
 
+_SESSION_SEARCH_CACHE = {}
+_SESSION_SEARCH_LOCK = threading.Lock()
+_SESSION_SEARCH_CACHE_MAX = 512
+
+
 def session_search_hits(query, limit=25):
     """([(key, role, snippet, rank)], total) for transcripts matching ALL query words.
 
@@ -18650,42 +18960,52 @@ def session_search_hits(query, limit=25):
     hits = []
     for f in sorted(SESSIONS_DIR.glob("*.json")):
         try:
-            loaded = json.loads(f.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        # (the two-shapes comment lives with the tool that first hit this: iterating a
-        # sidecar dict yields its string keys, and m.get("content") then raised and
-        # killed the whole search before it read one message)
-        if isinstance(loaded, dict):
-            msgs = [v for val in loaded.values() if isinstance(val, list) for v in val]
-        elif isinstance(loaded, list):
-            msgs = loaded
-        else:
-            continue
-        texts = []
-        for m in msgs:
-            if not isinstance(m, dict):
-                continue
-            c = m.get("content")
-            if c is None:
-                c = " ".join(str(v) for v in (m.get("args"), m.get("out"),
-                                              m.get("task"), m.get("note")) if v)
-            if isinstance(c, str) and c.strip():
-                texts.append((m, c))
-        if not texts:
-            continue
-        joined = " ".join(c.lower() for _m, c in texts)
-        if not all(w in joined for w in words):
-            continue
-        m, c = max(texts, key=lambda mc: (sum(w in mc[1].lower() for w in words),
-                                          len(mc[1])))
-        try:
-            mtime = f.stat().st_mtime
+            st = f.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+            mtime = st.st_mtime
         except OSError:
-            mtime = 0.0
-        hits.append((_session_key_from_stem(f.stem), m.get("role") or m.get("tool") or "entry",
+            continue
+        fkey = str(f)
+        with _SESSION_SEARCH_LOCK:
+            cached = _SESSION_SEARCH_CACHE.get(fkey)
+        if cached and cached[0] == stamp:
+            texts, joined = cached[1], cached[2]
+        else:
+            try:
+                loaded = json.loads(f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            # (the two-shapes comment lives with the tool that first hit this: iterating a
+            # sidecar dict yields its string keys, and m.get("content") then raised and
+            # killed the whole search before it read one message)
+            if isinstance(loaded, dict):
+                msgs = [v for val in loaded.values() if isinstance(val, list) for v in val]
+            elif isinstance(loaded, list):
+                msgs = loaded
+            else:
+                continue
+            texts = []
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                c = m.get("content")
+                if c is None:
+                    c = " ".join(str(v) for v in (m.get("args"), m.get("out"),
+                                                  m.get("task"), m.get("note")) if v)
+                if isinstance(c, str) and c.strip():
+                    texts.append((m.get("role") or m.get("tool") or "entry", c, c.lower()))
+            joined = " ".join(cl for _r, _c, cl in texts)
+            with _SESSION_SEARCH_LOCK:
+                if len(_SESSION_SEARCH_CACHE) >= _SESSION_SEARCH_CACHE_MAX:
+                    _SESSION_SEARCH_CACHE.pop(next(iter(_SESSION_SEARCH_CACHE)), None)
+                _SESSION_SEARCH_CACHE[fkey] = (stamp, texts, joined)
+        if not texts or not all(w in joined for w in words):
+            continue
+        role, c, cl = max(texts, key=lambda rc: (sum(w in rc[2] for w in words),
+                                                 len(rc[1])))
+        hits.append((_session_key_from_stem(f.stem), role,
                      re.sub(r"\s+", " ", c)[:200],
-                     sum(w in c.lower() for w in words), mtime))
+                     sum(w in cl for w in words), mtime))
     hits.sort(key=lambda h: (-h[3], -h[4]))
     total = len(hits)
     return [h[:4] for h in hits[:limit]], total
@@ -19334,11 +19654,15 @@ def _shell_has_side_effects(command):
 
 
 _SHELL_FIX_RX = re.compile(
-    r"(?i)\b(?:git\s+(?:checkout|reset|revert|switch|pull|merge|rebase)|"
+    r"(?i)\b(?:git\s+(?:checkout|reset|revert|switch|pull|merge|rebase|commit|apply|stash|cherry-pick)|"
     r"systemctl\s+(?:restart|reload|start|stop|enable|disable)|"
     r"launchctl\s+(?:load|unload|bootstrap|bootout|kickstart)|"
-    r"sed\s+-i|pip(?:3)?\s+install|npm\s+(?:install|ci)|"
+    r"docker\s+(?:restart|start|stop|up|down|build|run|exec)|"
+    r"kubectl\s+(?:apply|delete|rollout|patch|scale)|"
+    r"sed\s+-i|patch\s|make\b|cargo\s+(?:build|install|fix)|go\s+(?:build|install|mod)|"
+    r"pip(?:3)?\s+(?:install|uninstall)|npm\s+(?:install|ci|uninstall|run\s+build)|"
     r"apt(?:-get)?\s+(?:install|remove|purge)|brew\s+(?:install|upgrade|uninstall)|"
+    r"tar\s|unzip\s|rsync\s|ln\s|kill\s|pkill\s|"
     r"chmod\s|chown\s|\bmkdir\s|\brm\s|\bmv\s|\bcp\s|\btouch\s|\btee\s)")
 
 
@@ -22035,7 +22359,8 @@ def _run_manifest_tool(name, entry, args, cancel=None, ctx=None):
         return refusal
     rc, out, err, timed_out = run_capture(
         entry["command"], entry["timeout"], cwd=entry["cwd"], cancel=cancel,
-        stdin_text=json.dumps(args or {}))
+        stdin_text=json.dumps(args or {}),
+        env=_child_env(extra_keep=entry.get("requires_env") or ()))
     if timed_out:
         return (f"ERROR: {name} timed out after {int(entry['timeout'])}s "
                 "and was killed")
@@ -22261,11 +22586,19 @@ class ToolRegistry:
         the payload carries a small always-visible set and the rest arrives on demand."""
         wanted = set(names)
         out = []
+        cache = getattr(self, "_core_schema_cache", None)
+        if cache is None:
+            cache = self._core_schema_cache = {}
         for name, tool in sorted(CORE_TOOLS.items()):
             if name in wanted:
-                s = json.loads(json.dumps(tool["schema"]))
-                s["function"]["name"] = name
-                out.append(s)
+                raw_schema = tool["schema"]
+                cached = cache.get(name)
+                if cached is None or cached[0] is not raw_schema:
+                    base = json.loads(json.dumps(raw_schema))
+                    base["function"]["name"] = name
+                    cached = cache[name] = (raw_schema, base)
+                tmpl = cached[1]
+                out.append({**tmpl, "function": dict(tmpl["function"])})
         for name, tool in sorted(list(self.custom.items())):
             if name in wanted:
                 out.append(tool["schema"])
@@ -24114,32 +24447,26 @@ def continuation_like(text):
 
 
 def volatile_context(state_marker=True, session_key=None, atlas=False, shell=False,
-                     prior_unfinished="", question_consume=False):
+                     prior_unfinished="", question_consume=False, mid_run=False):
     """The prompt's PER-CALL half: what changes, or may change, mid-run.
 
-    Sent as a TRAILING message, never baked into the system prompt. The system
-    prompt is the first thing in every payload, so a single character changing
-    there invalidates the server's prefix cache for the entire conversation:
-    block onward - 22.6 s on a 6.5k prompt, and the same edit at 120k would
-    re-read ~400 s. Trailing placement keeps [system + whole history]
-    byte-identical between calls, so only this block is re-read (a few hundred
-    tokens, well under a second at ~300 tok/s prefill).
+    Sent at run open before the operator's request (and held frozen there for the rest of
+    the run), with mid-run deltas appended as an ephemeral footer on the trailing tool
+    result rather than as a trailing `user` turn. Keeping `role: "tool"` last preserves
+    interleaved-thinking templates that anchor on the last `user` turn, and delta-only
+    emission keeps completed tool turns byte-identical for server prefix caches.
 
     The READ-ONLY blocks (notes.md, the memory index, the experiment ledger, the always
     runbooks) moved to static_context_block: they change between runs, not between calls,
     so paying for them on every call was the waste this split removes.
     """
     parts = []
-    # The clock lives HERE, in the trailing block, and never in the system prompt. This
-    # block is re-read on every call anyway, so a line that changes every minute costs its
-    # own ~25 tokens and nothing else; the same line in the system prompt would invalidate
-    # the server's prefix cache for the whole conversation. Minute granularity: the model
-    # resolves "today", "yesterday" and "how long ago" from the date and the offset, and
-    # seconds only made every call's prompt differ for no information gain.
-    parts.append("Current date and time on this machine: "
-                 + _dt.datetime.now().astimezone().strftime(
-                     "%Y-%m-%d %H:%M %z (%A, %Z)"))
-    if shell:
+    st = run_state(session_key) if session_key else None
+    if not mid_run:
+        parts.append("Current date and time on this machine: "
+                     + _dt.datetime.now().astimezone().strftime(
+                         "%Y-%m-%d %H:%M %z (%A, %Z)"))
+    if shell and not mid_run:
         line = shell_rights_line()
         if line:
             parts.append(line)
@@ -24148,52 +24475,66 @@ def volatile_context(state_marker=True, session_key=None, atlas=False, shell=Fal
         if block:
             parts.append(block)
     if session_key:
-        run = run_block(session_key)
-        if run:
-            parts.append(run)
+        if not mid_run:
+            run = run_block(session_key)
+            if run:
+                parts.append(run)
+        elif st is not None:
+            cur_plan = plan_render(session_key)
+            calls_now = int(st.get("calls") or 0)
+            max_steps = max(1, int(CONFIG["agent"].get("max_steps") or 40))
+            pct = int(100 * calls_now / max_steps)
+            bucket = max((pct // 25) * 25 if pct >= 50 else 0, (calls_now // 5) * 5)
+            drift_due = bool(st.get("plan") and not st.get("derived")
+                             and int(st.get("calls_since_plan") or 0)
+                             >= int(CONFIG["agent"].get("plan_drift_after") or 8))
+            if (cur_plan != st.get("_last_plan_shown", "")
+                    or bucket != int(st.get("_last_runway_bucket") or 0)
+                    or drift_due):
+                st["_last_plan_shown"] = cur_plan
+                st["_last_runway_bucket"] = bucket
+                run = run_block(session_key)
+                if run:
+                    parts.append(run)
     spill = spill_index_block(session_key)
     if spill:
-        parts.append(spill)
+        if not mid_run:
+            parts.append(spill)
+        elif st is None or spill != st.get("_last_spill_shown", ""):
+            if st is not None:
+                st["_last_spill_shown"] = spill
+            parts.append(spill)
     _jobs = settled_jobs_block()
     if _jobs:
         parts.append(_jobs)
-    # ONE line, only when the previous run of THIS conversation did not finish. Four
-    # measured runs answered a stale thread instead of the operator's new order, and in
-    # every one the previous exchange was left unfinished (promise, loop-guard stop,
-    # derail). Nothing is added on a healthy session, so this line costs nothing per turn
-    # on the fleet; it costs one line on the run that follows a wreck.
-    if prior_unfinished:
+    if prior_unfinished and not mid_run:
         parts.append(
             "Note: the previous run in this conversation did not finish (%s). The "
             "message below is the CURRENT request. If it asks to continue, resume that "
             "unfinished work and finish it from what the transcript and the carried "
             "results already show; otherwise answer the new message and leave the old "
             "task alone." % prior_unfinished)
-    # A question an earlier run asked and nobody answered: the run stopped on purpose rather
-    # than guess, and this is the context that stop would otherwise cost. Absent is the
-    # ordinary case, so it costs a failed stat on a session that has never timed out. Only
-    # the payload build takes delivery (question_consume=True): the budget measurement reads
-    # the same line through here first, and a read that always consumed ate the question
-    # before any payload saw it (A-2026-10-08-152).
     _oq = (open_question(session_key, consume=question_consume)
            if session_key else "")
     if _oq:
         parts.append(_oq)
-    # The mint invitation, same discipline: it rides the block the model reads while writing
-    # its report, and only a run whose census already fired pays for the line.
     mint_line = mint_offer_line(session_key) if session_key else ""
     if mint_line:
-        parts.append(mint_line)
+        if not mid_run:
+            parts.append(mint_line)
+        elif st is None or mint_line != st.get("_last_mint_shown", ""):
+            if st is not None:
+                st["_last_mint_shown"] = mint_line
+            parts.append(mint_line)
     if not parts:
         return ""
-    # scrub at the single exit: the atlas, the spill block, a plan and every other part
-    # of the trailing block come off disk, and a secret that landed there must not ride
-    # the prompt while tool results are masked. The static half is scrubbed where it is
-    # built.
     body = scrub("\n".join(parts))
     if not state_marker:
         return body
     return _STATE_MARKER + body
+
+
+_ORIG_VOLATILE_CONTEXT = volatile_context
 
 
 SOUL_FILE = BASE_DIR / "soul.md"
@@ -24582,6 +24923,30 @@ def build_system_prompt(subagent=False, compact=False):
                     "stands; find_tools {\"category\": \"<cat>\"} returns the "
                     "category's descriptions and arguments):\n"
                     + custom + "\n") if (custom and not subagent) else ""
+    if disclosure_on():
+        tool_list_line = (
+            "- Your tool list is the set this box shows you: a name it does not list is "
+            "still one call away - find_tools by name or by what you want to do "
+            "(scheduling, past sessions, notes, sub-agents, file search, custom tools) - "
+            "and a direct call is honoured and kept for the session. find_tools with no "
+            "query lists everything this box has: never claim a capability is missing "
+            "without checking, never rebuild a route from the filesystem up, and never "
+            "re-implement a hidden tool instead of calling it. A NEW tool is built with a "
+            "tool - `create_tool {name, code}` validates the code and loads it, live on "
+            "the next call; `toolsmith action=new name description argspec` only writes "
+            "the file, so it is live at the next start - not by hand-writing "
+            "`tools/<name>.py` and self-importing it."
+        )
+    else:
+        tool_list_line = (
+            "- Your tool list already carries every tool installed on this box "
+            "(find_tools groups them by category if you want an overview): never rebuild "
+            "an existing tool from the filesystem up. A NEW tool is built with a tool - "
+            "`create_tool {name, code}` validates the code and loads it, live on the next "
+            "call; `toolsmith action=new name description argspec` only writes the file, "
+            "so it is live at the next start - not by hand-writing `tools/<name>.py` and "
+            "self-importing it."
+        )
     skills = [] if subagent else [s for s in skill_index()
                                   if not s.get("hide") and not s.get("always")]
     skills_block = ""
@@ -24651,12 +25016,12 @@ How you work:
 - Work out every question about a big file FIRST and ask them in ONE call: a second read brings the symbol map, and read_file offset/limit goes straight to the region.
 - Keep the operator oriented: when the next batch of tool calls is not obvious, say in one short plain-text line what you are about to check or do ("Checking what holds the file lock:"); it posts the moment you emit it. Do not narrate every call, and do not preface a call you have already decided on with a sentence about deciding.
 - Prefer the OS's native mechanisms for routine maintenance: {native}. They are faster and safer, and a vendor installer is the LAST resort.
-- The web check comes BEFORE planning: work that touches a named product, tool, API, version, service, file format — or anything with a price, a CVE or a fresh error message — MUST start with one web search for its CURRENT state (release notes, changelog, recent breaking changes, community reports), because your training data is a snapshot that is already old. What you find overrides what you remember. Skip the search only for facts this machine itself can settle.
+- The web check comes BEFORE planning: work that depends on external current state — a remote API, upstream release, price, CVE or unfamiliar external error — MUST start with one web search for its CURRENT state (release notes, changelog, recent breaking changes, community reports), because your training data is a snapshot that is already old. What you find overrides what you remember. Skip the search for routine local commands, installed CLI tools, local files, and facts this machine itself can settle.
 - Research is time-boxed: two or three searches, then act on what you have or report options. Hunt GitHub issues and forums for the exact error message early, in parallel with local checks.
 - You are autonomous, but not omniscient: when a decision is genuinely the operator's (an irreversible change, two paths their preference settles, a target or credential you cannot choose between), use `ask_user` and wait. Everything else: pick the most reasonable option, state the assumption in one line, and proceed. Never `ask_user` for permission for the job you were given, or for anything a tool can tell you. After a botch, or while part of the job is unfinished, the request stands: fix and finish it, or say what blocks you. If it is off or nobody is reachable, the result says so: use your judgment, state the assumption, carry on.
 - Only a TOOL RESULT proves a tool ran, and only a result the harness returned proves what it said: if no result came back for a call, that call did not run - never report an output you did not receive, and never mine the session files, the log or spill/ for an outcome that is not in your context; say exactly that in one line and move on.
 - A sub-agent's report is its own report, not a tool result: repeat it as a report, and check a specific fact only when your answer turns on it.
-- Your tool list is the set this box shows you: a name it does not list is still one call away - find_tools by name or by what you want to do (scheduling, past sessions, notes, sub-agents, file search, custom tools) - and a direct call is honoured and kept for the session. find_tools with no query lists everything this box has: never claim a capability is missing without checking, never rebuild a route from the filesystem up, and never re-implement a hidden tool instead of calling it. A NEW tool is built with a tool - `create_tool {{name, code}}` validates the code and loads it, live on the next call; `toolsmith action=new name description argspec` only writes the file, so it is live at the next start - not by hand-writing `tools/<name>.py` and self-importing it.
+{tool_list_line}
 {inventory}- File work goes through the harness tools, not the shell: read_file (it lists directories too; an image path opens as a picture you can see for that request - use it to look at one, never Python, PIL or OCR), search_files {{pattern, path}} (regex, line numbers, ONE call - it replaces grep, rg, findstr, Select-String), edit_file. Searching file CONTENT through the shell is the miss this box pays most for. Shell is for what the file tools cannot do: services, processes, OS state, one-off commands.
 - Checking the work is the last step: re-run the command, re-read the change, open the page, and make the check test the claim itself — a file existing proves nothing about what is in it or who wrote it. High-stakes checks go to delegate_task so the work is not grading itself. Don't gold-plate: take the stable update the channel offers; working and done beats perfect and pending.
 
@@ -24911,7 +25276,22 @@ _ABNORMAL_END_MARKERS = (
 # one model call; the cost of a miss is an invented measurement delivered as fact.
 _RESULT_CLAIM_MAX_CHARS = 1200
 _CLAIM_CALLOUT_RX = re.compile(
-    r"(?is)^\s*(?:NOTE|WARNING|SUMMARY|CAUTION|TIP|IMPORTANT):")
+    r"(?im)^\s*(?:NOTE|WARNING|SUMMARY|CAUTION|TIP|IMPORTANT|ANSWER|TL;?DR|"
+    r"EXPLANATION|CAUSE|ROOT CAUSE|FIX|OPTIONS?|EXAMPLE|SYNTAX|REASON|VERDICT|"
+    r"DECISION|BACKGROUND|CONTEXT):")
+
+
+def _has_unbacked_result_claim(reply_text, user_text=""):
+    """True when a zero-tool reply states local measurements not supplied by the operator."""
+    probe = str(reply_text or "")
+    if not probe or _CLAIM_CALLOUT_RX.match(probe):
+        return False
+    # Strip hex tokens that the operator's own prompt already supplied (e.g. a commit SHA
+    # or container id being discussed) and benign prose section headings.
+    for tok in set(re.findall(r"\b[0-9a-fA-F]{16,}\b", str(user_text or ""))):
+        probe = re.sub(r"(?i)\b" + re.escape(tok) + r"\b", "quoted_hex", probe)
+    probe = _CLAIM_CALLOUT_RX.sub("Heading:", probe)
+    return bool(_RESULT_CLAIM_RX.search(probe))
 _RESULT_CLAIM_RX = re.compile(
     # (a) a filled-in label dump - "FILES: 5 4", "READBACK: alphabeta", "EXIT: 1".
     #     ALL-CAPS is the tell: it is a form's field name, not a sentence.
@@ -25724,20 +26104,29 @@ def apply_reasoning(payload, url=None, model=None, max_tokens=None):
         # ('Function tools with reasoning_effort are not supported ...'): the field is
         # off for THIS host, so later turns never re-pay that 400. Logged when learned.
         return
-    if mode not in ("effort", "responses", "budget", "thinking"):
+    if mode not in ("effort", "responses", "budget", "thinking", "enable_thinking"):
+        low_url = str(url or "").lower()
+        seeded_mode = str((_endpoint_facts(url) or {}).get("reasoning_mode") or "").lower()
         if "/responses" in str(url or ""):
             mode = "responses"
-        elif "anthropic" in str(url or "").lower():
+        elif "anthropic" in low_url:
             mode = "budget"
+        elif "dashscope" in low_url:
+            mode = "enable_thinking"
+        elif "z.ai" in low_url or "bigmodel.cn" in low_url:
+            mode = "thinking"
+        elif seeded_mode in ("effort", "responses", "budget", "thinking",
+                             "enable_thinking"):
+            mode = seeded_mode
         else:
             mode = "effort"
     if level in ("", "auto"):
         return
     if level in REASONING_OFF:
         if mode in ("budget", "thinking"):
-            # `budget` is Anthropic's switch with a token budget; `thinking` is the
-            # binary one a chat endpoint takes. Both spell "disabled" the same way.
             payload["thinking"] = {"type": "disabled"}
+        elif mode == "enable_thinking":
+            payload["enable_thinking"] = False
         return
     if level not in REASONING_LEVELS:
         log.warning("llm.reasoning is %r, not one of %s (or auto/off) - sending nothing",
@@ -25748,10 +26137,21 @@ def apply_reasoning(payload, url=None, model=None, max_tokens=None):
     if mode == "responses":
         payload["reasoning"] = {"effort": wire}
     elif mode == "thinking":
-        # The provider's own on/off switch. A level is a request to think, and this
-        # shape has no magnitude: "minimal" through "max" all send enabled, while
-        # `reasoning: off` (above) sends disabled.
         payload["thinking"] = {"type": "enabled"}
+        low_url = str(url or "").lower()
+        if (("z.ai" in low_url or "bigmodel.cn" in low_url)
+                and "clear_thinking" not in ((_endpoint_facts(url) or {}).get("drop") or ())):
+            payload.setdefault("clear_thinking", False)
+    elif mode == "enable_thinking":
+        payload["enable_thinking"] = True
+        budgets = CONFIG["llm"].get("thinking_budgets") or {}
+        if isinstance(budgets, dict) and budgets.get(level):
+            try:
+                tb = int(budgets[level])
+            except (TypeError, ValueError):
+                tb = 0
+            if tb > 0:
+                payload["thinking_budget"] = tb
     elif mode == "budget":
         budgets = CONFIG["llm"].get("thinking_budgets") or {}
         try:
@@ -26188,20 +26588,29 @@ class _ResponsesStreamAdapter:
 
 
 def _apply_reasoning_flags(payload, url):
-    """Merge `llm.reasoning_flags` when the endpoint has PROVEN it takes the echo back.
+    """Merge `llm.reasoning_flags` (and profile-seeded flags) when the endpoint takes the echo back.
 
     Z.AI's `clear_thinking: false` and Fireworks' `reasoning_history: "preserved"` are the
     documented paired flags: their docs say the echoed field is INERT without them, and an
-    ignored echo is not visible on the wire - so this is a config lever, never a vendor
-    branch, and it rides only where the endpoint already answered 'on'.
+    ignored echo is not visible on the wire - so this is a config/profile lever, never a
+    model-name branch, and it rides only where the endpoint already answered 'on'.
     """
-    flags = CONFIG["llm"].get("reasoning_flags")
-    if not isinstance(flags, dict) or not flags:
+    facts = _endpoint_facts(url) or {}
+    if facts.get("reasoning") != "on":
         return
-    if _endpoint_facts(url).get("reasoning") != "on":
+    seeded = facts.get("reasoning_flags")
+    cfg_flags = CONFIG["llm"].get("reasoning_flags")
+    merged = {}
+    if isinstance(seeded, dict):
+        merged.update(seeded)
+    if isinstance(cfg_flags, dict):
+        merged.update(cfg_flags)
+    if not merged:
         return
-    for k, v in flags.items():
-        payload.setdefault(k, v)
+    dropped = set(facts.get("drop") or ())
+    for k, v in merged.items():
+        if k not in dropped:
+            payload.setdefault(k, v)
 
 
 def apply_sampling(payload):
@@ -26754,9 +27163,26 @@ class Agent:
             log.warning("fork of %s failed: %s", session_key, e)
             return ""
         if session_key in (self.histories or {}):
-            self.histories[stem] = list(self.histories[session_key])
+            self.histories[stem] = copy.deepcopy(self.histories[session_key])
         log.info("[%s] forked to %s", session_key, stem)
         return stem
+
+    def _evict_idle_histories(self, keep_key=None, max_cached=64):
+        """Bound idle session histories in memory once persisted to disk."""
+        if len(self.histories) <= max_cached:
+            return
+        for k in list(self.histories.keys()):
+            if len(self.histories) <= max_cached:
+                break
+            if k == keep_key or k in self.live_usage:
+                continue
+            lk = self.locks.get(k)
+            if lk is not None and lk.locked():
+                continue
+            if not self._session_path(k).exists():
+                continue
+            self.histories.pop(k, None)
+            self._loaded.discard(k)
 
     def _save(self, key):
         try:
@@ -26764,6 +27190,7 @@ class Agent:
             atomic_write_text(self._session_path(key),
                               json.dumps(self._history(key),
                                          ensure_ascii=False))
+            self._evict_idle_histories(keep_key=key)
         except Exception as e:
             log.error("could not save session %s: %s", key, e)
 
@@ -26781,7 +27208,16 @@ class Agent:
 
     def _lock(self, key):
         with self._locks_guard:
-            return self.locks.setdefault(key, threading.Lock())
+            lk = self.locks.get(key)
+            if lk is None:
+                if len(self.locks) >= 256:
+                    for old_k in list(self.locks.keys()):
+                        if len(self.locks) < 192:
+                            break
+                        if old_k not in self.live_usage and not self.locks[old_k].locked():
+                            self.locks.pop(old_k, None)
+                lk = self.locks[key] = threading.Lock()
+            return lk
 
     def _run_lock_wait_secs(self):
         """How long a run waits for its session's lock before it stops waiting.
@@ -26812,10 +27248,19 @@ class Agent:
             return
         target = max(4, keep // 2)
         before = len(hist)
-        del hist[:before - target]
+        cut = max(0, before - target)
+        # Never cut inside a tool round or leave an orphan assistant/tool turn at index 0:
+        # advance to the next user boundary when one exists ahead of the tail exchange.
+        while cut < before - 1 and hist[cut].get("role") != "user":
+            cut += 1
+        if cut <= 0:
+            return
+        dropped = list(hist[:cut])
+        self._save_transcript(key, dropped, "history_trim")
+        del hist[:cut]
         log.info("[%s] history trimmed %d -> %d messages (block trim: a "
                  "front-drop invalidates the prefix cache, so this is done "
-                 "rarely and deeply, not every turn)", key, before, target)
+                 "rarely and deeply, not every turn)", key, before, len(hist))
 
     def _prior_run_unfinished(self, session_key):
         """Why the LAST run of this conversation looks unfinished, or "".
@@ -26910,17 +27355,41 @@ class Agent:
                          "a continuation and the conversation has %d turns - leaving it out",
                          session_key, _turns)
                 _unfinished = ""
-        v = volatile_context(session_key=session_key, atlas=atlas, shell=shell,
-                             prior_unfinished=_unfinished, question_consume=True)
+        st = run_state(session_key) if session_key else None
+        out = list(messages)
+        if out and out[-1].get("role") == "user" and _operator_user(out[-1]):
+            if str(out[-1].get("content") or "").startswith(_STATE_PREFIX):
+                return out                    # already carries a block: never two
+            v = volatile_context(session_key=session_key, atlas=atlas, shell=shell,
+                                 prior_unfinished=_unfinished, question_consume=True)
+            if st is not None:
+                st["_last_plan_shown"] = plan_render(session_key)
+                st["_last_spill_shown"] = spill_index_block(session_key)
+                st["_last_mint_shown"] = mint_offer_line(session_key)
+                st["_last_runway_bucket"] = 0
+            if v:
+                out.insert(len(out) - 1, {"role": "user", "content": v})
+            return attach_tool_images(out, session_key)
+
+        if volatile_context is _ORIG_VOLATILE_CONTEXT:
+            v = volatile_context(session_key=session_key, atlas=atlas, shell=False,
+                                 prior_unfinished="", question_consume=True, mid_run=True)
+        else:
+            v = volatile_context(session_key=session_key, atlas=atlas, shell=shell,
+                                 prior_unfinished=_unfinished, question_consume=True)
         if not v:
-            return attach_tool_images(messages, session_key)
-        if messages and messages[-1].get("role") == "user":
-            if str(messages[-1].get("content") or "").startswith(_STATE_PREFIX):
-                return messages               # already carries a block: never two
-            out = list(messages)
+            return attach_tool_images(out, session_key)
+        if out and out[-1].get("role") == "tool":
+            prev_c = str(out[-1].get("content") or "")
+            if _STATE_PREFIX not in prev_c:
+                out[-1] = {**out[-1], "content": (prev_c + "\n\n" + v) if prev_c else v}
+            return attach_tool_images(out, session_key)
+        if out and out[-1].get("role") == "user":
+            if str(out[-1].get("content") or "").startswith(_STATE_PREFIX):
+                return out
             out.insert(len(out) - 1, {"role": "user", "content": v})
             return attach_tool_images(out, session_key)
-        return attach_tool_images(messages + [{"role": "user", "content": v}],
+        return attach_tool_images(out + [{"role": "user", "content": v}],
                                   session_key)
 
     def _conversation_token_est(self, messages):
@@ -27161,9 +27630,19 @@ class Agent:
                     "below the %d this build needs to work in; raise it to at least "
                     "%d." % (budget, ENVELOPE_MIN_BUDGET, ENVELOPE_MIN_BUDGET))
         else:
-            budget, source = 8000, "assumed"
-            reply = min(cfg_max or 2048, 2048)
-            window = budget + static + reply
+            learned_out = int(((_endpoint_facts(base) or {}).get("max_output_tokens")) or 0)
+            if not _is_local_url(base):
+                window, source = 131072, "assumed"
+                reply = min(cfg_max or 16384, 16384)
+                if learned_out > 0:
+                    reply = min(reply, learned_out)
+                budget = max(0, window - static - reply)
+            else:
+                budget, source = 8000, "assumed"
+                reply = min(cfg_max or 2048, 2048)
+                if learned_out > 0:
+                    reply = min(reply, learned_out)
+                window = budget + static + reply
             log.warning("could not detect the endpoint's context length — assuming "
                         "a %s-token window. Set llm.max_context_tokens in "
                         "config.json to say otherwise.%s", window,
@@ -27465,10 +27944,21 @@ class Agent:
                 for m in dropped:
                     if m.get("role") == "system":
                         continue
-                    fh.write(json.dumps({"t": stamp, "why": reason, "role": m.get("role"),
-                                         "content": m.get("content"),
-                                         "tool_calls": m.get("tool_calls")},
-                                        ensure_ascii=False) + "\n")
+                    _c = m.get("content")
+                    if isinstance(_c, str):
+                        _c = scrub(_c)
+                    _rc = m.get("reasoning_content")
+                    _tcs = m.get("tool_calls")
+                    if _tcs is not None:
+                        try:
+                            _tcs = json.loads(scrub(json.dumps(_tcs, ensure_ascii=False)))
+                        except Exception:
+                            _tcs = None
+                    _row = {"t": stamp, "why": reason, "role": m.get("role"),
+                            "content": _c, "tool_calls": _tcs}
+                    if isinstance(_rc, str) and _rc:
+                        _row["reasoning_content"] = scrub(_rc)
+                    fh.write(json.dumps(_row, ensure_ascii=False) + "\n")
             log.info("[%s] transcript: %d dropped message(s) written to %s before %s",
                      key, len(dropped), path.name, reason)
         except Exception as e:
@@ -27904,6 +28394,8 @@ class Agent:
             waited_after_429 = False
             dropped_fields = set()
             handled_reasoning_400 = False
+            handled_vision_400 = False
+            handled_cap_400 = False
             # Set when a tools+reasoning_effort 400 has been answered by switching this
             # call to the endpoint's /responses sibling - tried once, never in a loop.
             responses_escalated = False
@@ -27915,6 +28407,7 @@ class Agent:
                 if cap:
                     payload[cap_field] = cap
                 t0 = time.time()
+                sstats = None
                 try:
                     use_stream = bool(stream_on and url not in _STREAM_UNSUPPORTED
                                       and payload.get("stream"))
@@ -28026,8 +28519,30 @@ class Agent:
                     status = _http_status(e)
                     body = _http_body(e)
                     secs = time.time() - t0
+                    if (status == 400 and cap and not handled_cap_400
+                            and re.search(r"\b(?:max_tokens|max_completion_tokens|max_output_tokens)\b",
+                                          body, re.I)):
+                        _m_lim = re.search(
+                            r"(?:<=|at most|maximum[^\d]{0,24}|less than(?: or equal to)?|"
+                            r"exceed[^\d]{0,24}|\[\s*\d+\s*,\s*)(\d{3,6})\b",
+                            body, re.I)
+                        _parsed_lim = int(_m_lim.group(1)) if _m_lim else 0
+                        if 512 <= _parsed_lim < cap:
+                            handled_cap_400 = True
+                            cap = _parsed_lim
+                            _endpoint_note(url, max_output_tokens=_parsed_lim)
+                            _record_attempt(usage, url, "retry",
+                                            f"400 clamped {cap_field} to {_parsed_lim}: {body}",
+                                            secs)
+                            log.warning("LLM %s caps %s at %d - clamping and retrying",
+                                        url, cap_field, _parsed_lim)
+                            last_err = e
+                            continue
                     if (status == 400 and cap_field == "max_tokens"
-                            and re.search(r"\bmax_tokens\b", body)):
+                            and re.search(r"\bmax_tokens\b", body)
+                            and re.search(r"max_completion_tokens|unsupported|not supported|"
+                                          r"unrecognized|unknown|invalid parameter",
+                                          body, re.I)):
                         # Some providers (OpenAI's newer models, Azure) reject the
                         # legacy `max_tokens` and NAME it in the 400. The optional-field
                         # scan below can only DROP a field it is told about, and
@@ -28047,6 +28562,36 @@ class Agent:
                         log.warning("LLM %s rejected max_tokens with a 400 - retrying "
                                     "the same endpoint with max_completion_tokens",
                                     url)
+                        last_err = e
+                        continue
+                    if (status == 400 and not handled_vision_400 and wire == "chat"
+                            and any(isinstance(m.get("content"), list)
+                                    and any(isinstance(p, dict) and p.get("type") == "image_url"
+                                            for p in m["content"])
+                                    for m in (payload.get("messages") or ())
+                                    if isinstance(m, dict))
+                            and re.search(r"image_url|image input|support[s]? image|"
+                                          r"multimodal|vision", body, re.I)):
+                        handled_vision_400 = True
+                        _remember_vision(url, False, "400")
+                        _IMAGE_INPUT_CACHE.clear()
+                        _stripped = []
+                        for _m in (payload.get("messages") or ()):
+                            if isinstance(_m, dict) and isinstance(_m.get("content"), list):
+                                _txt_parts = [str(p.get("text") or "")
+                                              for p in _m["content"]
+                                              if isinstance(p, dict) and p.get("type") == "text"]
+                                _txt_parts.append("[image omitted: the endpoint rejected image input]")
+                                _stripped.append({**_m, "content": "\n".join(x for x in _txt_parts if x)})
+                            else:
+                                _stripped.append(_m)
+                        payload["messages"] = _stripped
+                        _model_notice(url, "vision_400",
+                                      "this endpoint rejected image input; the harness switched "
+                                      "it to text-only - nothing to set")
+                        _record_attempt(usage, url, "retry", f"400 rejected image_url: {body}", secs)
+                        log.warning("LLM %s rejected image_url with 400 - recorded vision=false "
+                                    "and retrying text-only", url)
                         last_err = e
                         continue
                     _r400 = _reasoning_400_verdict(body) if status == 400 else None
@@ -28093,7 +28638,11 @@ class Agent:
                         # The endpoint just said which way it wants the field. Remember the
                         # answer per endpoint - one call once, then never again.
                         handled_reasoning_400 = True
-                        _endpoint_note(url, reasoning=_r400)
+                        _prev_r = (_endpoint_facts(url) or {}).get("reasoning")
+                        if _r400 == "on" and _prev_r == "on":
+                            _endpoint_note(url, reasoning="on", complete_message=True)
+                        else:
+                            _endpoint_note(url, reasoning=_r400)
                         _model_notice(url, "reasoning_%s" % _r400, {
                             "on": ("this endpoint requires reasoning_content back; the "
                                    "harness keeps and replays the complete assistant "
@@ -28108,7 +28657,8 @@ class Agent:
                         if _r400 == "none":
                             # Cannot have tools AND an effort: the effort goes (when the
                             # /responses escalation above applied, that already retried).
-                            for _fk in ("reasoning_effort", "reasoning", "thinking"):
+                            for _fk in ("reasoning_effort", "reasoning", "thinking",
+                                        "enable_thinking", "thinking_budget"):
                                 payload.pop(_fk, None)
                         elif wire == "chat":
                             # Only the chat body carries `messages`; the Responses body
@@ -28133,8 +28683,9 @@ class Agent:
                                              "prompt_cache_key",
                                              "return_progress", "sse_ping_interval",
                                              "stream", "tool_choice",
-                                             "thinking", "reasoning",
-                                             "reasoning_effort")
+                                             "thinking", "enable_thinking",
+                                             "thinking_budget", "clear_thinking",
+                                             "reasoning", "reasoning_effort")
                                  if k in payload and k not in dropped_fields
                                  and re.search(r"\b%s\b" % re.escape(k), body)]
                         if named:
@@ -28317,8 +28868,13 @@ class Agent:
                             # it. A wall sample is kept, but only until this endpoint has
                             # said how fast it decodes.
                             _rate = _decode_rate_from_timings(data.get("timings"), _got_c)
+                            _stream_gen = (
+                                secs - float(sstats["ttft"])
+                                if (sstats and sstats.get("ttft") is not None) else 0.0)
                             if _rate > 0:
                                 _note_decode_rate(url, _rate)
+                            elif _got_c > 1 and _stream_gen >= 0.05:
+                                _note_decode_rate(url, _got_c / _stream_gen)
                             else:
                                 _note_decode_rate(url, _got_c / secs, wall=True)
                     else:
@@ -29041,6 +29597,8 @@ class Agent:
             # "no continuation" setting back into 2 (caught by a suite).
             _seg_cap = 2 if _seg_raw is None else max(0, int(_seg_raw))
             reset_read_counts(session_key)
+            if not depth:
+                _web_reset_run_quarantine(session_key)
             # Fresh runway for this run; the PLAN survives, so a run that landed on the
             # budget hands its open steps to the next one instead of losing them.
             _run = run_state(session_key, create=True)
@@ -29065,7 +29623,9 @@ class Agent:
             # or verified. The plan deliberately survives (a continuation hands it on).
             _changes_clear(session_key)
             for _k in ("changes", "done_ok", "done_fail", "done_challenged",
-                       "tests_last", "shell_mutations"):
+                       "tests_last", "shell_mutations",
+                       "_last_plan_shown", "_last_spill_shown",
+                       "_last_mint_shown", "_last_runway_bucket"):
                 _run.pop(_k, None)
             # Generated on the host, never shipped in a package. One stat per run once the
             # file exists; a fresh install gets a draft it can correct. It must never be able
@@ -29309,8 +29869,8 @@ class Agent:
                                      session_key, _run["announced"], len(tool_calls))
                     if not tool_calls:
                         if reply.pop("_tool_call_truncated", False):
-                            if nudged < nudge_retries and (now_mono() - t0) < max_seconds:
-                                nudged += 1
+                            if _no_call_used < _nudge_cap and (now_mono() - t0) < max_seconds:
+                                _no_call_used += 1
                                 messages.append({"role": "user", "content": (
                                     "[HARNESS: your tool call was cut off at the output "
                                     "limit, so it did not run. Reissue it with a smaller "
@@ -29428,8 +29988,7 @@ class Agent:
                         # never fetched. No promise, no change claim - just measured
                         # values with nothing behind them (see _RESULT_CLAIM_RX).
                         _claimed = (not _promised and not _fragmented and calls == 0
-                                    and not _CLAIM_CALLOUT_RX.match(_promise)
-                                    and bool(_RESULT_CLAIM_RX.search(_promise)))
+                                    and _has_unbacked_result_claim(_promise, user_text))
                         # A call written as TEXT (a fence, tool_code, default_api:...)
                         # arrives as prose with zero structured calls: name the exact
                         # mistake once instead of letting the generic nudge cover it.
@@ -29915,7 +30474,16 @@ class Agent:
                         # a model re-issued the same shell read 6-8 times per
                         # conversation, on both the local and the cloud model).
                         # Hand back the result we already have instead.
-                        if dedupe_after:
+                        _is_live_poll = False
+                        if name == "process":
+                            try:
+                                _pact = str((json.loads(raw_args or "{}") or {})
+                                            .get("action") or "").strip().lower()
+                            except Exception:
+                                _pact = ""
+                            _is_live_poll = _pact in ("", "status", "output", "poll",
+                                                      "wait", "list", "log", "tail")
+                        if dedupe_after and not _is_live_poll:
                             # ONE KEY, BOTH GUARDS. This read used `(name, raw_args)` - the RAW
                             # argument STRING - while every entry is WRITTEN under _call_sig()'s
                             # canonical form, so the refusal only ever fired when the model's own
@@ -34959,12 +35527,16 @@ def reasoning_command(session_key, arg, llm_url=""):
         wire = {"effort": "reasoning_effort",
                 "responses": "reasoning.effort",
                 "budget": "thinking.budget_tokens",
-                "thinking": "thinking.type"}[
+                "thinking": "thinking.type",
+                "enable_thinking": "enable_thinking"}[
                     str(CONFIG["llm"].get("reasoning_mode") or "auto")
                     if str(CONFIG["llm"].get("reasoning_mode") or "auto")
-                    in ("effort", "responses", "budget", "thinking")
+                    in ("effort", "responses", "budget", "thinking", "enable_thinking")
                     else ("responses" if "/responses" in str(url)
                           else "budget" if "anthropic" in str(url).lower()
+                          else "enable_thinking" if "dashscope" in str(url).lower()
+                          else "thinking" if ("z.ai" in str(url).lower()
+                                              or "bigmodel.cn" in str(url).lower())
                           else "effort")]
         return ("\U0001f9e0 Reasoning effort for this conversation: **%s** "
                 "(sent as `%s`)." % (arg, wire))
@@ -47776,8 +48348,8 @@ def envelope_facts():
 
 def cli_banner():
     name = "tinycmdr %s" % VERSION
-    if "BUILD" in globals():          # the console build sets BUILD; the bot does not
-        name += " (%s build)" % BUILD
+    if globals().get("BUILD"):        # the console build sets BUILD; the bot does not
+        name += " (%s build)" % globals()["BUILD"]
     # The screen is taken FIRST, before anything measures or logs: tui_screen() is
     # what detaches the console log handler, and envelope_facts() logs a line
     # ("context: server reports ...") whose INFO record otherwise lands above the
@@ -54238,6 +54810,7 @@ def _env_set(name, value):
         os.chmod(ENV_FILE, 0o600)
     except OSError:
         pass
+    _DOTENV_KEYS.add(name)
     if len(value) >= 6 and _SECRET_NAME_RX.search(name):
         if hasattr(_SECRETS, "add"):
             _SECRETS.add(value)
@@ -54263,6 +54836,7 @@ def _env_unset(name):
                 os.chmod(ENV_FILE, 0o600)
             except OSError:
                 pass
+    _DOTENV_KEYS.discard(name)
     os.environ.pop(name, None)
     return removed
 

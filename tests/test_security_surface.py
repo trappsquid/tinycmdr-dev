@@ -509,6 +509,71 @@ try:
     _pout = _pmod.run({"path": str(_env_p), "old_string": "K=1", "new_string": "K=2"}, _pctx)
     check("tools/patch.py refuses editing .env under file_path_gate",
           _pout.startswith("REFUSED"), _pout)
+
+    # S1: reasoning_content and archived transcripts must scrub secrets before persistence.
+    _tmp_env2 = fb.ENV_FILE
+    fb.ENV_FILE = work / ".env"
+    try:
+        fb._env_set("CUSTOM_CLOUD_SECRET", "sk-secret-reasoning-998877")
+        _hmsg = fb._history_assistant({
+            "role": "assistant",
+            "content": "clean reply",
+            "reasoning_content": "checked token sk-secret-reasoning-998877 in memory",
+        }, "clean reply")
+        check("_history_assistant scrubs secrets inside reasoning_content",
+              "sk-secret-reasoning-998877" not in (_hmsg.get("reasoning_content") or ""),
+              _hmsg)
+        fb.AGENT._save_transcript("scrub-sess", [{
+            "role": "assistant",
+            "content": "body sk-secret-reasoning-998877",
+            "reasoning_content": "think sk-secret-reasoning-998877",
+            "tool_calls": [{"id": "t1", "function": {
+                "name": "shell", "arguments": '{"command":"echo sk-secret-reasoning-998877"}'}}],
+        }], "unit_test")
+        _tr_file = fb.SESSIONS_DIR / "scrub-sess.transcript.jsonl"
+        _tr_raw = _tr_file.read_text(encoding="utf-8") if _tr_file.exists() else ""
+        check("_save_transcript scrubs content, reasoning_content, and tool_calls",
+              bool(_tr_raw) and "sk-secret-reasoning-998877" not in _tr_raw, _tr_raw[:240])
+
+        # S2: _child_env strips .env-loaded keys, SUDO_PASSWORD, and configured api_key_env,
+        # while honoring agent.expose_env and extra_keep (manifest requires_env).
+        _saved_os = {k: fb.os.environ.get(k) for k in (
+            "CUSTOM_CLOUD_SECRET", "SUDO_PASSWORD", "ALT_PROVIDER_KEY",
+            "EXPOSED_WORK_VAR", "MANIFEST_NEEDED_KEY")}
+        _saved_expose = fb.CONFIG["agent"].get("expose_env")
+        _saved_fbs = list(fb.CONFIG["llm"].get("fallbacks") or [])
+        try:
+            (work / ".env").write_text(
+                "CUSTOM_CLOUD_SECRET=sk-secret-reasoning-998877\n"
+                "EXPOSED_WORK_VAR=allowed-val\n"
+                "MANIFEST_NEEDED_KEY=manifest-val\n", encoding="utf-8")
+            fb._load_env_file()
+            fb.os.environ["SUDO_PASSWORD"] = "root-pass-xyz"
+            fb.os.environ["ALT_PROVIDER_KEY"] = "alt-key-xyz"
+            fb.CONFIG["llm"]["fallbacks"] = [
+                {"base_url": "https://api.example.com/v1", "model": "m",
+                 "api_key_env": "ALT_PROVIDER_KEY"}]
+            fb.CONFIG["agent"]["expose_env"] = ["EXPOSED_WORK_VAR"]
+            _cenv = fb._child_env(extra_keep=("MANIFEST_NEEDED_KEY",))
+            check("_child_env strips .env keys, SUDO_PASSWORD, and configured api_key_env",
+                  "CUSTOM_CLOUD_SECRET" not in _cenv
+                  and "SUDO_PASSWORD" not in _cenv
+                  and "ALT_PROVIDER_KEY" not in _cenv, sorted(_cenv.keys()))
+            check("_child_env preserves PATH, agent.expose_env, and manifest requires_env",
+                  "PATH" in _cenv
+                  and _cenv.get("EXPOSED_WORK_VAR") == "allowed-val"
+                  and _cenv.get("MANIFEST_NEEDED_KEY") == "manifest-val")
+        finally:
+            for _k, _v in _saved_os.items():
+                if _v is None:
+                    fb.os.environ.pop(_k, None)
+                else:
+                    fb.os.environ[_k] = _v
+            fb.CONFIG["agent"]["expose_env"] = _saved_expose or []
+            fb.CONFIG["llm"]["fallbacks"] = _saved_fbs
+    finally:
+        fb.ENV_FILE = _tmp_env2
+        fb._refresh_secrets()
 finally:
     shutil.rmtree(work, ignore_errors=True)
 

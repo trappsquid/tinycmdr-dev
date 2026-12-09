@@ -88,32 +88,8 @@
         "memory_concept_max_chars": 8000
       }
     },
-    "_window_profiles": "Caps for a WINDOW BAND, keyed by the window the endpoint actually serves. `profiles` above follows the model's NAME, which cannot help the common self-hosted case: the same box restarted with a different quantisation or slot count, or a model whose name says nothing about its window. The SMALLEST band at least as large as the served window wins (a box serving 12288 takes the 16384 entry). Each budget cap is resolved for the REQUEST's own window when it is read, so two lanes on different endpoints at the same time each read their own band. Only budget caps can be banded - the character caps that scale with the window, `history_exchanges`, `digest_lines`, `tool_carry` and `atlas_max_chars`; any other key in a band is named in the log and ignored. The three below are the documented starting point for a small self-hosted model - delete them to get the window-scaled defaults, which already shrink every character cap to window/8. The character caps are ceilings: on an 8k window they clamp at 1024, which is the point. A band CAPS the character budgets only - it never widens the window, so it cannot fix a cloud endpoint the harness is running on its assumed 8000 (which lands in the 16384 band and gets small-model caps). Only `llm.max_context_tokens` sets the window; put the provider's documented number there.",
-    "window_profiles": {
-      "8192": {
-        "tool_carry": false,
-        "history_exchanges": 4,
-        "digest_lines": 12,
-        "notes_max_chars": 1500,
-        "atlas_max_chars": 1200,
-        "tool_output_max_chars": 2000,
-        "fetch_max_chars": 2000
-      },
-      "16384": {
-        "history_exchanges": 8,
-        "digest_lines": 24,
-        "notes_max_chars": 3000,
-        "tool_output_max_chars": 4000,
-        "fetch_max_chars": 4000
-      },
-      "32768": {
-        "history_exchanges": 12,
-        "digest_lines": 40,
-        "notes_max_chars": 6000,
-        "tool_output_max_chars": 8000,
-        "fetch_max_chars": 8000
-      }
-    },
+    "_window_profiles": "Caps for a WINDOW BAND, keyed by the window the endpoint actually serves. `profiles` above follows the model's NAME, which cannot help the common self-hosted case: the same box restarted with a different quantisation or slot count, or a model whose name says nothing about its window. The SMALLEST band at least as large as the served window wins (a box serving 12288 takes a 16384 entry). Each budget cap is resolved for the REQUEST's own window when it is read, so two lanes on different endpoints at the same time each read their own band. Only budget caps can be banded - the character caps that scale with the window, `history_exchanges`, `digest_lines`, `tool_carry` and `atlas_max_chars`; any other key in a band is named in the log and ignored. Empty by default, because the window-scaled defaults already shrink every character cap to window/8 on a small window while letting large windows use the one-shot ceiling; add bands such as {\"8192\": {\"history_exchanges\": 4, \"tool_output_max_chars\": 2000}} on a small self-hosted box when you want tighter caps.",
+    "window_profiles": {},
     "_comment_reasoning": "reasoning: auto sends no reasoning field at all, which is the honest default - a server keeps its own. A level (minimal, low, medium, high, xhigh, max) asks for it in whatever shape the endpoint takes: reasoning_effort for an OpenAI-compatible /chat/completions, reasoning.effort for /responses, thinking.budget_tokens for an Anthropic-style endpoint. llm.reasoning_mode forces a shape: auto | effort | responses | budget | thinking, where thinking sends the provider's binary {\"type\": \"enabled\"|\"disabled\"} switch (a DeepSeek-class chat endpoint and the vendors that copied it) - auto never picks it, because a provider that does not take the field answers 400 and the harness would spend that round-trip once. llm.reasoning_wire remaps a level's spelling; llm.thinking_budgets overrides the Anthropic token table.",
     "reasoning": "auto",
     "reasoning_mode": "auto",
@@ -143,7 +119,8 @@
     "enabled": true,
     "host": "127.0.0.1",
     "port": 8790,
-    "a2a_policy": "full"
+    "a2a_policy": "full",
+    "private_cidrs": []
   },
   "search": {
     "_comment": "Web search for the web_search tool. `providers` is tried in order; each entry names its own endpoint (url) and the .env variable that holds its key (api_key_env). ONE provider ships - anysearch, which answers without a key. A `searxng` entry pointing at a box on your LAN is the only shape whose traffic stays on your network, and it is added with `tinycmdr search add <url>` (nothing that needs a key is shipped: a host should never hold an entry it was not asked for). `allow_cloud_egress` is ON by default - a box with providers configured wants to search, and a silent refusal reads as a broken tool; set it false to REFUSE every off-LAN provider, which also refuses fetch_url for a URL off this network. A searxng provider never needs the flag. The installers ask (--search-egress), setup asks, and .env can carry TINYCMDR_SEARCH_EGRESS / TINYCMDR_SEARCH_PROVIDERS instead.",
@@ -190,7 +167,7 @@
     "field_notes_max": 2,
     "verify_after_write": true,
     "verify_max_bytes": 2000000,
-    "_comment_tool_carry": "Carried tool results (ON by default since 1.0.0). A session's earlier tool results can ride into the next run of the same session, bounded per result and in total, newest first, deduped by tool and arguments, age-stamped and marked when a file has changed since it was read. Measured on a live install: the later runs of a session re-bought 80% and 78% less source text, on four measured runs per leg. It ships OFF, because the failure mode that matters - answering from stale carried text - is the least tested thing here; a host that wants it sets tool_carry true. Evidence: one install runs it on deliberately so the live log keeps producing data.",
+    "_comment_tool_carry": "Carried tool results (ON by default since 1.0.0). A session's earlier tool results can ride into the next run of the same session, bounded per result and in total, newest first, deduped by tool and arguments, age-stamped and marked when a file has changed since it was read. Measured on a live install: the later runs of a session re-bought 80% and 78% less source text, on four measured runs per leg. Set tool_carry false on a host where you want each run to start with no carried tool results.",
     "tool_carry": true,
     "tool_carry_chars": 8000,
     "_comment_disclosure": "Tool disclosure. The request carries a small always-visible tool set (the five primitives plus the doors the standing instructions name) and the rest is revealed on demand: find_tools asks for what you want, or the agent simply calls a tool by name and the harness honours it and keeps it for the session. Re-measured 2026-10-03 (2,087 calls / 133 runs): the visible schemas are 1,702 of the 5,709 static tokens, and 79.5% of calls hit the five primitives, so this is still the biggest single saving per call. core_tools overrides the visible list; tool_disclosure false sends the whole registry again, which is the rollback. reveal_ttl_secs expires a revealed schema after that many seconds without a call (the name stays listed and a call re-reveals it); 0 disables the decay.",
@@ -205,7 +182,8 @@
     "_comment_shell_facts": "States this process's rights in the trailing block on the first turn of a run: elevated or not, and what that means for admin-only work. Measured reason: a console build launched from an ordinary terminal on an administrator account hit Access is denied and reported it as a mystery. An account being an administrator is not the same as the process being elevated (UAC gives an admin two tokens).",
     "shell_facts": true,
     "_comment_event_log": "Append one JSONL line per event to sessions/<key>.events.jsonl: run start/end, tool call, tool result WITH its outcome, and reveal/eject when the wire's tool block changes, arguments scrubbed and digested rather than stored raw. SHADOW ONLY - nothing reads it back yet and no prompt or history derives from it, so turning it on changes no behaviour. Off unless you ask for it; a host that enables it can compare the events against tinycmdr.log.",
-    "event_log": true,
+    "event_log": false,
+    "expose_env": [],
     "atlas_enabled": true,
     "atlas_file": "atlas.md",
     "atlas_max_chars": 2400,

@@ -295,7 +295,8 @@ def _suite_add_flow():
         fbs = (cfg.get("llm") or {}).get("fallbacks") or []
         check(rc == 0 and len(fbs) == 1,
               "the endpoint was added (%r, %r)" % (rc, fbs))
-        check("profile: Kimi K3" in out and "seeded: reasoning, window" in out,
+        check("profile: Kimi K3" in out
+              and "seeded: complete_message, reasoning, window" in out,
               "the add says which row it used and what it seeded (%r)" % out)
         facts = mod._endpoint_facts(url)
         check(facts.get("reasoning") == "on" and facts.get("window") == 1000000,

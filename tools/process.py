@@ -313,9 +313,24 @@ _ENV_SECRET_WORDS = ("TOKEN", "API_KEY", "SECRET", "PASSWORD",
 
 def _scrubbed_env():
     """This process's environment minus the harness's own secrets."""
+    dotenv_keys = set()
+    env_file = BASE / ".env"
+    try:
+        if env_file.is_file():
+            for ln in env_file.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                ln = ln.strip()
+                if ln and not ln.startswith("#") and "=" in ln:
+                    k = ln.split("=", 1)[0].strip()
+                    if k:
+                        dotenv_keys.add(k.upper())
+    except OSError:
+        pass
+    dotenv_keys.add("SUDO_PASSWORD")
     out = {}
     for key, value in os.environ.items():
         upper = str(key).upper()
+        if upper in dotenv_keys:
+            continue
         if upper.startswith("TINYCMDR_COHORT_"):
             continue
         if upper.startswith("TINYCMDR_") and any(

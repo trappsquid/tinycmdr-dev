@@ -432,6 +432,107 @@ def main():
     check("the changelog reads newest-first (each section above the older one)",
           not _swaps, _swaps[:4])
 
+    # ---- no undefined globals or uninitialized AugAssign locals in code -----------------
+    import builtins
+    import symtable
+    _builtins = (set(dir(builtins))
+                 | {"__file__", "__name__", "__doc__", "__package__", "__spec__",
+                    "__annotations__", "WindowsError"})
+    _undef_globals = []
+    _unbound_aug = []
+    for _py in [BASE / "tinycmdr.py", *sorted((BASE / "tools").glob("*.py"))]:
+        _src = _py.read_text(encoding="utf-8")
+        _top = symtable.symtable(_src, str(_py), "exec")
+        _top_def = ({s.get_name() for s in _top.get_symbols()
+                     if s.is_assigned() or s.is_imported() or s.is_namespace()}
+                    | _builtins)
+
+        def _walk_sym(tbl, enc, py_name=_py.name, top_def=_top_def):
+            here = {s.get_name() for s in tbl.get_symbols()
+                    if s.is_assigned() or s.is_imported()
+                    or s.is_parameter() or s.is_namespace()}
+            vis = enc | (here if tbl.get_type() != "class" else set())
+            for s in tbl.get_symbols():
+                nm = s.get_name()
+                if nm.startswith("."):
+                    continue
+                if s.is_referenced() and (s.is_global()
+                                          or (not s.is_local() and not s.is_free())):
+                    if nm not in top_def and nm not in vis:
+                        _undef_globals.append("%s:%d:%s:%s"
+                                              % (py_name, tbl.get_lineno(),
+                                                 tbl.get_name(), nm))
+            for ch in tbl.get_children():
+                _walk_sym(ch, vis)
+
+        _walk_sym(_top, set())
+        _tree = ast.parse(_src, str(_py))
+        _top_seen = {}
+        for _top_node in _tree.body:
+            if isinstance(_top_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if _top_node.name in _top_seen:
+                    _undef_globals.append("DUPLICATE_TOP_DEF:%s:%s:%d+%d"
+                                          % (_py.name, _top_node.name,
+                                             _top_seen[_top_node.name], _top_node.lineno))
+                _top_seen[_top_node.name] = _top_node.lineno
+        for _fn in ast.walk(_tree):
+            if not isinstance(_fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            _stores = {a.arg for a in (_fn.args.posonlyargs + _fn.args.args
+                                       + _fn.args.kwonlyargs)}
+            if _fn.args.vararg:
+                _stores.add(_fn.args.vararg.arg)
+            if _fn.args.kwarg:
+                _stores.add(_fn.args.kwarg.arg)
+            _augs = {}
+
+            def _scan_fn(nd, stores=_stores, augs=_augs):
+                if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                   ast.ClassDef, ast.Lambda)):
+                    if hasattr(nd, "name"):
+                        stores.add(nd.name)
+                    for d in getattr(nd, "decorator_list", ()):
+                        _scan_fn(d)
+                    if hasattr(nd, "args"):
+                        for d in (nd.args.defaults or []) + [
+                                x for x in (nd.args.kw_defaults or []) if x is not None]:
+                            _scan_fn(d)
+                    return
+                if isinstance(nd, (ast.Global, ast.Nonlocal)):
+                    stores.update(nd.names)
+                    return
+                if isinstance(nd, (ast.ListComp, ast.SetComp,
+                                   ast.DictComp, ast.GeneratorExp)):
+                    for sub in ast.walk(nd):
+                        if isinstance(sub, ast.NamedExpr) and isinstance(sub.target, ast.Name):
+                            stores.add(sub.target.id)
+                    return
+                if isinstance(nd, ast.AugAssign) and isinstance(nd.target, ast.Name):
+                    augs.setdefault(nd.target.id, nd.lineno)
+                    _scan_fn(nd.value)
+                    return
+                if isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Store):
+                    stores.add(nd.id)
+                    return
+                if isinstance(nd, (ast.Import, ast.ImportFrom)):
+                    for al in nd.names:
+                        stores.add(al.asname or al.name.split(".")[0])
+                    return
+                if isinstance(nd, ast.ExceptHandler) and nd.name:
+                    stores.add(nd.name)
+                for ch in ast.iter_child_nodes(nd):
+                    _scan_fn(ch)
+
+            for _st in _fn.body:
+                _scan_fn(_st)
+            for _nm, _ln in _augs.items():
+                if _nm not in _stores:
+                    _unbound_aug.append("%s:%d:%s:%s" % (_py.name, _ln, _fn.name, _nm))
+    check("no undefined global references exist in tinycmdr.py or tools/*.py",
+          not _undef_globals, _undef_globals[:8])
+    check("no local variable is augmented without initialization in tinycmdr.py or tools/*.py",
+          not _unbound_aug, _unbound_aug[:8])
+
     print("\n%s" % ("all contract checks passed" if not FAILS
                     else "FAILED: %d" % len(FAILS)))
     return 1 if FAILS else 0

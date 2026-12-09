@@ -4780,6 +4780,138 @@ def test_responses_bare_error_event():
           (kind, payload))
 
 
+def test_audit_regressions_truncated_call_cache_footer_fork_and_poll():
+    """Covers truncated tool-call recovery (B1), large-window mem_limit_chars (B2),
+    deep-copied fork & user-aligned history trim (B5), frozen Call-1 state + mid-run
+    tool-footer deltas (H1), operator-hex result-claim exclusion (H7), and live process
+    poll dedupe exemption (H8)."""
+    # B1: _tool_call_truncated in Agent.run recovers without UnboundLocalError.
+    fb.CONFIG["agent"]["max_steps"] = 10
+    fb.CONFIG["agent"]["nudge_retries"] = 2
+    out, calls, payloads = _scripted_run([
+        {"role": "assistant", "content": "", "_tool_call_truncated": True},
+        {"role": "assistant", "content": "Recovered cleanly after truncated arguments."},
+    ])
+    check("truncated tool call nudges cleanly without UnboundLocalError",
+          "Recovered cleanly" in out and len(payloads) == 2, (out, len(payloads)))
+
+    # B2: large assumed window never shrinks mem_limit_chars below configured defaults,
+    # even when window_profiles carries a 16k band override.
+    _orig_aw = fb._assumed_window
+    _orig_wp = fb.CONFIG["agent"].get("window_profiles")
+    try:
+        fb.CONFIG["agent"]["window_profiles"] = {"16384": {"tool_output_max_chars": 6000}}
+        fb._assumed_window = lambda: 131072
+        _configured = int(fb.CONFIG["agent"].get("tool_output_max_chars") or 10000)
+        _cap = fb.mem_limit_chars("tool_output_max_chars", 10000, ceiling=120000)
+        check("131k assumed window never shrinks tool_output_max_chars to the 16k profile",
+              _cap >= _configured and _cap > 6000, (_cap, _configured))
+    finally:
+        fb._assumed_window = _orig_aw
+        fb.CONFIG["agent"]["window_profiles"] = _orig_wp or {}
+
+    # B5: fork deep-copies message dicts, and _trim_history aligns to a user turn & archives.
+    _src_key = "fork-src-probe"
+    fb.AGENT.histories[_src_key] = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi", "meta": {"nested": [1, 2]}},
+    ]
+    fb.AGENT._save(_src_key)
+    _forked = fb.AGENT.fork(_src_key, "fork-dst-probe")
+    fb.AGENT.histories[_forked][1]["meta"]["nested"].append(3)
+    check("Agent.fork deep-copies message dicts so mutating the fork leaves the source intact",
+          fb.AGENT.histories[_src_key][1]["meta"]["nested"] == [1, 2],
+          fb.AGENT.histories[_src_key])
+
+    _trim_key = "trim-align-probe"
+    _saved_ex = fb.CONFIG["agent"].get("history_exchanges")
+    try:
+        fb.CONFIG["agent"]["history_exchanges"] = 2
+        fb.AGENT.histories[_trim_key] = [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "tc1", "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "tc1", "content": "orphan-if-cut-here"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "u3"},
+            {"role": "assistant", "content": "a3"},
+        ]
+        fb.AGENT._trim_history(_trim_key)
+        _rem = fb.AGENT.histories[_trim_key]
+        _tr_p = fb.SESSIONS_DIR / f"{_trim_key}.transcript.jsonl"
+        check("_trim_history lands on a user message boundary (never an orphan tool message)",
+              bool(_rem) and _rem[0].get("role") == "user", _rem[:2])
+        check("_trim_history archives dropped messages to .transcript.jsonl",
+              _tr_p.exists() and "u1" in _tr_p.read_text(encoding="utf-8"))
+    finally:
+        fb.CONFIG["agent"]["history_exchanges"] = _saved_ex
+
+    # H1: Mid-run tool steps share a byte-identical prefix across Calls 2..N, and no
+    # trailing role='user' state turn is appended after role='tool'.
+    probe = TMP / "cache_prefix_probe.txt"
+    probe2 = TMP / "cache_prefix_probe2.txt"
+    probe.write_text("prefix-ok\n", encoding="utf-8")
+    probe2.write_text("prefix-ok-2\n", encoding="utf-8")
+    out2, calls2, payloads2 = _scripted_run([
+        _call_reply("c1", args={"path": str(probe)}),
+        _call_reply("c2", args={"path": str(probe2)}),
+        {"role": "assistant", "content": "All set."},
+    ])
+    check("multi-step run keeps Call-2 prefix messages byte-identical on Call 3",
+          len(payloads2) >= 3
+          and payloads2[1][:len(payloads2[1])] == payloads2[2][:len(payloads2[1])],
+          (len(payloads2), payloads2[1:3]))
+    check("mid-run tool steps end on role='tool' with no trailing role='user' state turn",
+          len(payloads2) >= 3
+          and payloads2[1][-1].get("role") == "tool"
+          and payloads2[2][-1].get("role") == "tool",
+          payloads2[1][-2:] if len(payloads2) >= 2 else payloads2)
+
+    # H7: operator-supplied hex SHA and prose headings do not trigger zero-tool result claim.
+    _sha = "3cdacefd347ee4faaef210d185f3c671ff7bf21d"
+    check("quoting an operator-supplied commit SHA in a 0-tool answer is not flagged as fabrication",
+          not fb._has_unbacked_result_claim(
+              f"ANSWER: commit {_sha} introduced that helper.",
+              f"What did {_sha} change?"))
+    check("an unprompted hash in a 0-tool answer still triggers the result-claim guard",
+          fb._has_unbacked_result_claim(
+              f"The file SHA256 is {_sha}.", "Check the build output."))
+
+    # H8: live process status polls bypass loop_dedupe_after short-circuiting.
+    _poll_count = [0]
+    def _fake_proc(args, ctx):
+        _poll_count[0] += 1
+        return "status: running (0 lines)"
+    fb.REGISTRY.custom["process"] = {
+        "fn": _fake_proc,
+        "schema": {"type": "function", "function": {
+            "name": "process", "description": "poll",
+            "parameters": {"type": "object", "properties": {"action": {"type": "string"}}}}},
+    }
+    _saved_dedupe = fb.CONFIG["agent"].get("loop_dedupe_after")
+    _saved_lstop = fb.CONFIG["agent"].get("loop_stop_repeats")
+    try:
+        fb.CONFIG["agent"]["loop_dedupe_after"] = 1
+        fb.CONFIG["agent"]["loop_stop_repeats"] = 6
+        _pcall = {"role": "assistant", "content": "",
+                  "tool_calls": [{"id": "p1", "function": {
+                      "name": "process",
+                      "arguments": json.dumps({"action": "status", "id": "job1"})}}]}
+        _pout, _, _ppay = _scripted_run([
+            dict(_pcall), dict(_pcall), dict(_pcall),
+            {"role": "assistant", "content": "Job polled 3 times."},
+        ])
+        check("process status polls execute every time instead of returning NOT RE-EXECUTED",
+              _poll_count[0] == 3 and "NOT RE-EXECUTED" not in json.dumps(_ppay),
+              (_poll_count[0], _pout[:120]))
+    finally:
+        fb.REGISTRY.custom.pop("process", None)
+        fb.CONFIG["agent"]["loop_dedupe_after"] = _saved_dedupe
+        fb.CONFIG["agent"]["loop_stop_repeats"] = _saved_lstop
+
+
 def main():
     # The chat-only tests are skipped when this build has no chat layer at all.
     CHATLESS = not hasattr(fb, "MattermostDispatcher")
