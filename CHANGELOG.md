@@ -5,6 +5,24 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.5] - 2026-12-08
+
+### Added
+- **Model profiles and cloud presets:** I added Qwen and GLM profiles to assets/model-profiles.json, added host context-window presets for DashScope, Z.AI/BigModel, SiliconFlow, Together, Fireworks, Cerebras, and DeepInfra, and added top-level enable_thinking and profile-seeded reasoning_flags support (tests/test_model_profiles.py, tests/test_endpoint_surface.py).
+- **Overlay and endpoint controls:** I added web.private_cidrs for custom WireGuard or VPN subnets, agent.expose_env for explicit child-process env passthrough, and per-endpoint local and slots overrides on llm entries (tests/test_web_boundary.py, tests/test_security_surface.py, tests/test_config_example.py).
+- **Static symbol contracts:** I added symtable undefined-global, duplicate top-level definition, and uninitialized AugAssign checks across tinycmdr.py and tools/*.py (tests/test_contracts.py).
+
+### Changed
+- **Mid-run prefix cache and state placement:** Mid-run state deltas now attach as an ephemeral footer on the trailing tool result rather than appending a trailing user turn, keeping multi-step tool prefixes byte-identical for KV caching and preserving interleaved thinking templates (tests/test_stall.py, tests/test_plan_surface.py).
+- **Cloud defaults and probes:** Unknown off-LAN endpoints now assume a 131,072-token window with a 16,384-token reply floor, auto-learn max_output_tokens caps from HTTP 400 errors, skip local-only /props, /api/ps, /get_server_info, and /health probes, optimistically enable cloud vision with automatic 400 text-only fallback, and compute streaming decode tok/s from post-TTFT generation time (tests/test_endpoint_surface.py).
+- **Prompt and runtime overhead:** The mandatory web-search rule now scopes to external current state rather than routine local tools, the static prompt drops stale hidden-tool find_tools prose when disclosure is off, HTTP requests reuse per-thread keep-alive sessions, core tool schemas and unchanged session search parses are cached, and path/session lock tables and idle in-memory histories are bounded (tests/test_tool_load_surface.py, tests/test_contracts.py).
+
+### Fixed
+- **Truncated tool calls and window bands:** Fixed the UnboundLocalError and NameError in Agent.run on truncated tool calls, and prevented large assumed windows from shrinking mem_limit_chars below configured defaults when window_profiles are present (tests/test_stall.py).
+- **Secret scrubbing and child env isolation:** Scrubbed secrets from reasoning_content before history persistence and from archived transcripts, and stripped all .env-loaded keys, SUDO_PASSWORD, and configured api_key_env or token_env variables from child subprocesses while preserving explicit expose_env and manifest requires_env (tests/test_security_surface.py).
+- **Taint lifecycle, overlay SSRF, and DNS pinning:** Reset blanket web quarantine per top-level run while preserving 24h artifact taint and delegated inheritance, unified CGNAT, Tailscale, WireGuard, overlay suffixes, single-label hosts, and bare IPv6 private literals across URL and command guards, stopped env shebangs from tripping credential matchers, and added per-hop DNS validation and IP pinning to fetch_url (tests/test_web_boundary.py).
+- **Active-turn reasoning replay, history trims, forks, and polling:** Preserved reasoning_content across every step of an active remote tool loop while dropping prior completed turns when complete_message is false, deep-copied forked histories, aligned history trims to user boundaries with transcript archiving, exempted operator-supplied hashes and prose headings from zero-tool result-claim nudges, exempted live process status polls from loop_dedupe_after caching, and aligned default event_log and config.example.json comments (tests/test_endpoint_surface.py, tests/test_stall.py, tests/test_config_example.py).
+
 ## [1.2.4] - 2026-12-07
 
 ### Fixed
