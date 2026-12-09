@@ -5291,10 +5291,10 @@
     {
       "id": "cloud-audit-security-cache-and-reasoning",
       "title": "cloud reasoning, prefix caching, DNS pinning and secret isolation hardened",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "21a2a34",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "I fixed truncated-call crashes, large-window cap shrinking, reasoning and transcript scrubbing, full .env child-env isolation, per-run quarantine reset, Tailscale and WireGuard overlay and DNS-pinned SSRF gating, active-loop reasoning replay, Qwen and GLM profiles and thinking modes, off-LAN window floor and vision auto-fallback, mid-run tool-footer delta state placement, prompt de-crutching, fork and trim safety, HTTP pooling, and symtable contract checks.",
       "gate": "tests/test_contracts.py, tests/test_security_surface.py, tests/test_web_boundary.py, tests/test_endpoint_surface.py, tests/test_model_profiles.py and tests/test_stall.py grade these fixes."
