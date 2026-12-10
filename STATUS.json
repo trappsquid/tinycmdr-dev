@@ -5302,10 +5302,10 @@
     {
       "id": "default-tool-disclosure-trimmed-schemas-and-ratchets",
       "title": "tool disclosure enabled by default, core tool schemas trimmed, and static-prompt ratchets tightened",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "68eb84a",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "I re-enabled agent.tool_disclosure by default, trimmed verbose prose across all 21 CORE_TOOLS schemas (4,530 est clean default / 5,803 est all 21 tools; always-on 7,031 chars, all 21 core 11,163 chars, max single schema 894 chars), tightened CI ratchets in tests/test_contracts.py, tests/test_envelope.py, and tests/test_safety_surface.py, and updated public docs.",
       "gate": "tests/test_contracts.py, tests/test_envelope.py, tests/test_safety_surface.py, tests/test_build_surface.py, tests/test_delivery_surface.py and tests/test_measured_doc.py grade these invariants."
