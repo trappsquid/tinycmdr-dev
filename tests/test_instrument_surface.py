@@ -885,23 +885,22 @@ file, and a gate that refuses to re-buy a settled question while citing its verd
             check("an unknown id names the way to list the ids",
                   out.startswith("ERROR") and "action=index" in out, out[:120])
 
-            # ---- Item D: on-demand disclosure hides it to save ~350 tokens/turn -------
-            # tool_disclosure ships OFF since 2026-12-07, so every tool is in the payload
-            # and nothing is hidden; the saving this item bought still holds in the
-            # disclosing build, so grade both arms.
+            # ---- Item D: on-demand disclosure hides it to save tokens/turn -------
+            # tool_disclosure ships ON by default so experiment is hidden until requested;
+            # setting tool_disclosure=false sends every tool on the wire. Grade both arms.
             _disc = fb.CONFIG["agent"].get("tool_disclosure")
             try:
+                check("the experiment tool is available on-demand with shipped defaults",
+                      "experiment" in fb.hidden_tools(None))
+                fb.CONFIG["agent"]["tool_disclosure"] = False
                 check("with disclosure off every tool rides the payload",
                       fb.hidden_tools(None) == [])
-                fb.CONFIG["agent"]["tool_disclosure"] = True
-                check("the experiment tool is available on-demand when disclosing",
-                      "experiment" in fb.hidden_tools(None))
             finally:
                 fb.CONFIG["agent"]["tool_disclosure"] = _disc
             exp_s = [s for s in fb.REGISTRY.openai_schemas()
                      if s["function"]["name"] == "experiment"][0]
             check("and its schema is inside the per-tool cap",
-                  len(json.dumps(exp_s)) <= 1200, str(len(json.dumps(exp_s))))
+                  len(json.dumps(exp_s)) <= 1000, str(len(json.dumps(exp_s))))
             v = fb.build_system_prompt()
             check("the ledger index is in the prompt block", "experiment ledger" in v,
                   v[-300:])

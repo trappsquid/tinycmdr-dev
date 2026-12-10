@@ -13,8 +13,8 @@ Two trees are worth measuring, and this prints both:
     python maintenance/measure-prompt.py --tokenize http://box:8081/v1
 
 est_tokens is content-aware (4.0 chars/token on prose, 3.0 on dense code) - deliberately
-conservative, and tracked by four CI ratchets: 2,600 clean prose / 7,500 clean total in
-tests/test_contracts.py, and 8,000 full-registry / 5,600 disclosing in
+conservative, and tracked by CI ratchets: 2,600 clean prose / 5,000 clean default /
+6,300 clean all-21 in tests/test_contracts.py, and 5,500 disclosing / 6,600 full-registry in
 tests/test_envelope.py. The endpoint's /tokenize is what the model really sees; when it answers (it read about 17%
 lower on this material on 2026-09-27) both numbers print, because a number without its
 origin is how this figure went wrong for four releases.

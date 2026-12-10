@@ -431,9 +431,7 @@ Falsify: point it at a build without route_hint() (the checks go through getattr
 
 
     hint = getattr(fb, "route_hint", lambda *a, **k: "")
-    # tool_disclosure ships OFF since 2026-12-07, and this hint only exists in a
-    # disclosing build: with every schema in the payload there is nothing to teach.
-    # Grade the mechanism as it used to ship; the "off" arm is pinned below.
+    # route_hint guides small/disclosing contexts toward search_files when disclosure is on.
     fb.CONFIG["agent"]["tool_disclosure"] = True
 
     # The exact command a live install spent 4.5 minutes on.

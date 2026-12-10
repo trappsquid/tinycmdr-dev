@@ -136,7 +136,7 @@
     "max_results": 5
   },
   "agent": {
-    "_comment": "Behaviour: names, budgets, progress reporting, guard rails. The defaults target a capable model on at least a 32k window; a small local box is served by the window_profiles bands above and by the keys that name the sub-27B trade-offs (tool_disclosure, digest_enabled, history_exchanges, auto_background_seconds). The numbers below are what the code ships unless a _comment says otherwise.",
+    "_comment": "Behaviour: names, budgets, progress reporting, guard rails. The defaults target a capable model on at least a 32k window; tool_disclosure ships true to keep the fixed prompt small, while digest_enabled, history_exchanges, and auto_background_seconds keep their local/cloud balance unless tuned per box. The numbers below are what the code ships unless a _comment says otherwise.",
     "bot_name": "tinycmdr",
     "history_exchanges": 100,
     "_comment_history": "How many completed exchanges the session keeps before the block trim; the conversation's token budget is the real limit, and this is the backstop that stops an idle session growing for ever. It scales DOWN with the window (window // 2,000, never below 2), and a window band can set it for a small box. A front-drop invalidates the server's prefix cache for the whole conversation, so a bigger number is cheaper than it looks on a provider with a disk cache.",
@@ -170,8 +170,8 @@
     "_comment_tool_carry": "Carried tool results (ON by default since 1.0.0). A session's earlier tool results can ride into the next run of the same session, bounded per result and in total, newest first, deduped by tool and arguments, age-stamped and marked when a file has changed since it was read. Measured on a live install: the later runs of a session re-bought 80% and 78% less source text, on four measured runs per leg. Set tool_carry false on a host where you want each run to start with no carried tool results.",
     "tool_carry": true,
     "tool_carry_chars": 8000,
-    "_comment_disclosure": "Tool disclosure. The request carries a small always-visible tool set (the five primitives plus the doors the standing instructions name) and the rest is revealed on demand: find_tools asks for what you want, or the agent simply calls a tool by name and the harness honours it and keeps it for the session. Re-measured 2026-10-03 (2,087 calls / 133 runs): the visible schemas are 1,702 of the 5,709 static tokens, and 79.5% of calls hit the five primitives, so this is still the biggest single saving per call. core_tools overrides the visible list; tool_disclosure false sends the whole registry again, which is the rollback. reveal_ttl_secs expires a revealed schema after that many seconds without a call (the name stays listed and a call re-reveals it); 0 disables the decay.",
-    "tool_disclosure": false,
+    "_comment_disclosure": "Tool disclosure (ON by default). The request carries the 13 core schemas and reveals the remaining 8 core tools plus custom tools on demand via find_tools or direct call (kept for the session). core_tools overrides the always-visible list; tool_disclosure false sends the whole registry up front (also forced on when the window is <= 16,384). reveal_ttl_secs expires an unused revealed schema after that many seconds (0 disables decay).",
+    "tool_disclosure": true,
     "reveal_ttl_secs": 1800,
     "core_tools": [],
     "disclosure_max": 4,

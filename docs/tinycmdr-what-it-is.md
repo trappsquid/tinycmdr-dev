@@ -21,7 +21,7 @@ mid-run steering, truthful stop and restart semantics, and prose runbooks it rea
 
 <!-- measured:surface:start -->
 ```
-code                55,646 lines / 2.62 MB in ONE file, no package, no framework
+code                55,558 lines / 2.62 MB in ONE file, no package, no framework
 dependencies        3 required (requests, mmpy_bot, mattermostautodriver); 3 optional
                     (croniter for `schedule`; rich + prompt_toolkit for the console)
                     - 6 lines in requirements.txt, none of them a framework
@@ -31,14 +31,14 @@ interfaces          Mattermost bot (DMs + @mentions), Telegram DM, `--once "task
                     web UI) or a terminal session (`tinycmdr cli` / `--cli`
                     inline cards, `--app` full-screen); a host with no chat
                     token still gets the page and the console
-core tools          21, all always-on - the whole registry rides every request (section 2)
+core tools          21, 13 of them always-on; the rest answer by name (section 2)
 custom tools        4 example tools ship in ./tools/ (native .py, register-style .py,
                     <name>.tool.json); a working box's own drop-ins load from the same
                     folder, and the agent writes its own with create_tool
 chat commands       21 CLI verbs, 13 chat verbs (section 3.1)
 prose skills        no runbook ships in the repo - ./skills/ is per-host and gitignored,
                     read on demand when a box has any
-tests               67 suites / 60,924 lines / 6,540 checks that need no model, plus a graded
+tests               67 suites / 60,934 lines / 6,542 checks that need no model, plus a graded
                     set of 22 tasks against a real endpoint (9 support scripts;
                     run_all.py is the gate)
 config              config.json, 6 blocks: llm 31, telegram 4, mattermost 6, web 5, search 3, agent 125
@@ -301,14 +301,14 @@ required plan/submit_done calls.
 
 ```
 no framework        the framework it replaced cost 16K+ tokens before the first tool call; this one
-                    measures ~7.0K est tokens AS SENT on a clean unpack with all 21 core schemas
-                    loaded (or ~5.1K under `tool_disclosure` for `<= 16,384` local windows;
-                    section 4.1 has both the current build and historical numbers). Each prose
-                    runbook costs one index line - name plus description - and each custom tool
-                    costs its NAME on its shelf's line (5.7 chars per tool measured at 80 tools),
-                    with its schema revealed on demand when disclosure is active. On a
-                    prefill-bound local model or cloud API, keeping the static prefix stable lets KV
-                    caches hit across multi-step runs.
+                    measures ~4.5K est tokens AS SENT on a clean unpack with `tool_disclosure`
+                    on by default (`~5.8K` with all 21 core schemas loaded; section 4.1 has both
+                    the current build and historical numbers). Each prose runbook costs one
+                    index line - name plus description - and each custom tool costs its NAME on
+                    its shelf's line (5.7 chars per tool measured at 80 tools), with its schema
+                    revealed on demand when disclosure is active. On a prefill-bound local
+                    model or cloud API, keeping the static prefix stable lets KV caches hit
+                    across multi-step runs.
 one file            auditable end to end by one person; you can read the whole agent
 no database         sessions/jobs/notes/tasks are JSON/text next to the bot
 no daemon           the bot IS the process; systemd / launchd / a scheduled task supervises it
@@ -337,34 +337,36 @@ python maintenance/measure-prompt.py --tokenize ""    # no endpoint: est_tokens 
             own staging directory - no skills, no drop-in tools, no context files, i.e.
             what a fresh unpack's first request pays
 
-Measured on clean unpack of **v1.2.5** with `est_tokens` (content-aware, the tree's own)
-after `tool_disclosure` shipped off by default for >16K windows so all 21 core tools ride
-every turn, alongside the earlier small-disclosure snapshots for provenance:
+Measured on clean unpack of **v1.2.6** with `est_tokens` (content-aware, the tree's own)
+with `tool_disclosure` back on by default and trimmed core schemas (`~4.5K` default, `~5.8K` with
+all 21 core schemas loaded), alongside the earlier baselines for provenance:
 
 ```
                        est_tokens                          endpoint tokenizer
-clean unpack (v1.2.5)  7,004  (2,316 + 4,688, 21 schemas)  ? (cloud/local vary per tokenizer)
+clean unpack (v1.2.6)  4,530  (2,463 + 2,067, 13 schemas)  ? (5,803 with all 21 schemas)
+clean unpack (v1.2.5)  7,004  (2,316 + 4,688, 21 schemas)  ? (tool_disclosure=false baseline)
 clean unpack (10-22)   4,622  (2,594 + 2,028, 11 schemas)  — (tool_disclosure=true baseline)
 clean unpack (10-05)   4,116  (2,358 + 1,758, 11 schemas)  —
 earlier trees          1.0.16 -> 5,333 est   1.0.30 -> 4,802 est   1.0.31 -> 4,301 est
                        1.0.34 -> 4,145 est / 3,462 real (clean unpack, 2026-09-27)
 ```
 
-Since v1.2.3, `tool_disclosure` defaults to `false` on windows above 16,384 tokens because
-prefix caching makes the remaining 10 schemas cheap once cached, avoiding extra `find_tools`
-round-trips. Four CI ratchets track every layer of the static prompt on every commit so it cannot
-quietly bloat back toward framework size:
+With `tool_disclosure` on by default and tightened schema prose across all 21 core tools, clean
+unpack stays ~4.5K est tokens (~4.0K real tokens) with the remaining 8 core tools plus drop-in
+tools revealed on demand via `find_tools` or direct call (or set `tool_disclosure: false` for all
+21 schemas at ~5.8K est tokens). Four CI ratchets track every layer of the static prompt on every
+commit so it cannot quietly bloat back toward framework size:
 
-- **Clean system-prompt prose (`<= 2,600 est`, currently ~2,318)** and **clean total (`<= 7,500 est`, currently ~7,006 with all 21 core schemas)** plus README headline agreement (`±0.4K`) in `tests/test_contracts.py`;
-- **Staged full-registry ceiling (`<= 8,000 est`)** and **small-window disclosing ceiling (`<= 5,600 est` for `<= 16,384` slots)** in `tests/test_envelope.py`;
-- **Always-on core schema block (`<= 8,900 chars`)** and **single-schema cap (`<= 1,200 chars`)** in `tests/test_safety_surface.py`, plus `5.7 chars per tool at 80 tools` in `tests/tool_index_scale.py` / `tests/test_measured_doc.py`.
+- **Clean system-prompt prose (`<= 2,600 est`, currently ~2,463)**, **clean default fixed prompt (`<= 5,000 est`, currently ~4,530 with 13 core schemas)**, and **clean all-21 total (`<= 6,300 est`, currently ~5,803)** plus README headline agreement (`±0.4K`) in `tests/test_contracts.py`;
+- **Staged 32K default (`<= 5,500 est`)**, **small-window 16K disclosing (`<= 5,500 est`)**, and **staged full-registry (`<= 6,600 est`)** in `tests/test_envelope.py`;
+- **Always-on core schema block (`<= 7,600 chars`, measured 7,031)**, **all 21 core schemas (`<= 12,200 chars`, measured 11,163)**, and **single core schema cap (`<= 1,000 chars`, fattest `delegate_task` 894)** in `tests/test_safety_surface.py`, plus `5.7 chars per tool at 80 tools` in `tests/tool_index_scale.py` / `tests/test_measured_doc.py`.
 
 The endpoint's own tokenizer is what the model actually
 pays (historically ~1.2x lower than `est_tokens`), while `est_tokens` remains the conservative
 leg for window fitting.
 
-What a request SENDS is the expression above: the system prompt plus the visible schemas (all 21
-core tools by default on >16K windows, or ~11–14 always-on tools under `tool_disclosure`). The
+What a request SENDS is the expression above: the system prompt plus the visible schemas (13
+core tools by default under `tool_disclosure`, or all 21 when `tool_disclosure: false`). The
 deltas are the interesting part: each prose runbook costs one index line (its name plus the
 operator's description, nothing per call), and a custom tool costs its NAME on its shelf's line
 (5.7 chars per tool at 80 tools, measured with `tests/tool_index_scale.py`) instead of a schema or
@@ -502,7 +504,7 @@ means read out of this repo.
 ```
                               tinycmdr (observed)        OpenHands              Claude Code            Aider
 -----------------------------------------------------------------------------------------------
-shape                         one 55,646-line file,       full platform:         closed-source CLI      CLI pair
+shape                         one 55,558-line file,       full platform:         closed-source CLI      CLI pair
                               one process, no daemon      agent server + SDK     + IDE + web
 execution                     directly on the host,       per-session Docker     local machine with     local machine
                               as the login user           sandbox runtime        permission prompts
@@ -547,7 +549,7 @@ surface, no ops runtime. Comparing tinycmdr to them mostly measures "library ver
 fixed prompt overhead     measured by hand in section 4.1 - est_tokens as sent on
                           a clean unpack, plus the endpoint's own count when it
                           answers /tokenize; the command and both legs are there
-readability               55,646 lines, one file, no dependency tree to audit
+readability               55,558 lines, one file, no dependency tree to audit
 ops runtime               stall watchdog, periodic check-ins, live steering, and a
                           /tinycmdr stop that reports the truth about three different states
 self-extension            a new tool is a .py file the agent writes itself, live on the next call
@@ -572,7 +574,7 @@ The definition that survives comparison:
 > it runs commands, reads logs, edits configs, schedules checks, and reports in chat, under a runtime
 > built around budgets, a stall watchdog, a loop guard, and honest stop and restart
 > semantics. Where a team-maintained harness gives you a sandbox, an ecosystem, and a permission model,
-> this gives you a 55,646-line file, three dependencies, and a runtime that assumes things will go
+> this gives you a 55,558-line file, three dependencies, and a runtime that assumes things will go
 > wrong on a box you cannot see.
 
 The honest limitation, which is what makes the claim credible:

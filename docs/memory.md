@@ -122,11 +122,10 @@ no tool writes it. Retiring it is the operator's call.
 
 The feature was built to a budget, and the budget is pinned:
 
-- clean unpack with all 21 core schemas loaded (default `tool_disclosure: false` for >16K
-  windows): **~7.0K est tokens** (2,316 prompt + 4,688 schemas in v1.2.5);
-- `tool_disclosure: true` / small-window (`<= 16,384`) path must stay inside the ratchet in
-  `tests/test_envelope.py` (**5,600 est**; re-measured 2026-12-07 at 5,566 on the
-  staged fixture with `plan` in the core set — `memory` schema fields included);
+- clean unpack with `tool_disclosure: true` (default): **~4.5K est tokens** (2,463 prompt +
+  2,067 over 13 core schemas; ~5.8K with all 21 core schemas when `tool_disclosure: false`);
+- staged fixture paths must stay inside the ratchets in `tests/test_envelope.py` (**5,500 est**
+  default/small-window disclosing, **6,600 est** full-registry, `memory` schema fields included);
 - no standing-instruction line anywhere names the format - the atlas carries two lines
   (`notes.md` legacy, `memory/`) and nothing else rides the static prompt.
 

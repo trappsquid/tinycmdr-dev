@@ -111,15 +111,10 @@ looks at what the request body actually carried.
             EX_NEAR = EX + "s"          # one letter off: the near-miss suggestion path
 
             everything = names(fb.REGISTRY.openai_schemas())
-            # tool_disclosure ships OFF since 2026-12-07: hiding ten of the core tools
-            # bought ~2.8K tokens on a bill where the cached prefix is cheap, and cost
-            # find_tools turns and tools the model never knew it had. The lever and what
-            # it saves are graded with it on, below.
-            check(fb.disclosure_on() is False, "disclosure is off by default")
-            check(sorted(names(fb.select_tool_schemas("s1"))) == sorted(everything)
-                  and fb.hidden_tools("s1") == [],
-                  "with the shipped default every tool rides the payload")
-            fb.CONFIG["agent"]["tool_disclosure"] = True
+            # tool_disclosure ships ON by default: the payload sends the 13 core tools
+            # and discloses the remaining 8 core tools + custom tools on demand. The
+            # full-registry rollback (tool_disclosure=false) is pinned below.
+            check(fb.disclosure_on() is True, "disclosure is on by default")
             visible = names(fb.select_tool_schemas("s1"))
             check("find_tools" in visible, "the discovery tool is always visible")
             check(len(visible) < len(everything),
@@ -150,17 +145,27 @@ looks at what the request body actually carried.
             # to 8,392 over 14 - experiment itself 1,170 chars, ask_user 1,165 after its
             # description was corrected to say an unanswered question STOPS the run. The new
             # ceiling is that measurement plus ~6% headroom, not room to grow.
-            SCHEMA_BUDGET = 8900          # chars, measured 8,392 + ~6% headroom
-            TOOL_SCHEMA_CAP = 1200        # chars for one tool, fattest measured 1,170
+            # Ratcheted after trimming verbose local-model schema prose (2026-12-09):
+            # 13 always-on core schemas measured 7,031 chars, all 21 core schemas
+            # measured 11,357 chars, fattest single core schema (delegate_task) 907 chars.
+            SCHEMA_BUDGET = 7600          # chars for always-on schemas (measured 7,031)
+            ALL_SCHEMA_BUDGET = 12200     # chars across all 21 core schemas (measured 11,357)
+            TOOL_SCHEMA_CAP = 1000        # chars for any single core schema (fattest 907)
             always_on = fb.select_tool_schemas(None)
             block = json.dumps(always_on)
             check(len(block) <= SCHEMA_BUDGET,
                   f"the always-on schema block is inside its budget "
                   f"({len(block)} of {SCHEMA_BUDGET} chars, {fb.est_tokens(block)} tokens)")
-            sizes = sorted(((len(json.dumps(s)), s["function"]["name"]) for s in always_on),
+            core_only = [spec["schema"] for spec in fb.CORE_TOOLS.values()]
+            all_block = json.dumps(core_only)
+            check(len(all_block) <= ALL_SCHEMA_BUDGET,
+                  f"the full core schema block is inside its budget "
+                  f"({len(all_block)} of {ALL_SCHEMA_BUDGET} chars, {fb.est_tokens(all_block)} tokens)")
+            sizes = sorted(((len(json.dumps(spec["schema"])), name)
+                            for name, spec in fb.CORE_TOOLS.items()),
                            reverse=True)
             check(sizes[0][0] <= TOOL_SCHEMA_CAP,
-                  f"no single tool schema exceeds {TOOL_SCHEMA_CAP} chars "
+                  f"no single core tool schema exceeds {TOOL_SCHEMA_CAP} chars "
                   f"(fattest {sizes[0][1]} {sizes[0][0]})")
 
             # ---- asking for a tool reveals it ----------------------------------

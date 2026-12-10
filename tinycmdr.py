@@ -626,18 +626,12 @@ DEFAULT_CONFIG = {
         # next thing to read that file fails somewhere else entirely.
         "verify_after_write": True,
         "verify_max_bytes": 2000000,
-        # Tool disclosure: the payload carries a small always-visible tool set; the rest is
-        # revealed on demand with find_tools, or by simply calling one. Re-measured
-        # 2026-10-05: the visible schemas are 1,758 of the 4,116 static est tokens on a
-        # clean unpack (5,860 as this install sends it). The 2026-10-03 census (2,087 calls /
-        # 133 runs) put 79.5% of calls on the five primitives, 89.2% on the 11 visible
-        # tools. One ops+dev box's workload, so re-run the census before pinning core_tools
-        # elsewhere - rent is a bigger share of the envelope under the 16K warn window.
-        # OFF by default since 2026-12-07: hiding ten of the core tools saved ~2.8K tokens
-        # on a bill where the cached prefix is cheap, and cost find_tools turns, cache
-        # misses and tools the model never knew it had. The whole registry is sent; a
-        # small window turns it back on (or pins core_tools), which is the saving it buys.
-        "tool_disclosure": False,
+        # Tool disclosure (ON by default): the payload carries the 13 core schemas; the
+        # remaining 8 core tools and drop-in tools are revealed on demand via find_tools
+        # or by calling them directly (kept for the session). Set tool_disclosure: false
+        # to send the full registry up front (windows <= COMPACT_PROMPT_WINDOW always
+        # disclose regardless).
+        "tool_disclosure": True,
         "core_tools": [],
         # A revealed schema rides every later payload. This TTL lets one expire after
         # that many seconds without a call; the tool's NAME stays in the shelf lines and
@@ -21569,29 +21563,23 @@ CORE_TOOLS = {
     "shell": {
         "fn": tool_shell,
         "schema": _schema(
-            "Run a shell command on this machine (bash on Linux, PowerShell on "
-            "Windows). Each call is a fresh shell: use absolute paths, or cd in "
-            "the same command. For long tasks, background to a file and poll "
-            "it.",
-            {"command": {"type": "string", "description": "The command to run"},
+            "Run a shell command on this machine (bash on POSIX, PowerShell on "
+            "Windows). Fresh shell per call; use absolute paths or cd.",
+            {"command": {"type": "string", "description": "Shell command to run"},
              "timeout": {"type": "integer",
-                         "description": "Seconds before kill (config default)"},
+                         "description": "Timeout seconds (default: config)"},
              "wait": {"type": "boolean",
-                      "description": "Block for the whole run even past "
-                                     "agent.auto_background_seconds (a slow command "
-                                     "is otherwise handed to the process table and "
-                                     "you are told when it finishes)"},
+                      "description": "Block past auto_background_seconds"},
              "raw": {"type": "boolean",
-                     "description": "Return the output undigested"}},
+                     "description": "Return undigested output"}},
             ["command"]),
     },
     "execute_code": {
         "fn": tool_execute_code,
         "schema": _schema(
-                                                    "Run Python directly on this machine for data wrangling, log "
-            "parsing, calculations, or anything awkward in shell. "
-            "System-Python imports are available.",
-            {"code": {"type": "string", "description": "Python source to run"},
+            "Run Python directly for data wrangling, parsing, or math awkward "
+            "in shell; system-Python imports work.",
+            {"code": {"type": "string", "description": "Python source"},
              "timeout": {"type": "integer"}},
             ["code"]),
     },
@@ -21599,7 +21587,7 @@ CORE_TOOLS = {
         "fn": tool_edit_file,
         "schema": _schema(
             "Replace exact strings in a file (read first). `edits` applies "
-            "several pairs in one call. Auto .bak.",
+            "multiple pairs in order. Auto .bak.",
             {"path": {"type": "string"},
              "old_string": {"type": "string"},
              "new_string": {"type": "string"},
@@ -21616,37 +21604,34 @@ CORE_TOOLS = {
     "search_files": {
         "fn": tool_search_files,
         "schema": _schema(
-                                                    "Search files by content regex and/or filename glob under a "
-            "directory. `pattern` is the content regex (a name glob also matches); "
-            "`content` optionally scopes the grep to files whose names match `pattern`.",
-            {"path": {"type": "string", "description": "Directory or file to search (default: bot dir)"},
-             "pattern": {"type": "string", "description": "Content regex; a filename glob also matches"},
-             "content": {"type": "string", "description": "Optional regex to match inside files"},
+            "Search files by content regex or filename glob (`pattern` matches "
+            "content or filename; `content` greps inside files matching `pattern`).",
+            {"path": {"type": "string", "description": "Dir or file (default: bot dir)"},
+             "pattern": {"type": "string", "description": "Content regex or filename glob"},
+             "content": {"type": "string", "description": "Optional content regex"},
              "max_results": {"type": "integer"},
              "max_count_per_file": {"type": "integer",
-                                    "description": "Matches shown per file (default 5)"}},
+                                    "description": "Matches per file (default 5)"}},
             []),
     },
     "read_file": {
         "fn": tool_read_file,
         "schema": _schema(
-                                    "Read a file (or list a directory). An image is "
-                                    "attached to you as a picture for one request - use "
-                                    "this to look at one, never Python, PIL or OCR. Use "
-                                    "tail for logs.",
+            "Read a file or list a directory. An image opens as a picture for "
+            "one request (use this, not OCR). Use tail for logs.",
             {"path": {"type": "string"},
-             "offset": {"type": "integer", "description": "Start line (0-based)"},
+             "offset": {"type": "integer", "description": "0-based start line"},
              "limit": {"type": "integer",
-                       "description": "Max lines (400, or 2000 on a large window)"},
+                       "description": "Max lines (400; 2000 on large window)"},
              "tail": {"type": "integer",
-                      "description": "Last N lines only"}},
+                      "description": "Last N lines"}},
             ["path"]),
     },
     "write_file": {
         "fn": tool_write_file,
         "schema": _schema(
-                                                    "Create or overwrite a file; existing files are backed up to .bak "
-            "unless no_backup is set. Use append for logs.",
+            "Write or overwrite a file (auto .bak unless no_backup=true). Use "
+            "append for logs.",
             {"path": {"type": "string"},
              "content": {"type": "string"},
              "append": {"type": "boolean"},
@@ -21656,24 +21641,19 @@ CORE_TOOLS = {
     "send_file": {
         "fn": tool_send_file,
         "schema": _schema(
-            "Send a file from this machine to the person you are talking to - a "
-            "deliverable, a screenshot, a report - whenever the order is to SEND or "
-            "SHOW a file rather than report a path. The chat page offers it as a "
-            "download, a chat lane posts it as an attachment; a plain terminal run "
-            "carries nothing and answers with the path to hand over instead.",
+            "Send a local file to the user (download on chat page, attachment "
+            "on chat lane; terminal returns path).",
             {"path": {"type": "string",
-                      "description": "Absolute path of the file to attach"},
+                      "description": "Absolute file path"},
              "note": {"type": "string",
-                      "description": "One short line to post with it"}},
+                      "description": "Optional short note"}},
             ["path"]),
     },
     "web_search": {
         "fn": tool_web_search,
         "schema": _schema(
-                                                    "Search the web through this machine's configured providers for error "
-            "messages, known issues, docs, community reports - and only where the "
-            "operator has allowed it (a refusal says why). Several "
-            "searches can run in parallel.",
+            "Search the web via configured providers (parallel calls allowed; "
+            "subject to egress rules).",
             {"query": {"type": "string"},
              "max_results": {"type": "integer"}},
             ["query"]),
@@ -21681,161 +21661,117 @@ CORE_TOOLS = {
     "fetch_url": {
         "fn": tool_fetch_url,
         "schema": _schema(
-            "Fetch one or more web pages as plain text: url takes one "
-            "address or a JSON array of up to five. Use after a web "
-            "search to read the best results. Addresses off this LAN need the "
-            "operator's egress allowance, like search.",
+            "Fetch 1-5 URLs as plain text (subject to egress rules).",
             {"url": {"type": ["string", "array"], "items": {"type": "string"},
-                     "description": "The URL, or an array of up to 5 URLs"},
+                     "description": "URL or array of up to 5 URLs"},
              "max_chars": {"type": "integer"}},
             ["url"]),
     },
     "create_tool": {
         "fn": tool_create_tool,
         "schema": _schema(
-            "Create a reusable custom tool on this machine, then call it "
-            "immediately. Repeatable procedures only - and when you have just done the "
-            "SAME thing by hand twice, or walked through a runbook step by step, OFFER to "
-            "mint it in your report (one line: what it would do) instead of quietly doing "
-            "it again. The file must define NAME, "
-            "DESCRIPTION (one line), SCHEMA (JSON-schema of the args), "
-            "run(args, ctx) -> str; inside run, ctx['shell'](cmd) runs a "
-            "command the way the shell tool does, and ctx carries config, "
-            "cancel_event (check it in anything long), send_file, report, "
-            "ask_door, render_ui and the session key - tools/README.md is the "
-            "reference. Set module-level "
-            "MUTATES = True if it changes local state. Handle errors; return "
-            "clear text. tools/ also loads register()-style tool files and "
-            "<name>.tool.json manifests (write those with write_file; the "
-            "shapes are in tools/README.md). action=delete removes a custom "
-            "tool (needs `name` only).",
+            "Create and load a reusable custom tool in tools/, or action=delete "
+            "with name. Defines NAME, DESCRIPTION, SCHEMA, run(args, ctx) -> str "
+            "(ctx has shell, config, cancel_event, send_file, report, ask_door, "
+            "render_ui; see tools/README.md) and optional MUTATES = True.",
             {"action": {"type": "string", "enum": ["new", "delete"],
-                        "description": "new (default) writes and loads the tool; delete "
-                                       "removes a custom tool"},
+                        "description": "new (default) or delete"},
              "name": {"type": "string", "description": "snake_case tool name"},
              "code": {"type": "string",
-                      "description": "Complete Python source of the tool file (new only)"}},
+                      "description": "Full Python source (new only)"}},
             ["name"]),
     },
     "plan": {
         "fn": tool_plan,
         "schema": _schema(
-            "Your plan for this run: re-sent every turn with your position and "
-            "the remaining budget. set with the steps (one per line), then "
-            "doing/done/blocked as you move, with a one-line note on done. "
-            "Revise or drop steps instead of appending. show to see it.",
+            "Track run plan (set/show/doing/done/blocked/drop/note/clear); "
+            "revise or drop steps instead of appending.",
             {"action": {"type": "string",
                         "enum": ["set", "show", "doing", "done", "blocked", "drop",
                                  "note", "clear"]},
              "steps": {"type": ["string", "array"], "items": {"type": "string"},
-                       "description": "set: the steps, one per line (or a list)"},
-             "id": {"type": "integer", "description": "step id to update"},
+                       "description": "Steps list or newline text (set)"},
+             "id": {"type": "integer", "description": "Step id"},
              "note": {"type": "string",
-                      "description": "one line: what was verified, or what blocks it"}},
+                      "description": "One-line status or blocker"}},
             ["action"]),
     },
     "find_tools": {
         "fn": tool_find_tools,
         "schema": _schema(
-            "Make the tools you need callable: ask by name or by what you want to "
-            "do, or just call one. Your list is deliberately short - scheduling, past "
-            "sessions, notes, sub-agents, file search, tool-building and custom "
-            "tools are one call away. all=true reveals everything.",
-            
+            "Reveal hidden tools by name, query, or category; all=true reveals "
+            "all remaining tools.",
             {"query": {"type": "string",
-                       "description": "What you want to do or the tool name"},
+                       "description": "Tool name or task query"},
              "name": {"type": "string",
-                      "description": "One tool, by name: returns its blurb and arguments"},
+                      "description": "Exact tool name"},
              "topic": {"type": "string",
-                       "description": "What you want to do (same as query)"},
+                       "description": "Same as query"},
              "action": {"type": "string", "enum": ["list", "search", "read"],
-                        "description": "list the surface, search by query/topic, or read "
-                                       "by name"},
+                        "description": "list, search, or read"},
              "category": {"type": "string",
-                          "description": "A shelf from the tool index"},
+                          "description": "Category from tool index"},
              "all": {"type": "boolean",
-                     "description": "Reveal every remaining tool"}},
+                     "description": "Reveal all remaining tools"}},
             []),
     },
     "list_tools": {
         "fn": tool_list_tools,
         "schema": _schema(
-                                                    "List every tool on this machine, including custom ones. Call "
-            "before creating a tool, to check one does not already exist.",
+            "List all core and custom tools on this machine.",
             {}, []),
     },
     "schedule": {
         "fn": tool_schedule,
         "schema": _schema(
-            "Recurring tasks (cron). add needs name, 5-field cron and task text; "
-            "the job runs autonomously at each fire and reports to the channel "
-            "that created it. For anything the operator wants every day or "
-            "hourly.",
+            "Manage recurring cron jobs (list, add, remove); add requires "
+            "name, 5-field cron, and task.",
             {"action": {"type": "string", "enum": ["list", "add", "remove"]},
              "name": {"type": "string"},
              "cron": {"type": "string",
-                      "description": "5-field cron, e.g. '0 7 * * *' = 07:00 daily"},
+                      "description": "5-field cron, e.g. '0 7 * * *'"},
              "task": {"type": "string",
-                      "description": "Instruction the agent will execute each run"},
+                      "description": "Task run on schedule"},
              "channel_id": {"type": "string",
-                            "description": "Optional override for where results post"},
+                            "description": "Target channel override"},
              "model": {"type": "string",
-                       "description": "Optional model for this job; defaults to "
-                                      "the model of the conversation that created it"}},
+                       "description": "Model override (default: current)"}},
             ["action"]),
     },
     "search_sessions": {
         "fn": tool_search_sessions,
         "schema": _schema(
-                                                                                    "Search past conversation sessions on this machine (persisted to "
-            "disk). Use to recall how a previous problem was diagnosed or "
-            "what was changed earlier.",
+            "Search past persisted conversation sessions on this machine.",
             {"query": {"type": "string"}},
             ["query"]),
     },
     "delegate_task": {
         "fn": tool_delegate_task,
         "schema": _schema(
-            "Spawn a sub-agent with fresh context for a self-contained subtask. "
-            "It returns a TYPED result - status, summary, evidence, blockers, "
-            "followups - so asking it to check a piece of work gets a verdict with "
-            "its evidence, not a paragraph. Use it for parallel investigation, to "
-            "keep noisy log-digging out of your own context, or to have work checked "
-            "by an agent that did not write it. One `task` for a single job, or "
-            "`tasks` for a batch that shares the top-level `context` (Goal + Contract: "
-            "interfaces, files owned). Children are READ-ONLY by default: ask for "
-            "`capabilities`: write to let them edit files, or full when they truly need "
-            "the parent's surface. Sub-agents cannot spawn further sub-agents.",
+            "Spawn a sub-agent for a self-contained subtask; returns a TYPED "
+            "verdict (status, summary, evidence, blockers, followups). Pass "
+            "`task` for one job or `tasks` + shared `context` in parallel. No "
+            "nested sub-agents.",
             {"task": {"type": "string",
-                      "description": "One complete, self-contained instruction: "
-                                     "Target (files, non-goals), Change (steps), "
-                                     "Acceptance (observable result)"},
+                      "description": "Task: target, change, acceptance"},
              "context": {"type": "string",
-                         "description": "Shared by every entry in `tasks`: the Goal and "
-                                        "the Contract (interfaces, paths one owner "
-                                        "edits). Never restated per task"},
+                         "description": "Shared goal/contract for `tasks`"},
              "tasks": {"type": "array",
-                       "description": "Batch of {task, name?, model?, "
-                                      "timeout_seconds?} entries, run in parallel",
+                       "description": "Batch of {task, name?, model?, timeout_seconds?}",
                        "items": {"type": "object"}},
              "model": {"type": "string",
-                       "description": "Model for this child (or per entry in `tasks`); "
-                                      "defaults to the conversation's"},
+                       "description": "Child model override"},
              "timeout_seconds": {"type": "integer",
-                                 "description": "Wall-clock cap for this child "
-                                                "(default agent.subagent_timeout_seconds)"},
+                                 "description": "Child timeout seconds"},
              "capabilities": {"type": "string", "enum": ["read", "write", "full"],
-                              "description": "The child's ceiling. read (default): "
-                                             "inspect only; write: edit files but run "
-                                             "no commands; full: the parent's surface. "
-                                             "A batch shares this value"}},
+                              "description": "read (default), write, or full"}},
             []),
     },
     "memory": {
         "fn": tool_memory,
         "schema": _schema(
-            "Durable memory (OKF bundle, memory/): add, update, deprecate, forget, "
-            "verify, read, search, list. Never store secrets.",
+            "Durable memory (memory/): add, update, deprecate, forget, verify, "
+            "read, search, list. Never store secrets.",
             {"action": {"type": "string",
                         "enum": ["list", "read", "search", "add", "update",
                                  "deprecate", "forget", "verify"]},
@@ -21849,8 +21785,7 @@ CORE_TOOLS = {
              # unreachable from local models whose tool grammar follows the schema
              # (A-2026-10-14-47).
              "type": {"type": "string",
-                      "description": "add: Fact, Host, Runbook or Decision; any "
-                                     "capitalisation"},
+                      "description": "add: Fact, Host, Runbook, or Decision"},
              "description": {"type": "string"},
              "tags": {"type": "array", "items": {"type": "string"}},
              "stale_after": {"type": "string"},
@@ -21861,82 +21796,61 @@ CORE_TOOLS = {
     "render_ui": {
         "fn": tool_render_ui,
         "schema": _schema(
-            "Draw a card in the web transcript (A2UI v1.0 createSurface) instead of "
-            "answering in prose - for tables, shapes and dashboards the operator "
-            "should SEE. This renderer's catalog: Card, Column, Row, Text, Divider; "
-            "one component needs id 'root'; children are id lists; a Text takes "
-            "text (+ optional variant: title|subtitle|body|caption|mono) or a data "
-            "binding {\"path\": \"/x\"} against createSurface.dataModel.",
+            "Render an A2UI v1.0 createSurface card in the web UI. Catalog: "
+            "Card, Column, Row, Text, Divider; root id 'root'; children are id "
+            "lists; Text takes text (+ variant: title|subtitle|body|caption|mono) "
+            "or {\"path\": \"/x\"}.",
             {"payload": {"type": "object",
-                         "description": "the createSurface envelope"}},
+                         "description": "createSurface envelope"}},
             ["payload"]),
     },
     "experiment": {
         "fn": tool_experiment,
         "schema": _schema(
-            "The experiment ledger: what this box has already TESTED. Check it "
-            "BEFORE running an arm - a matching keys+exact_config is refused with "
-            "the earlier verdict. action: index, show, add, update.",
+            "Experiment ledger of tested runs; check before running an arm "
+            "(matching keys+exact_config refuses with prior verdict).",
             {"action": {"type": "string",
                         "enum": ["index", "show", "add", "update"]},
-             "id": {"type": "integer", "description": "id (show/update)"},
+             "id": {"type": "integer", "description": "Entry id (show/update)"},
              "question": {"type": "string", "description": "add: what is tested"},
              "keys": {"type": "array", "items": {"type": "string"},
                       "description": "add: topic keys, e.g. ['mtp','ctx38k']"},
              "exact_config": {"type": "string",
-                              "description": "add: the literal cmdline "
-                                             "(or launcher + env)"},
+                              "description": "add: literal cmdline/env"},
              "supersedes": {"type": "integer",
-                            "description": "add: the id this arm re-tests, to "
-                                           "re-run a verdict you have"},
+                            "description": "add: superseded entry id"},
              "fields": {"type": "object",
-                        "description": "add/update: fields - preregistration, engine, "
-                                       "binary+commit, model+quant+file, host, gpus, "
-                                       "slots, per_slot_ctx, fill_depth, control_config, "
-                                       "control_mean, reps, interleave, result, "
-                                       "drift_check, contamination_check, verdict, "
-                                       "artifacts, body, next_trigger"}},
+                        "description": "add/update metadata (engine, model, host, result, verdict, body, etc.)"}},
             ["action"]),
     },
     "ask_user": {
         "fn": tool_ask_user,
         "schema": _schema(
-            "Ask the operator one question and WAIT. Only for a decision that is "
-            "theirs to make wrong: an irreversible change, a choice the request "
-            "itself leaves open, an unresolvable ambiguity - never for what a tool "
-            "can find out. Never whether to still do or finish the job you were "
-            "given - after a botch most of all: fix and finish it, or say what "
-            "blocks you. A question nobody ANSWERS stops the run.",
-            
+            "Ask the operator one question and WAIT (unanswered stops the run). "
+            "Only for operator decisions or true ambiguity, never for "
+            "tool-checkable facts or whether to finish the job.",
             {"question": {"type": "string",
-                          "description": "One question, plain language, with the "
-                                         "context to answer it"},
+                          "description": "Plain question with context"},
              "options": {"type": "array", "items": {"type": "string"},
-                         "description": "Short choices, best first, max 8. NUMBERED; "
-                                        "the number alone is a valid answer"},
+                         "description": "Short numbered choices, best first (max 8)"},
              "timeout": {"type": "string",
-                         "description": "e.g. '5m'; omit for the default"}},
+                         "description": "e.g. '5m'; omit for default"}},
             ["question"]),
     },
     "skill": {
         "fn": tool_skill,
         "schema": _schema(
-            "Prose skills: SKILL.md runbooks in ./skills/. List them, read one by "
-            "name, or search by topic - every runbook, or just the one you name. "
-            "Read the relevant skill BEFORE working in its domain: it holds local "
-            "procedures and warnings. Long skills come back in chunks.",
+            "SKILL.md runbooks in ./skills/: list, read by name, or search by "
+            "topic. Read relevant skills before acting.",
             {"action": {"type": "string", "enum": ["list", "read", "search"]},
              "name": {"type": "string",
-                      "description": "Skill name (required for read; optional for "
-                                     "search - omit it to search every runbook)"},
+                      "description": "Skill name (for read or scoped search)"},
              "topic": {"type": "string",
-                       "description": "For search: what to look up"},
+                       "description": "Search query"},
              "section": {"type": "string",
-                         "description": "For read: regex; return only "
-                                        "matching sections"},
+                         "description": "Regex section filter (read)"},
              "offset": {"type": "integer",
-                        "description": "For read: continue after a "
-                                       "truncated read"}},
+                        "description": "Pagination offset (read)"}},
             ["action"]),
     },
 }
@@ -23559,14 +23473,12 @@ def _skill_granted(skill, session_key):
 
 
 def disclosure_on():
-    """Whether the payload hides tools behind find_tools.
+    """Whether the payload hides non-core tools behind find_tools.
 
-    OFF by default since 2026-12-07: the whole registry is sent. A SMALL WINDOW still
-    discloses, because the full registry costs about 7.6K estimated tokens of static
-    prompt (measured 2026-12-07) and on the compact profile (<= COMPACT_PROMPT_WINDOW)
-    that is most of the budget. The window is the request's own (see _active_env), so
-    the decision follows the endpoint the lane is talking to; a thread with no envelope
-    marker - a tool worker - reads the configured value.
+    ON by default so the fixed prompt carries the 13 core schemas while the rest reveal
+    on demand (find_tools or direct call). Even when configured False, windows <=
+    COMPACT_PROMPT_WINDOW still disclose so static schemas do not crowd small contexts.
+    A thread with no envelope marker reads CONFIG["agent"]["tool_disclosure"].
     """
     if bool(CONFIG["agent"].get("tool_disclosure")):
         return True
