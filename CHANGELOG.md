@@ -5,6 +5,16 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.6] - 2026-12-09
+
+### Added
+- **Tightened static-prompt and schema ratchets:** I added clean all-21 total (`<= 6,300 est`) and clean default (`<= 5,000 est`) ratchets in tests/test_contracts.py, tightened staged envelope ceilings to `<= 5,500 est` (default/16K) and `<= 6,600 est` (full-registry) in tests/test_envelope.py, and added an all-21 core schema budget (`<= 12,200` chars) with a `<= 1,000`-char per-tool cap in tests/test_safety_surface.py.
+
+### Changed
+- **Default tool disclosure:** I re-enabled `agent.tool_disclosure` by default (`true`) so requests carry the 13 core schemas and disclose the remaining 8 core tools plus custom tools on demand via `find_tools` or direct call; setting `tool_disclosure: false` sends all 21 schemas (tests/test_safety_surface.py, tests/test_delivery_surface.py, tests/test_build_surface.py).
+- **Leaner core tool schemas:** I trimmed verbose legacy prose across all 21 `CORE_TOOLS` schemas while preserving parameter contracts and bucket routing, cutting all-21 schema size from 15,940 to 11,163 chars (max single schema 894 chars) and dropping clean unpack overhead from 7,004 to 4,530 est tokens disclosing / 5,803 est tokens with all 21 tools (tests/test_safety_surface.py, tests/test_contracts.py).
+- **Public documentation:** I updated README.md, SECURITY.md, CONTRIBUTING.md, .env.example, install/README-macos.md, maintenance/measure-prompt.py, and docs/*.md so all public numbers, signing notes, and configuration docs match v1.2.5–v1.2.6 (tests/test_measured_doc.py).
+
 ## [1.2.5] - 2026-12-08
 
 ### Added
