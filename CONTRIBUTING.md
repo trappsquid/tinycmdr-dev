@@ -34,9 +34,8 @@ bash maintenance/pre-push.sh         # leak gate, tree-clean, regenerated number
 - The repo is the recipe, not the kitchen. Never commit host state: `.env`,
   `config.json`, `soul.md`, `theme.toml`, logs, sessions, notes, or anything the
   app writes at runtime. Ship `*.example.*` / `*.default.*` files instead; the
-  app materializes the live copy on first run. Enforcement (`maintenance/check-hygiene.py`
-  in pre-push and CI) lands with it in an upcoming release; `maintenance/leak-gate.py`
-  already checks secrets today.
+  app materializes the live copy on first run. Both `maintenance/check-hygiene.py`
+  and `maintenance/leak-gate.py` enforce this in pre-push and CI.
 - Never commit secrets, host names, internal paths, or tokens — not even in
   tests, fixtures, or commit messages. `maintenance/leak-gate.py` checks the
   tree, the commits, and every reachable blob, and it does not negotiate.

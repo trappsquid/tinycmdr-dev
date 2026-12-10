@@ -11,8 +11,9 @@ comparison against projects other people maintain, and every claim about those
 projects is labelled with where it came from.
 <!-- measured:header:end -->
 
-Short version: tinycmdr is a single-file, single-process agent that lives on each machine and is driven
-from self-hosted Mattermost. It is an operator's agent, not a coding agent. Its distinguishing work is
+Short version: tinycmdr is a single-file, single-process agent that lives on each machine and is
+driven from its built-in browser page, CLI, Mattermost, or Telegram — against frontier cloud
+reasoning APIs or self-hosted local models. It is an operator's agent, not a coding agent. Its distinguishing work is
 the runtime around the model call: budgets, a stall watchdog, a loop guard, check-ins,
 mid-run steering, truthful stop and restart semantics, and prose runbooks it reads on demand.
 
@@ -37,7 +38,7 @@ custom tools        4 example tools ship in ./tools/ (native .py, register-style
 chat commands       21 CLI verbs, 13 chat verbs (section 3.1)
 prose skills        no runbook ships in the repo - ./skills/ is per-host and gitignored,
                     read on demand when a box has any
-tests               67 suites / 60,911 lines / 6,537 checks that need no model, plus a graded
+tests               67 suites / 60,912 lines / 6,537 checks that need no model, plus a graded
                     set of 22 tasks against a real endpoint (9 support scripts;
                     run_all.py is the gate)
 config              config.json, 6 blocks: llm 31, telegram 4, mattermost 6, web 5, search 3, agent 125
@@ -71,14 +72,13 @@ delegate_task   sub-agent with a fresh context for one subtask
 skill           list, read, or search the prose runbooks
 send_file       attach a file to the chat the operator is reading
 find_tools      ask for a tool by name or by what it does; a category returns a shelf
-plan            the run's own plan, re-sent every turn with the position
+plan            the run's own plan, sent on Call 1 and on mid-run changes, milestones, or drift via the trailing tool-result footer
 experiment      what this box has already tested, so an arm is not run twice
 ask_user        one blocking question to the operator, and the run stops for the answer
 ```
 
-Four more tools exist only when `agent.build_tools` or `agent.done_gate` is on. They are
-hidden like the other non-core tools (a name on a shelf, the schema on reveal), so the
-default tool surface and the fixed prompt are unchanged:
+Four more tools exist only when `agent.build_tools` or `agent.done_gate` is on. When off
+they are not registered at all, so the default tool surface and the fixed prompt are unchanged:
 
 ```
 submit_done     run a check command, require its exit code, and refuse completion on a fail
@@ -92,10 +92,9 @@ Custom tools are the extension path, and there are three shapes to write one in:
 `registry.register()` at import, or a `<name>.tool.json` manifest that runs any script in any
 language with the arguments on stdin. A hand-dropped file loads at the NEXT START (`create_tool`
 writes one that is live at the next call). A `.ps1` in `./tools/` is NOT a tool - the loader reads
-`*.py` and `*.tool.json`. A live install's nine are the file and disk reports (`big_files`,
-`dir_usage`, `drive_space`), the fuzzy-anchor edit (`patch`), background jobs (`process`), the
-self-restart helper, the Docker update check, the blog tool, and `toolsmith`, the tool that
-writes tools.
+`*.py` and `*.tool.json`. The four shipped starter tools cover GUI automation (`computer_use`),
+fuzzy-anchor edits (`patch`), detached background processes (`process`), and custom tool
+scaffolding (`toolsmith`).
 
 ## 3. The runtime around the model call (the distinctive half)
 
@@ -169,8 +168,8 @@ memory caps: index / per-concept / max_concepts (OKF); notes_max_chars legacy
 
 ```
 loop guard          an identical (tool, args) call is refused after 2, the run stops after 6;
-                    any real mutation (write/edit/create_tool) clears the memory, because
-                    "fix it, then run the same check again" is the legitimate case
+                    any real mutation (write/edit/create_tool or fix-shaped shell commands) clears the
+                    memory, and live `process` status/output polls bypass the dedupe cache so polling works
 stall watchdog      warn at 8 minutes without progress, abandon the run at 20 and say so
 check-ins           every 5 minutes (or N steps) one status line, tool lines merged, colour-coded:
                     green = model narration, amber = tool ran, red ONLY on failure
@@ -213,20 +212,20 @@ skills             prose runbooks, indexed by folder, read on demand rather than
                    prompt (the fixed prompt cost is what motivated the whole build)
 ```
 
-### 3.4a The small-window path
+### 3.4a The small-window path (`<= 16,384` tokens)
 
-The premise is a weak model on a slow endpoint with a small window, so what a tool result may
-inject is a function of the window the endpoint actually SERVES - not a constant, and not the
-model's name:
+For a weak model on a small local slot (`<= 16,384` tokens), what a tool result may inject and
+whether non-core schemas stay hidden follow the served window — while larger cloud or local
+windows (`> 16k`, with a 131,072-token off-LAN assumed floor) send all 21 core schemas and never
+shrink `mem_limit_chars` below configured defaults:
 
 ```
-mem_limit_chars    tool output, fetch, notes and carried results are capped at the tighter of
-                   the configured value and window // 8, never below 512
-mem_limit_num      digest_lines scales the same way (window // 400, never below 8)
-window_profiles    llm.window_profiles names caps per WINDOW BAND, for a model whose name says
-                   nothing about its window (the same box restarted with another slot count, or
-                   another quantisation); the smallest band at least as large as the served
-                   window wins, and config.example.json ships 8k / 16k / 32k presets
+mem_limit_chars    tool output, fetch, notes and carried results are capped at configured defaults
+                   for large windows, or tighter window bands when configured; never below 512
+mem_limit_num      digest_lines scales with small windows (window // 400, never below 8)
+window_profiles    llm.window_profiles names caps per WINDOW BAND, for a small local slot whose name
+                   says nothing about its window; config.example.json ships `window_profiles: {}` by
+                   default so large windows are not clamped
 landing            at the budget cap the model is asked for a fixed skeleton - ROOT CAUSE /
                    CHANGED / STATE / UNFINISHED, then VERIFIED - and that final call is clamped
                    to window // 4 like every other call, instead of trusting final_max_tokens
@@ -241,20 +240,27 @@ failed calls       are shown the last call to the same tool that worked: the SHA
 ### 3.5 Safety, as configured today
 
 ```
-allowed_users       deny by default: only listed Mattermost users are answered
+allowed_users       deny by default: only listed Mattermost or Telegram users are answered
 blocked_patterns    regex blocklist before execution (shipped example blocks rm -rf / and mkfs)
 confirm_patterns    optional chat yes/no gate for commands the operator picks
 tool_output caps    what a tool may inject back into the context
-redaction           keys/tokens kept out of argv by convention and by the tool wrappers
+redaction           .env secrets and SUDO_PASSWORD stripped from child subprocesses (`agent.expose_env`
+                    opt-in), scrubbed from logs, reasoning_content, and archived transcripts
+web page auth       token-gated via HttpOnly cookies (no token in localStorage or URL query)
+release updates     SHA256SUMS + Ed25519 SSH signature (`SHA256SUMS.sig` via `release-pubkey.pub`)
+taint & overlays    per-run web quarantine reset with 24h artifact taint; Tailscale/WireGuard/CGNAT
+                    (`100.64.0.0/10`, `.ts.net`, `.wg`, `web.private_cidrs`) and DNS-pinned `fetch_url`
+                    pass the private-destination confirmation gate
 lan destinations    a confirm-tier approval: yes/no/session/always, kept with the other
                     approvals; a command allow-all does not open the network
 ```
 
-A private or local destination is a confirmation, not a setting: public page reads are
-free, and the first time a run needs a device on the operator's own network it asks the
-same question every guarded command asks - yes, no, this session, or always - and
-"always" remembers that one address in the approval store. The model cannot approve
-itself, no key has to be found, and the refusal never prints one.
+A private or local destination (including Tailscale/WireGuard/CGNAT overlay peers and `fetch_url`
+hostnames resolving to private IPs) is a confirmation, not a setting: public page reads are free
+(with per-hop DNS validation and IP pinning against DNS rebinding), and the first time a run needs
+a device on a private network it asks the same question every guarded command asks - yes, no, this
+session, or always - and "always" remembers that one address in the approval store. The model
+cannot approve itself, no key has to be found, and the refusal never prints one.
 
 What that is not: a sandbox. There is no container, no seccomp, no capability drop, no per-tool
 permission model. The agent runs as the login user on the host, with that user's rights. The blocklist
@@ -295,15 +301,14 @@ required plan/submit_done calls.
 
 ```
 no framework        the framework it replaced cost 16K+ tokens before the first tool call; this one
-                    measures 4,609 of fixed overhead by est_tokens AS SENT on a clean unpack of
-                    the tree: the system prompt plus the 11 tool schemas a request really carries
-                    (the endpoint's own tokenizer read lower still when it answered /tokenize;
-                    section 4.1 has both legs and the command). Each prose runbook costs one
-                    index line - name plus description - and each custom tool costs its NAME on
-                    its shelf's line (5.7 chars per tool measured at 80 tools), with its schema
-                    riding along only while a session has revealed it. A tool fleet no longer
-                    competes with the runbooks for the prompt. On a prefill-bound local model
-                    that difference is minutes before the first action.
+                    measures ~7.0K est tokens AS SENT on a clean unpack with all 21 core schemas
+                    loaded (or ~5.1K under `tool_disclosure` for `<= 16,384` local windows;
+                    section 4.1 has both the current build and historical numbers). Each prose
+                    runbook costs one index line - name plus description - and each custom tool
+                    costs its NAME on its shelf's line (5.7 chars per tool measured at 80 tools),
+                    with its schema revealed on demand when disclosure is active. On a
+                    prefill-bound local model or cloud API, keeping the static prefix stable lets KV
+                    caches hit across multi-step runs.
 one file            auditable end to end by one person; you can read the whole agent
 no database         sessions/jobs/notes/tasks are JSON/text next to the bot
 no daemon           the bot IS the process; systemd / launchd / a scheduled task supervises it
@@ -332,47 +337,35 @@ python maintenance/measure-prompt.py --tokenize ""    # no endpoint: est_tokens 
             own staging directory - no skills, no drop-in tools, no context files, i.e.
             what a fresh unpack's first request pays
 
-Measured 2026-10-05 with est_tokens (content-aware, the tree's own), from the same
-expression the bot prints at startup
-(`est_tokens(build_system_prompt() + json.dumps(select_tool_schemas(None)))`):
+Measured on clean unpack of **v1.2.5** with `est_tokens` (content-aware, the tree's own)
+after `tool_disclosure` shipped off by default for >16K windows so all 21 core tools ride
+every turn, alongside the earlier small-disclosure snapshots for provenance:
 
 ```
                        est_tokens                          endpoint tokenizer
-live install           5,860  (4,102 + 1,758)             ? (route gone, see below)
-clean unpack           4,116  (2,358 + 1,758)
-earlier trees         1.0.16 -> 5,333 est   1.0.30 -> 4,802 est   1.0.31 -> 4,301 est
-                      1.0.34 -> 4,145 est / 3,462 real (clean unpack, 2026-09-27)
+clean unpack (v1.2.5)  7,004  (2,316 + 4,688, 21 schemas)  ? (cloud/local vary per tokenizer)
+clean unpack (10-22)   4,622  (2,594 + 2,028, 11 schemas)  — (tool_disclosure=true baseline)
+clean unpack (10-05)   4,116  (2,358 + 1,758, 11 schemas)  —
+earlier trees          1.0.16 -> 5,333 est   1.0.30 -> 4,802 est   1.0.31 -> 4,301 est
+                       1.0.34 -> 4,145 est / 3,462 real (clean unpack, 2026-09-27)
 ```
 
-At the 2026-10-05 snapshot the harness half had not grown: 4,116 est then against 4,145
-est on 2026-09-27 (the schemas shrank by ~157, the system prompt grew by ~129). Re-measured
-2026-10-22: **4,622 est (2,594 + 2,028)** - unchanged by the build-in-code work, because
-none of its tools register while its gates are off; the 506-token difference since the
-snapshot is tool-description and system-prompt edits that landed in between. What a live
-box pays on top is its own workspace content, not harness overhead: this box's
-context-file block (a 1.0.54 feature, budgeted by `agent.context_files_max_chars`, 4,000
-by default) measured 4,250 chars / 1,250 est, and the per-host skill and drop-in index
-rode in the rest.
+Since v1.2.3, `tool_disclosure` defaults to `false` on windows above 16,384 tokens because
+prefix caching makes the remaining 10 schemas cheap once cached, avoiding extra `find_tools`
+round-trips. On `<= 16,384`-token local windows (or when `agent.tool_disclosure` is enabled),
+only the core subset ships up front and `tests/test_envelope.py` enforces the 5,600-token ratchet
+against that small-window configuration. The endpoint's own tokenizer is what the model actually
+pays (historically ~1.2x lower than `est_tokens`), while `est_tokens` remains the conservative
+leg for window fitting.
 
-The endpoint's own tokenizer is what the model actually pays; when this box's endpoint
-answered `POST /tokenize` (2026-09-27) it read about 1.2x lower than the estimator on the
-same text (3,462 real against 4,145 est on the clean unpack). That route now answers 404, so
-only the estimator leg can be re-run here - which is also the leg the 5,600-token gate in
-`tests/test_envelope.py` asserts against, on purpose: it is the conservative side of a window
-check. (Run from the repo, the live leg also counts this tree's own AGENTS.md: 6,459 est with plan in the core set.)
-Both numbers were printed together because quoting one without saying which is how this
-figure went wrong for four releases.
-
-What a request SENDS is the expression above: the system prompt plus the always-on schemas.
-The registry holds 21 core tools and 11 of them are always-on, so the other 10 cost nothing
-until a session reveals one - counting every schema the registry holds reads 11,672 est on
-this install (33 schemas: 21 core + 12 drop-in), which is the number a naive harness would
-pay every turn. The deltas are the interesting part: each prose runbook costs one index line
-(its name plus the operator's description, nothing per call), and a custom tool costs its
-NAME on its shelf's line (5.7 chars per tool at 80 tools, measured with
-`tests/tool_index_scale.py`) instead of a schema or a description line on every call. The
-figure moves with the number of skills and drop-in tools installed, which is why both legs
-are printed and the public number quoted is the clean one.
+What a request SENDS is the expression above: the system prompt plus the visible schemas (all 21
+core tools by default on >16K windows, or ~11–14 always-on tools under `tool_disclosure`). The
+deltas are the interesting part: each prose runbook costs one index line (its name plus the
+operator's description, nothing per call), and a custom tool costs its NAME on its shelf's line
+(5.7 chars per tool at 80 tools, measured with `tests/tool_index_scale.py`) instead of a schema or
+a description line on every call. The live figure moves with the workspace `AGENTS.md`, skills,
+and drop-in tools installed, which is why both legs are printed and the public number quoted is
+the clean unpack.
 
 One naming note for anyone reading old figures: the pre-1.0 dev tree called itself 1.9.x
 (1.9.32 is the last of those, 2026-09-13). Nothing before v1.0.0 was ever tagged or published,
@@ -420,10 +413,10 @@ Agent architecture
   with a throwaway context), and a child cannot delegate further - one level by design
   no parallel worker pool beyond one worker per channel
   no RAG or vector memory, no embeddings, no document ingestion pipeline
-  no voice input/output; vision follows what the endpoint declares, with
-  agent.vision as the override, and images reach the model two ways - user
-  attachments, and shots a tool produced (computer_use hands over the screen
-  at its logical size, once)
+  no voice input/output; in `agent.vision: "auto"`, local endpoints follow `/props` and `/health`
+  modalities while off-LAN cloud endpoints skip local probes, optimistically attach images, and
+  fall back to text-only automatically if a request returns an `image_url` 400 (computer_use
+  hands over the screen at its logical size, once)
 
 Engineering maturity
   no benchmark against public suites (no SWE-bench-style scores, no leaderboard position);
@@ -436,10 +429,10 @@ Engineering maturity
   no telemetry, no tracing, no structured run records beyond the log and the optional payload dump
   no packaging or upgrade path beyond the archive and the git checkout: version drift is
   detected by file hash
-  no docs site, no contributor guide. Releases are scripted (maintenance/release.sh builds
-  three shapes and attaches SHA256SUMS; .github/workflows/ci.yml gates macOS, Linux and
-  Windows) but NOT signed - no minisign or GPG key, so the checksums catch corruption, not
-  a replaced release
+  minimal docs site (`trappsquid.github.io/tinycmdr`) and contributor guide (`CONTRIBUTING.md`).
+  Releases are scripted (`maintenance/release.sh` builds three shapes, attaches `SHA256SUMS`,
+  and signs `SHA256SUMS.sig` with an Ed25519 SSH key verified by `release-pubkey.pub` by
+  default; `.github/workflows/ci.yml` gates macOS, Linux and Windows)
   no multi-user model: one operator, one allowlist, no per-user permissions or quotas
   the suites (section 1) all run WITHOUT a model by design - that is what keeps them fast and
   deterministic; the end-to-end instrument is the graded set above, run by hand
@@ -512,7 +505,8 @@ coding work                   incidental: it edits        its core purpose:     
                               files and runs commands     issues, PRs, tests     code across a repo     diff-based edits
                               when an ops task needs it
 provider coverage             OpenAI-compatible           multi-LLM routing      Anthropic + others     many, incl.
-                              endpoints + fallbacks       (100+ providers)       via gateways           local models
+                              cloud reasoning + local     (100+ providers)       via gateways           local models
+                              profiles & fallbacks
 extensions                    .py tools hot-loaded,       MCP, SDK, custom       MCP, subagents,        config + models
                               prose skills                tools, microagents     hooks, plugins
 guardrails                    budgets, loop guard,        security analyzer,     permission model,      git diff before
@@ -529,8 +523,8 @@ interfaces                    the page (default),         web UI, CLI,          
 ops features                  stall watchdog,             runtime lifecycle      hooks for enforcing    git-native undo
                               check-ins, live             control, security      workflow at commit     and diff review
                               steering, /stop, restart
-maturity signal               one operator, 2,614         large team, papers,    vendor-maintained      large OSS user
-                              model-free assertions       funding, ecosystem     product                base, docs site
+maturity signal               one operator, 6,537         large team, papers,    vendor-maintained      large OSS user
+                              unit assertions             funding, ecosystem     product                base, docs site
 ```
 
 The four coding harnesses above do a different job from tinycmdr: they are built to
@@ -568,12 +562,12 @@ something it was never built to do.
 
 The definition that survives comparison:
 
-> tinycmdr is a single-file agent harness embedded on each machine, driven from a self-hosted
-> Mattermost server. It is not a coding agent and it does not try to be one. It is an operations agent:
+> tinycmdr is a single-file agent harness embedded on each machine, driven from its built-in
+> web page, CLI, Mattermost, or Telegram. It is not a coding agent and it does not try to be one. It is an operations agent:
 > it runs commands, reads logs, edits configs, schedules checks, and reports in chat, under a runtime
 > built around budgets, a stall watchdog, a loop guard, and honest stop and restart
 > semantics. Where a team-maintained harness gives you a sandbox, an ecosystem, and a permission model,
-> this gives you 5,800 readable lines, three dependencies, and a runtime that assumes things will go
+> this gives you a 55,646-line file, three dependencies, and a runtime that assumes things will go
 > wrong on a box you cannot see.
 
 The honest limitation, which is what makes the claim credible:

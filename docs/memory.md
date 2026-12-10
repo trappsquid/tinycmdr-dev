@@ -122,13 +122,11 @@ no tool writes it. Retiring it is the operator's call.
 
 The feature was built to a budget, and the budget is pinned:
 
-- default static state (13 core tool schemas + system prompt): **~5.1K est tokens**;
-- the all-tools-revealed worst case must stay inside the ratchet in
+- clean unpack with all 21 core schemas loaded (default `tool_disclosure: false` for >16K
+  windows): **~7.0K est tokens** (2,316 prompt + 4,688 schemas in v1.2.5);
+- `tool_disclosure: true` / small-window (`<= 16,384`) path must stay inside the ratchet in
   `tests/test_envelope.py` (**5,600 est**; re-measured 2026-12-07 at 5,566 on the
-  staged fixture, the plan schema now in the core set - the ceiling moved from
-  5,400 for it. The 2026-10-14 figure, 4,740, carried +75 for the fields the
-  `memory` schema declares: a grammar-constrained engine cannot emit an undeclared
-  key);
+  staged fixture with `plan` in the core set — `memory` schema fields included);
 - no standing-instruction line anywhere names the format - the atlas carries two lines
   (`notes.md` legacy, `memory/`) and nothing else rides the static prompt.
 

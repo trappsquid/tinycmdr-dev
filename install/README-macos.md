@@ -186,8 +186,8 @@ To skip the question on a machine that knows the answer: `--model-base-url` and
 The symptom is on this side, not the server's: `tinycmdr status` prints "the endpoint did
 not answer its metadata probe", `tinycmdr doctor` says "the model endpoint at ... did not
 answer", a run fails with `no LLM endpoint answered: ... [Errno 61] Connection refused`,
-and the log warns "could not detect the endpoint's context length - assuming a 14,349-token
-window" while the agent carries on with that small window, compacting hard.
+and the log warns "could not detect the endpoint's context length - assuming a ~18K-token
+window" while the agent carries on with that fallback local window, compacting hard (unlisted off-LAN endpoints assume a 131,072-token window instead).
 
 On a Mac, a private address that looks exactly like a dead box is often the **Local Network
 permission**. macOS raises that prompt in whatever process dials, and the agent dials from a
@@ -198,16 +198,15 @@ serves everything else just fine.
     install created (~/tinycmdr/venv/bin/python)
 
 That list collects one entry per Python binary you have ever run; the venv's is the one that
-matters, and approving it also fixes the window detection, so the agent stops assuming 14,349
-tokens. None of this applies to an endpoint on this Mac (`127.0.0.1`): loopback is not the
+matters, and approving it also fixes the window detection, so the agent stops assuming
+that fallback window. None of this applies to an endpoint on this Mac (`127.0.0.1`): loopback is not the
 Local Network.
 
 ## 7. What this does NOT do
 
-- Web search is OFF unless you allow it to leave this machine. The installer asks (and
-  `--search-egress true` answers without a prompt); the answer lands in `.env` as
-  `TINYCMDR_SEARCH_EGRESS`. While it is off, an off-LAN provider is refused with a `BLOCKED`
-  line naming the setting rather than being called - a provider on your own LAN never needs it.
+- Off-LAN web search is ON by default (`search.allow_cloud_egress: true`); the installer asks
+  and `--search-egress false` (or `TINYCMDR_SEARCH_EGRESS=false` in `.env`) opts out, refusing
+  off-LAN providers and `fetch_url` with a `BLOCKED` line while keeping LAN providers allowed.
 - It does not install search API keys. Put `ANYSEARCH_API_KEY=...` in a
   file passed as `--secrets-file`, or add it to `~/tinycmdr/.env` later. With no key at all
   anysearch still answers on its anonymous tier - off this machine, rate-limited, which is why

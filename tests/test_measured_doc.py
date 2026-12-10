@@ -197,8 +197,9 @@ def main():
           "tests/eval_tasks.py" in doc, "eval tasks not mentioned")
     check("the doc names the release machinery it does have",
           "maintenance/release.sh" in doc, "release.sh not mentioned")
-    check("the doc says releases are unsigned (the honest half of the claim)",
-          "NOT signed" in doc or "not signed" in doc)
+    check("the doc states releases are signed with SHA256SUMS.sig and release-pubkey.pub",
+          "SHA256SUMS.sig" in doc and "release-pubkey.pub" in doc
+          and "NOT signed" not in doc and "not signed" not in doc)
 
     # The tool table advertised execute_code as running Python "in-process". It runs
     # `[sys.executable, "-X", "utf8", "-c", code]` under a timeout, and the subprocess is the

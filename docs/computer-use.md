@@ -79,10 +79,14 @@ not stop at the checkbox:
 Today screenshots travel to the SAME endpoint as the conversation, in the same request as
 the text:
 
-- `agent.vision: "auto"` (the shipped value) attaches an image only when the endpoint
-  declares image input - `/props` `modalities.vision`, llama-swap's `/health` `images`,
-  or `/v1/models` `architecture.input_modalities`, asked in that order. A model that says
-  it takes images needs no flag.
+- `agent.vision: "auto"` (the shipped value) checks local and off-LAN endpoints differently:
+  - **Local endpoints** probe `/props` `modalities.vision`, llama-swap's `/health` `images`,
+    and `/v1/models` `architecture.input_modalities` (or capability fields). A local model that
+    declares image support needs no flag.
+  - **Off-LAN cloud endpoints** skip `/props` and `/health` probes, optimistically attach images
+    unless `/v1/models` explicitly declares text-only, and automatically learn `vision=false`
+    and retry text-only if an endpoint rejects `image_url` with HTTP 400. Cloud multimodal
+    models work under `"auto"` without setting `agent.vision: true`.
 - What the endpoint declared is remembered per endpoint and model (`logs/state.json`),
   so a restart or a metadata probe that goes silent keeps a known vision model on; a
   live answer always wins, and a declaration learned for another model on the same

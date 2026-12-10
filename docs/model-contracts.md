@@ -13,9 +13,10 @@ behaviour that this box has not reproduced is labelled **doc**; anything else wa
 | OpenAI `/chat/completions` (current) | append-only; `tool` result must follow every `tool_calls`; assistant `reasoning_content` optional | `reasoning_effort` (a level string) | `max_tokens`; truncation reports `finish_reason: "length"` | `prompt_tokens_details.cached_tokens` | well-formed |
 | OpenAI `/responses` | `input` items, append-only; no `messages` field at all | `reasoning: {effort}` | `max_output_tokens` | `response.usage.input_tokens_details.cached_tokens` | well-formed |
 | Anthropic `/v1/messages` | `system` is a top-level field, not a message; a `tool_use` block must be answered by a `tool_result` block; **preserved thinking binds a thinking block to the exact system+tools+messages prefix that produced it** - editing any of them before the block is a 400 (or the block is dropped in non-strict mode), so compaction, injected reminders and mid-session tool edits are the named breakers (vendor doc, 2026) | `thinking: {type: "enabled", budget_tokens: N}` - a token **budget**, floor 1,024 (vendor rule, **doc**) | `max_tokens` is REQUIRED; without it the request 400s | `usage.cache_read_input_tokens` (**doc**) | well-formed |
-| DeepSeek-class | assistant turns MUST carry `reasoning_content` back in thinking mode: missing it is a 400 naming the field; the echoed field is inert unless the paired flag (`clear_thinking: false`) rides (vendor docs) | `reasoning_effort`; thinking mode is the model's own switch | `max_tokens` | `prompt_cache_hit_tokens` (this harness reads it) | well-formed |
+| DeepSeek-class | assistant turns MUST carry `reasoning_content` back across the active tool loop (`complete_message: false` drops prior completed turns) | `reasoning_effort` or `thinking: {type: "enabled"|"disabled"}` via `llm.reasoning_mode: "thinking"` | `max_tokens`; 128,000 documented window preset | `prompt_cache_hit_tokens` (this harness reads it) | well-formed |
+| Qwen (DashScope) | assistant turns MUST carry `reasoning_content` back across the active tool loop (`complete_message: false` drops prior completed turns) | top-level `enable_thinking: true|false` (plus optional `thinking_budget`), auto-selected for DashScope or `qwen` profile | `max_tokens`; 131,072 documented window preset | `prompt_tokens_details.cached_tokens` | well-formed |
 | Groq-class | assistant turns must NOT carry `reasoning_content`: present is a 400 (`Unrecognized key`) | nothing portable; the server decides | `max_tokens` | `prompt_tokens_details.cached_tokens` when the server reports it | well-formed |
-| Z.AI / Fireworks-class | keeps `reasoning_content` and needs its own paired flag to make the echo mean something (`clear_thinking: false` / `reasoning_history: "preserved"`, vendor docs) | server-specific | `max_tokens` | as reported | well-formed |
+| Z.AI / Fireworks-class | keeps `reasoning_content` across the active tool loop (`complete_message: false` for `glm`) and needs its own paired flag to make the echo mean something (`clear_thinking: false` / `reasoning_history: "preserved"`, seeded by `glm`) | `thinking: {type: "enabled"}` + `clear_thinking: false` (Z.AI) or `reasoning_effort` | `max_tokens`; 131,072 documented window preset | as reported | well-formed |
 | Kimi K3 (`kimi-k3`, OpenAI- and Anthropic-compatible) | **the complete assistant message**, `reasoning_content` AND `tool_calls` passed back as-is - not just `content`; always thinking (vendor README, 2026-07-21) | `reasoning_effort` = low/high/max, default max | `max_tokens`; 1M-token context | automatic block cache, TTL 5m/1h (vendor guide, **doc**) | well-formed |
 | Mistral-class | strict about ids: a `tool_call_id` that is not exactly 9 alphanumeric characters is a 400; a dangling tool call is a 400/500 | `reasoning_effort` on the thinking models only | `max_tokens` | as reported | refuses, does not repair |
 | llama.cpp-compatible (local) | tolerant; rebuilds `<|im_start|>assistant\n<think>…</think>` from `reasoning_content` in history | template switches ride in `chat_template_kwargs` (`enable_thinking`, `preserve_thinking`); `reasoning_effort` is a template variable, not a server field | `max_tokens` / `n_predict`; `default_generation_settings.n_predict` is often `-1` (unbounded) | `usage.prompt_tokens_details.cached_tokens` AND `timings.cache_n` | tolerant: emits id-less and name-less call fragments |
@@ -61,21 +62,23 @@ same `/props` reply the vision and slot probes already ask for. Nothing branches
 
 ## The replay policy and Kimi K3 (2026-10-20)
 
-The turn IN FLIGHT - the newest assistant message the server just generated - is always replayed
-whole: the template rebuilds its `<think>` block from the field, and a slice is a different
-message. Every OLDER assistant message, including the earlier calls of the same tool loop, is
-stale context: it is replayed only where the endpoint has proved it needs the echo - a 400 naming
-the field, or a reply that carries `reasoning_content` (K3's first reply does) - or when
-`llm.replay_reasoning` is `"always"`; otherwise it is dropped. That is the normal chat shape and it
-stops a local model re-buying its own old thinking (measured 2026-10-20: replaying a whole 25-call
-loop took one turn to 115k characters of reasoning, growing every call). Where the echo is proven,
-the whole in-flight loop stays whole, because that contract requires it. `replay_reasoning_max_chars`
-applies only to a completed turn that is replayed; 0 (the default) sends it whole, which is K3's
-contract, and a positive value is the cost bound. The session history keeps the reasoning with the
-answer, so a K3 conversation replays the complete turn on the next message with no switch. The
-override is a verb on every surface: `reasoning` prints the state, `reasoning replay always|auto|off`
-sets it, `reasoning cap <chars>` bounds it (chat writes `/reasoning replay always`; the host drops
-the slash). `doctor`
+The active in-flight turn is kept consistent with the endpoint's contract: on local servers,
+the newest assistant message after the last operator message keeps `reasoning_content` so the
+chat template rebuilds its `<think>` block, while older calls of a local loop are stripped. On
+remote endpoints where `reasoning` is `on` (seeded by DeepSeek/Qwen/GLM/Kimi profiles or learned
+from responses/400s), EVERY assistant step of the active tool loop (`i > last_user`) keeps
+`reasoning_content` whole across tool rounds. Prior COMPLETED turns are controlled by
+`complete_message`: `false` drops completed-turn `reasoning_content` (DeepSeek, Qwen, GLM) to
+prevent stale-context bloat, while `true` replays completed-turn `reasoning_content` (Kimi K3,
+or endpoints whose 400 demands earlier-turn echo). `llm.reasoning_mode` supports `effort`,
+`responses`, `budget`, `thinking` (`{type: "enabled"|"disabled"}`), and `enable_thinking`
+(`enable_thinking: true|false` + optional `thinking_budget`), and endpoints auto-seed modes on
+DashScope and Z.AI/BigModel. `replay_reasoning_max_chars` applies only to a replayed completed
+turn; 0 (the default) sends it whole, and a positive value is the cost bound. The session history
+keeps the reasoning with the answer, so a `complete_message: true` conversation replays the
+complete turn on the next message with no switch. The override is a verb on every surface:
+`reasoning` prints the state, `reasoning replay always|auto|off` sets it, `reasoning cap <chars>`
+bounds it (chat writes `/reasoning replay always`; the host drops the slash). `doctor`
 prints the same state. Whatever the harness learns about a model - the reasoning echo, the
 `/responses` switch, a field it rejected, a streaming downgrade - is also said once as a
 `Model note:` on the chat surface, and `doctor` lists the same notes; the user is never handed a
@@ -113,10 +116,13 @@ Four requests, none of which generates more than a few tokens:
 
 1. `GET /models` - does it list the configured id, and does the entry carry a context length
    (`max_model_len`, `n_ctx`, `context_window`, or `meta.n_ctx` - all four are in the wild)?
-2. `GET /props` (root, not under `/v1`) - is this llama.cpp, how many slots, does the template
-   declare `chat_template_caps`, does the model declare image input (`modalities.vision`, or the
-   `/models` entry's `architecture.input_modalities`, or llama-swap's `/health` `images`)? The
-   image doors read all three, in that order, and remember the answer per endpoint and model.
+   Off-LAN cloud endpoints stop probing metadata here (and check host presets for DashScope,
+   Z.AI/BigModel, SiliconFlow, Together, Fireworks, Cerebras, DeepInfra, DeepSeek, OpenAI, and
+   Anthropic, defaulting unlisted off-LAN hosts to a 131,072-token window and 16,384 reply floor,
+   auto-learning `max_output_tokens` caps and `vision=false` from HTTP 400 rejections).
+2. `GET /props`, `/api/ps`, `/get_server_info`, and `/health` (**local endpoints only** - never
+   probed on off-LAN cloud URLs) - is this llama.cpp, Ollama, SGLang, or LM Studio, how many slots,
+   does the template declare `chat_template_caps`, and does a local model declare image input?
 3. `POST /chat/completions` with `tools` + `reasoning_effort` + `stream_options` + 1 token - the
    400 text names the field, and the field names the family. A 400 naming BOTH `tools` and
    `reasoning_effort` means the server wants `/responses`.

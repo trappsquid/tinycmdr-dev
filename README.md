@@ -4,7 +4,7 @@
 
   # tinycmdr
 
-  ### An autonomous ops agent for self-hosted models
+  ### An autonomous ops agent for cloud and self-hosted models
 
   *One Python file · one import at startup (six installable) · any OpenAI-compatible endpoint — llama.cpp, vLLM, SGLang, Ollama, or a cloud API.*
 
@@ -22,16 +22,16 @@ Runs **on the machine it manages**: you send a task, it uses real tools (`shell`
 
 ## Problems → what it does
 
-| With a self-hosted model, the cost is | tinycmdr |
+| The usual harness cost | tinycmdr |
 | :--- | :--- |
-| 15–30K tokens of harness boilerplate re-prefilled every uncached turn | **~7.2K-token fixed prompt** on a clean unpack (est_tokens; the endpoint read ~3.5K in September) — `tinycmdr status` prints this install's |
-| a volatile prefix that invalidates the KV cache every request | static prefix, volatile context **tail-anchored** |
+| 15–30K tokens of harness boilerplate re-prefilled every uncached turn | **~7.0K-token fixed prompt** on a clean unpack with all 21 core tool schemas loaded (est_tokens; ~5.1K under `tool_disclosure` for <=16K local slots) — `tinycmdr status` prints this install's |
+| a volatile prefix that invalidates the KV cache every request | static prefix, Call-1 state block, and mid-run delta footers on the trailing tool result (preserving KV caches and interleaved thinking) |
 | a looping or stuck model wedging your inference slot | loop guard, per-run scan budget, stall watchdog, supervised restart |
 | "the UI" requiring a hosted service or an open LAN port | built-in **browser page**, token-gated, loopback by default — or CLI, `--once`, Mattermost/Telegram |
 | no way to hand files back and forth | page **uploads** (drag-drop/paste) and **downloads** for files the agent offers |
 | upgrade procedures per version | **one update command from every version**; host files never overwritten |
 | infrastructure sprawl | no database, no container, no daemon: one process, plain files |
-| secrets leaking into prompts | tokens live in `.env` only; `config.json` never holds one |
+| secrets leaking into prompts | tokens live in `.env` only (never `config.json`), stripped from child subprocesses (`agent.expose_env` opt-in) and scrubbed from logs, reasoning, and transcripts |
 
 ## Doors
 
@@ -201,7 +201,7 @@ tinycmdr web                            # print the tokenized link (checks the p
 **Your local network:** the bot starts with no LAN access. The first time a task needs a
 device on your network — a router, a NAS, a printer — it asks for approval the same way it
 does for a guarded command: yes, no, `session` (this conversation) or `always` (never ask
-again for that address). Answer in the page or in chat; nothing to configure.
+again for that address). Tailscale, WireGuard, and CGNAT overlays (`100.64.0.0/10`, `.ts.net`, `.wg`, `web.private_cidrs`) plus DNS-pinned `fetch_url` targets go through the same private-destination confirmation gate. Answer in the page or in chat; nothing to configure.
 `tinycmdr approvals` shows what you allowed, and `approvals clear` revokes it.
 
 ## Extend
@@ -275,7 +275,7 @@ release carries the artifacts. The project's full history, its tags, its develop
 note explaining the 2026-10-07 sanitisation of that history live in
 [`trappsquid/tinycmdr-dev`](https://github.com/trappsquid/tinycmdr-dev) — including how to check
 that the sanitisation did not touch shipped code (the v1.0.87 archives are byte-identical to the
-ones published before it). Releases are unsigned.
+ones published before it). Releases are signed with an Ed25519 SSH signature (`SHA256SUMS.sig`), verified by default against the shipped `release-pubkey.pub`.
 
 ## License
 

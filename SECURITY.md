@@ -24,19 +24,20 @@ and will coordinate disclosure timing with you.
 Especially interested in:
 
 - **Token and secret handling** — anything that gets a token into a prompt, a
-  log, a transcript, a chat message, or the web page
+  log, a transcript, `reasoning_content`, a child subprocess environment (outside `agent.expose_env`), a chat message, or the web page, plus overlay SSRF or DNS-rebinding bypasses in `fetch_url`
 - **Path traversal / arbitrary file access** through the file tools, uploads,
   downloads, or the chat lanes
-- **Web page auth** — token-gating bypasses, session fixation, cross-host
+- **Web page auth** — HttpOnly cookie token-gating bypasses, session fixation, cross-host
   exposure when bound to `0.0.0.0`
 - **Command injection** through tool-call argument parsing and repair
-- **Update flow** — the SHA256SUMS verification is checksumming, not signing;
-  reports about the integrity model are welcome
+- **Update flow** — releases ship `SHA256SUMS` and an Ed25519 SSH signature
+  (`SHA256SUMS.sig`) verified against the bundled `release-pubkey.pub` by default;
+  reports about signature verification or update integrity are welcome
 - **Installer privilege handling** — anything that runs as root on Linux/macOS
 
 ## Out of scope
 
-- Vulnerabilities in a self-hosted model you connect tinycmdr to
+- Vulnerabilities in a model endpoint you connect tinycmdr to
 - Issues requiring physical access to the host
 - The documented warning that a `0.0.0.0` bind sends the token in cleartext on
   the LAN — that is a stated, deliberate trade-off, not a bug
