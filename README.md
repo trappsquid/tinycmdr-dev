@@ -6,7 +6,7 @@
 
   ### An autonomous ops agent for cloud and self-hosted models
 
-  *One Python file · one import at startup (six installable) · any OpenAI-compatible endpoint — llama.cpp, vLLM, SGLang, Ollama, or a cloud API.*
+  *One Python file · ~2.3K-token system prompt (~7.0K with all 21 tools, ~5.1K disclosing) · one import at startup · any OpenAI-compatible endpoint — DeepSeek, Qwen, GLM, Kimi, OpenAI, llama.cpp, vLLM, SGLang, or Ollama.*
 
   [![GitHub Release](https://img.shields.io/github/v/release/trappsquid/tinycmdr?style=flat-square)](https://github.com/trappsquid/tinycmdr/releases/latest)
   [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue?style=flat-square)](#install)
@@ -24,7 +24,7 @@ Runs **on the machine it manages**: you send a task, it uses real tools (`shell`
 
 | The usual harness cost | tinycmdr |
 | :--- | :--- |
-| 15–30K tokens of harness boilerplate re-prefilled every uncached turn | **~7.0K-token fixed prompt** on a clean unpack with all 21 core tool schemas loaded (est_tokens; ~5.1K under `tool_disclosure` for <=16K local slots) — `tinycmdr status` prints this install's |
+| 15–30K tokens of harness boilerplate re-prefilled every uncached turn | **~7.0K-token fixed prompt** (`~2.3K` system prompt + all 21 core tool schemas on a clean unpack; `~5.1K` under `tool_disclosure` for `<=16K` local slots — CI-ratcheted against bloat; `tinycmdr status` prints this install's) |
 | a volatile prefix that invalidates the KV cache every request | static prefix, Call-1 state block, and mid-run delta footers on the trailing tool result (preserving KV caches and interleaved thinking) |
 | a looping or stuck model wedging your inference slot | loop guard, per-run scan budget, stall watchdog, supervised restart |
 | "the UI" requiring a hosted service or an open LAN port | built-in **browser page**, token-gated, loopback by default — or CLI, `--once`, Mattermost/Telegram |

@@ -38,7 +38,7 @@ custom tools        4 example tools ship in ./tools/ (native .py, register-style
 chat commands       21 CLI verbs, 13 chat verbs (section 3.1)
 prose skills        no runbook ships in the repo - ./skills/ is per-host and gitignored,
                     read on demand when a box has any
-tests               67 suites / 60,912 lines / 6,537 checks that need no model, plus a graded
+tests               67 suites / 60,924 lines / 6,540 checks that need no model, plus a graded
                     set of 22 tasks against a real endpoint (9 support scripts;
                     run_all.py is the gate)
 config              config.json, 6 blocks: llm 31, telegram 4, mattermost 6, web 5, search 3, agent 125
@@ -352,9 +352,14 @@ earlier trees          1.0.16 -> 5,333 est   1.0.30 -> 4,802 est   1.0.31 -> 4,3
 
 Since v1.2.3, `tool_disclosure` defaults to `false` on windows above 16,384 tokens because
 prefix caching makes the remaining 10 schemas cheap once cached, avoiding extra `find_tools`
-round-trips. On `<= 16,384`-token local windows (or when `agent.tool_disclosure` is enabled),
-only the core subset ships up front and `tests/test_envelope.py` enforces the 5,600-token ratchet
-against that small-window configuration. The endpoint's own tokenizer is what the model actually
+round-trips. Four CI ratchets track every layer of the static prompt on every commit so it cannot
+quietly bloat back toward framework size:
+
+- **Clean system-prompt prose (`<= 2,600 est`, currently ~2,318)** and **clean total (`<= 7,500 est`, currently ~7,006 with all 21 core schemas)** plus README headline agreement (`±0.4K`) in `tests/test_contracts.py`;
+- **Staged full-registry ceiling (`<= 8,000 est`)** and **small-window disclosing ceiling (`<= 5,600 est` for `<= 16,384` slots)** in `tests/test_envelope.py`;
+- **Always-on core schema block (`<= 8,900 chars`)** and **single-schema cap (`<= 1,200 chars`)** in `tests/test_safety_surface.py`, plus `5.7 chars per tool at 80 tools` in `tests/tool_index_scale.py` / `tests/test_measured_doc.py`.
+
+The endpoint's own tokenizer is what the model actually
 pays (historically ~1.2x lower than `est_tokens`), while `est_tokens` remains the conservative
 leg for window fitting.
 

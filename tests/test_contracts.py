@@ -207,6 +207,15 @@ def main():
         check("the README's fixed-prompt figure matches the clean measurement",
               abs(_claim - _est) <= 0.4,
               f"README says ~{_claim}K, the clean build measures {_est:.2f}K est")
+        _pm = re.search(r"^clean\s+v\S+\s+prompt\s+([\d,]+)\s+est", _mp.stdout, re.M)
+        _clean_prompt = int(_pm.group(1).replace(",", "")) if _pm else 0
+        _clean_total = int(_mm.group(1).replace(",", "")) if _mm else 0
+        check("clean system-prompt prose stays within the 2,600-token ratchet",
+              0 < _clean_prompt <= 2600,
+              f"clean system prompt measured {_clean_prompt} est (ceiling 2,600)")
+        check("clean fixed prompt (system + all 21 core schemas) stays within the 7,500-token ratchet",
+              0 < _clean_total <= 7500,
+              f"clean fixed prompt measured {_clean_total} est (ceiling 7,500)")
 
     # ---- 5. no route prefix shadows a later route (both routers) ---------------------
     # '/api/log' matched '/api/login' in the page harness because it was tested first -

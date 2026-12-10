@@ -748,6 +748,9 @@ window, which is exactly what the detection probe returns on a real box.
             # the static prompt or the shipped schema set grow past the ceiling.
             check(static <= 8000,
                   f"static overhead is within the 8,000-token ceiling (got {static})")
+            static_16k = at_window(fb, 16384)["static"]
+            check(static_16k <= 5600,
+                  f"small-window disclosing static overhead is within the 5,600-token ceiling (got {static_16k})")
 
             # A `#` line inside the prompt f-string is a Python comment that SHIPS. The note about
             # a REVERTED prompt line rode every request on every box - ~130 est-tok of the cached
