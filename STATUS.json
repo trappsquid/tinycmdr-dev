@@ -5309,6 +5309,17 @@
       },
       "detail": "I re-enabled agent.tool_disclosure by default, trimmed verbose prose across all 21 CORE_TOOLS schemas (4,530 est clean default / 5,803 est all 21 tools; always-on 7,031 chars, all 21 core 11,163 chars, max single schema 894 chars), tightened CI ratchets in tests/test_contracts.py, tests/test_envelope.py, and tests/test_safety_surface.py, and updated public docs.",
       "gate": "tests/test_contracts.py, tests/test_envelope.py, tests/test_safety_surface.py, tests/test_build_surface.py, tests/test_delivery_surface.py and tests/test_measured_doc.py grade these invariants."
+    },
+    {
+      "id": "session-timed-and-unrestricted-approvals",
+      "title": "session, timed, CLI-flag and unrestricted approval modes and stable taint session grants",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "5a7f345",
+        "expect": "untagged"
+      },
+      "detail": "I stabilized _web_taint_ask onto a single untrusted subject so one session approval stops repeated re-prompts, cleared session subject and unrestricted grants on /new, and added proactive session, timed, CLI-flag (--unrestricted/--yolo/--approve-for), config approval_mode unrestricted, and prompt-typed approval modes across shell, CLI, chat, and web doors.",
+      "gate": "tests/test_guard_battery.py, tests/test_web_boundary.py, tests/test_verbs.py and tests/test_authority_surface.py grade these approval controls."
     }
   ]
 }

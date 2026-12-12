@@ -5,6 +5,14 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.7] - 2026-12-11
+
+### Added
+- **Session, timed, CLI-flag, and unrestricted approvals:** I added proactive `approvals session [dur]`, timed `approvals <dur>`, `approvals allow`, and `approvals unrestricted [session|dur|always|off]` across shell, CLI REPL, chat, and web surfaces, added `--unrestricted` (`--yolo`) and `--approve-for <dur>` launch flags, added `agent.approval_mode: "unrestricted"` (with `"yolo"` aliased to `"unrestricted"`), and let confirmation prompts accept typed durations or `unrestricted` while keeping hard `blocked_patterns`, `tool_policy: deny`, and credential/trust-root protections intact (tests/test_guard_battery.py, tests/test_verbs.py, tests/test_authority_surface.py, tests/test_web_boundary.py).
+
+### Fixed
+- **Post-untrusted taint prompt spam:** I changed `_web_taint_ask` from per-artifact-hash/per-action subjects to a stable `"untrusted"` subject so approving once for a session stops repeated taint re-prompts on subsequent tool calls, and I wired `AGENT.reset` to clear all session-scoped subject and unrestricted grants on `/new` (tests/test_web_boundary.py, tests/test_guard_battery.py).
+
 ## [1.2.6] - 2026-12-09
 
 ### Added
