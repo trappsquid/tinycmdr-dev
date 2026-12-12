@@ -1198,6 +1198,103 @@ def test_a_written_python_file_is_read_the_same_way():
     shutil.rmtree(work, ignore_errors=True)
 
 
+def test_timed_and_unrestricted_approvals():
+    """Timed grants, session/permanent/process unrestricted modes, and typed answers."""
+    import time as _time
+    fb.confirm_allow("clear")
+    saved_mode = fb.CONFIG["agent"].get("approval_mode")
+    try:
+        # ---- duration parser rejects bare numbered-choice digits
+        check("duration parser ignores bare numbered choice '4'",
+              fb._parse_approval_duration("4") is None)
+        check("duration parser reads '30m' as 1800s",
+              fb._parse_approval_duration("30m") == 1800.0)
+        check("duration parser reads '1h 30m' as 5400s",
+              fb._parse_approval_duration("1h 30m") == 5400.0)
+
+        # ---- timed command grant expires cleanly
+        fb.confirm_allow("until", duration=60)
+        check("timed command grant is preapproved while active",
+              fb.confirm_preapproved("t1")[0] is True)
+        # Force expiry on disk
+        p = fb.CONFIRM_ALLOW_FILE
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["until"] = _time.time() - 5
+        p.write_text(json.dumps(data), encoding="utf-8")
+        check("expired timed command grant is no longer active",
+              fb.confirm_preapproved("t1")[0] is False)
+        bad_dur = False
+        try:
+            fb.confirm_allow("until", duration=0)
+        except ValueError:
+            bad_dur = True
+        check("confirm_allow('until', duration=0) raises ValueError", bad_dur)
+
+        # ---- session, timed, permanent, and process unrestricted modes
+        fb.confirm_allow("clear")
+        fb.confirm_allow("unrestricted", session_key="unr-s1")
+        check("session unrestricted covers commands, LAN hosts, and untrusted",
+              fb.confirm_preapproved("unr-s1")[0] is True
+              and fb.confirm_preapproved("unr-s1", "lan:10.0.0.1")[0] is True
+              and fb.confirm_preapproved("unr-s1", "untrusted")[0] is True)
+        check("...and stays isolated to that session",
+              fb.confirm_preapproved("unr-s2")[0] is False)
+        fb.AGENT.reset("unr-s1")
+        check("AGENT.reset clears session unrestricted",
+              fb.confirm_preapproved("unr-s1")[0] is False)
+
+        fb.confirm_allow("unrestricted", duration=120)
+        check("timed unrestricted covers all sessions until expiry",
+              fb.confirm_preapproved("unr-s2", "lan:10.0.0.1")[0] is True)
+        fb.confirm_allow("unrestricted_off")
+        check("unrestricted_off revokes unrestricted mode",
+              fb.confirm_preapproved("unr-s2", "lan:10.0.0.1")[0] is False)
+
+        # ---- typed answers at RunReporter.confirm
+        fb.confirm_allow("clear")
+        check("typed '30m' approves and sets timed grant",
+              fb.RunReporter(_ApprovalDest("30m"), "t-ans-1").confirm("rm -rf /tmp/x") is True
+              and fb.confirm_preapproved("t-ans-other")[0] is True)
+        fb.confirm_allow("clear")
+        check("typed 'unrestricted' enables session unrestricted",
+              fb.RunReporter(_ApprovalDest("unrestricted"), "t-ans-2").confirm("rm -rf /tmp/x") is True
+              and fb.confirm_preapproved("t-ans-2", "lan:10.0.0.2")[0] is True
+              and fb.confirm_preapproved("t-ans-other", "lan:10.0.0.2")[0] is False)
+        fb.confirm_allow("clear")
+        for refusal in ("no, not unrestricted", "never 30m", "don't allow unrestricted"):
+            check("refusal wins over duration/unrestricted: %r" % refusal,
+                  fb.RunReporter(_ApprovalDest(refusal), "t-ref").confirm("rm -rf /tmp/x") is False
+                  and fb.confirm_preapproved("t-ref")[0] is False)
+
+        # ---- approval_mode = unrestricted / yolo + process flag
+        fb.CONFIG["agent"]["approval_mode"] = "unrestricted"
+        d_nodoor = _ApprovalDest("no")
+        d_nodoor.has_human = False
+        check("approval_mode='unrestricted' bypasses confirm even on no-door lane",
+              fb.RunReporter(d_nodoor, "unr-cfg").confirm("rm -rf /tmp/x") is True
+              and fb.endpoint_gate("shell: rm -rf /tmp/x", "confirm", None) is None)
+        fb.CONFIG["agent"]["approval_mode"] = "yolo"
+        check("approval_mode='yolo' aliases 'unrestricted'",
+              fb._approval_mode_is_unrestricted() is True
+              and fb.confirm_preapproved("any", "lan:127.0.0.1")[0] is True)
+        check("is_blocked and confirm-allow.json protection remain enforced in unrestricted mode",
+              fb.is_blocked("rm -rf /") is not None
+              and (fb._surface_write_gate(str(fb.CONFIRM_ALLOW_FILE), "write_file", {}) or "").startswith("REFUSED"))
+
+        fb.CONFIG["agent"]["approval_mode"] = "auto"
+        fb._confirm_set_process_unrestricted(True)
+        check("process --unrestricted flag approves across lanes",
+              fb.confirm_preapproved("proc-s", "untrusted")[0] is True
+              and fb.endpoint_gate("shell: rm -rf /tmp/x", "confirm", None) is None)
+        fb._confirm_set_process_unrestricted(False)
+        check("clearing process unrestricted restores gates",
+              fb.confirm_preapproved("proc-s", "untrusted")[0] is False)
+    finally:
+        fb._confirm_set_process_unrestricted(False)
+        fb.CONFIG["agent"]["approval_mode"] = saved_mode
+        fb.confirm_allow("clear")
+
+
 def main():
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

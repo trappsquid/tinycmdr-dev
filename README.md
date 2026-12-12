@@ -202,7 +202,7 @@ tinycmdr web                            # print the tokenized link (checks the p
 device on your network — a router, a NAS, a printer — it asks for approval the same way it
 does for a guarded command: yes, no, `session` (this conversation) or `always` (never ask
 again for that address). Tailscale, WireGuard, and CGNAT overlays (`100.64.0.0/10`, `.ts.net`, `.wg`, `web.private_cidrs`) plus DNS-pinned `fetch_url` targets go through the same private-destination confirmation gate. Answer in the page or in chat; nothing to configure.
-`tinycmdr approvals` shows what you allowed, and `approvals clear` revokes it.
+`tinycmdr approvals` shows what you allowed, and `approvals clear` revokes it. You can also grant approvals up front for a conversation (`approvals session`), a time window (`approvals 30m`), or unrestricted execution without prompts (`approvals unrestricted [session|30m|always|off]`, or `--unrestricted` / `--approve-for 30m` on launch).
 
 ## Extend
 

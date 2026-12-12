@@ -993,8 +993,10 @@ DEFAULT_CONFIG = {
         "confirm_without_door": "decline",
         # Per-tool authority. approval_mode is a
         # CEILING on top of the regex tiers: "auto" (default) adds no prompts, "write"
-        # asks before exec-tier tools, "ask" before write and exec; tool_policy denies or
-        # prompts individual tools by name whatever the mode. A tool not in _TOOL_TIERS
+        # asks before exec-tier tools, "ask" before write and exec, and "unrestricted"
+        # (alias "yolo") skips confirmation prompts across commands, private hosts,
+        # and post-untrusted actions while keeping blocked_patterns, tool_policy deny,
+        # and credential/trust-root protections intact. A tool not in _TOOL_TIERS
         # (any drop-in) is tier "exec", so a stricter mode fails closed. allow_patterns /
         # allow_content_patterns are the confirm tier's escape hatch: one known-safe
         # command or file shape can be whitelisted instead of {"all": true}.
@@ -6638,11 +6640,27 @@ _TOOL_TIERS = {
     "delegate_task": "exec",
 }
 # "auto" adds no prompt on top of the regex tiers (the historical behaviour); "write"
-# gates exec; "ask" gates write+exec. "yolo" is accepted as an alias of auto.
-_APPROVAL_TIER_SETS = {"auto": ("read", "write", "exec"),
+# gates exec; "ask" gates write+exec; "unrestricted" (alias "yolo") skips
+# confirmation prompts while still enforcing blocked_patterns, tool_policy deny, and
+# credential/trust-root protections.
+_APPROVAL_TIER_SETS = {"unrestricted": ("read", "write", "exec"),
+                       "auto": ("read", "write", "exec"),
                        "write": ("read", "write"),
                        "ask": ("read",)}
 TIER_RANK = {"read": 0, "write": 1, "exec": 2}
+
+
+def _approval_mode_normalized():
+    """Configured agent.approval_mode normalized; 'yolo' aliases 'unrestricted'."""
+    mode = str(CONFIG["agent"].get("approval_mode") or "auto").strip().lower()
+    if mode == "yolo":
+        return "unrestricted"
+    return mode
+
+
+def _approval_mode_is_unrestricted():
+    """True when agent.approval_mode is 'unrestricted' (or its alias 'yolo')."""
+    return _approval_mode_normalized() == "unrestricted"
 
 
 def _approval_allows(tier):
@@ -6652,9 +6670,7 @@ def _approval_allows(tier):
     ./tools/ is a write that the harness will execute) needs to ask the same question.
     An unknown mode reads as auto, exactly as resolve_approval does.
     """
-    mode = str(CONFIG["agent"].get("approval_mode") or "auto").strip().lower()
-    if mode == "yolo":
-        mode = "auto"
+    mode = _approval_mode_normalized()
     return tier in _APPROVAL_TIER_SETS.get(mode, _APPROVAL_TIER_SETS["auto"])
 
 
@@ -6877,9 +6893,7 @@ def resolve_approval(name, args, ctx):
         return ("REFUSED: this box answers A2A peers read-only (web.a2a_policy) and "
                 "%s can change it or run commands. Say what you need and why, and let "
                 "the operator on that box run it." % name)
-    mode = str(CONFIG["agent"].get("approval_mode") or "auto").strip().lower()
-    if mode == "yolo":
-        mode = "auto"
+    mode = _approval_mode_normalized()
     if mode not in _APPROVAL_TIER_SETS:
         log.warning("agent.approval_mode %r is not one of %s - using 'auto'",
                     mode, "/".join(_APPROVAL_TIER_SETS))
@@ -12291,7 +12305,8 @@ def steering_gap_note():
 
 # ---------------------------------------------------------------- approvals
 # The operator's answers to the confirm gate, beyond one command: "session" (this
-# conversation) or "always" (persisted, so it survives a restart).
+# conversation), timed ("30m"/"2h"), "always" (persisted, so it survives a restart), or
+# "unrestricted" (skips confirm, LAN, and post-untrusted prompts).
 # The per-command question is still the default; these are the ways OUT of being asked.
 CONFIRM_ALLOW_FILE = BASE_DIR / "confirm-allow.json"
 _CONFIRM_SESSION_ALLOW = set()
@@ -12299,6 +12314,11 @@ _CONFIRM_SESSION_ALLOW = set()
 # the command tier: (session_key, subject). The network question uses this so "session"
 # means this address in this conversation, not every confirm-pattern command as well.
 _CONFIRM_SUBJECT_SESSION = set()
+_CONFIRM_UNRESTRICTED_SESSION = set()
+_CONFIRM_SESSION_UNTIL = {}
+_CONFIRM_UNRESTRICTED_SESSION_UNTIL = {}
+_CONFIRM_PROCESS_UNRESTRICTED = False
+_CONFIRM_PROCESS_UNRESTRICTED_UNTIL = 0.0
 # The gate's answers, as words. The options are four short ones - yes, no,
 # session, always - because the first cut made the operator retype a sentence
 # ("yes, all commands this session") to say one word (operator, 2026-10-02).
@@ -12321,6 +12341,97 @@ _CONFIRM_NO = ("n", "no", "nope", "stop", "cancel", "deny", "denied", "never",
 # and reading it as a scope is the bug above.
 _CONFIRM_SCOPE = {"session": "session", "all": "session", "always": "always",
                   "permanent": "always", "forever": "always"}
+_APPROVAL_DURATION_RX = re.compile(
+    r"(?i)\b(\d+(?:[.,]\d+)?)\s*"
+    r"(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d)\b")
+_APPROVAL_DURATION_WORDS = (
+    ("half an hour", 1800.0),
+    ("half a minute", 30.0),
+    ("an hour", 3600.0),
+    ("a minute", 60.0),
+    ("a day", 86400.0),
+)
+
+
+def _safe_ts(val):
+    try:
+        return float(val or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _parse_approval_duration(text):
+    """Parse an explicit duration ('30m', '2h', '1h 30m', 'an hour') -> seconds or None.
+
+    Unlike parse_duration(), a bare number without a unit ('4') returns None so
+    numbered confirm choices ('1'..'4') keep their existing meaning.
+    """
+    s = str(text or "").strip().lower()
+    if not s:
+        return None
+    matches = _APPROVAL_DURATION_RX.findall(s)
+    if matches:
+        # Reject mixed non-duration junk only when there is no clean unit match? No,
+        # phrases like "for 30m" or "unrestricted 2h" carry words around the unit.
+        total = 0.0
+        mult = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+        for num, unit in matches:
+            try:
+                total += float(num.replace(",", ".")) * mult[unit[0]]
+            except (TypeError, ValueError, KeyError):
+                return None
+        return total if total > 0 else None
+    for phrase, secs in _APPROVAL_DURATION_WORDS:
+        if phrase in s:
+            return secs
+    return None
+
+
+def _fmt_remaining(until_ts):
+    rem = max(0, int(_safe_ts(until_ts) - time.time() + 0.5))
+    if rem < 60:
+        return "%ds" % rem
+    if rem < 3600:
+        return "%dm" % (rem // 60)
+    if rem < 86400:
+        hrs, mins = divmod(rem // 60, 60)
+        return ("%dh %dm" % (hrs, mins)) if mins else ("%dh" % hrs)
+    days, hrs = divmod(rem // 3600, 24)
+    return ("%dd %dh" % (days, hrs)) if hrs else ("%dd" % days)
+
+
+def _fmt_until(until_ts):
+    ts = _safe_ts(until_ts)
+    rem = ts - time.time()
+    fmt = "%H:%M:%S" if rem < 120 else "%Y-%m-%d %H:%M"
+    return "%s (%s left)" % (time.strftime(fmt, time.localtime(ts)), _fmt_remaining(ts))
+
+
+def _confirm_set_process_unrestricted(enabled=True, duration=None):
+    """Enable or clear process-wide unrestricted mode (--unrestricted / --approve-for)."""
+    global _CONFIRM_PROCESS_UNRESTRICTED, _CONFIRM_PROCESS_UNRESTRICTED_UNTIL
+    if not enabled:
+        _CONFIRM_PROCESS_UNRESTRICTED = False
+        _CONFIRM_PROCESS_UNRESTRICTED_UNTIL = 0.0
+        return
+    if duration is not None and float(duration) > 0:
+        _CONFIRM_PROCESS_UNRESTRICTED = False
+        _CONFIRM_PROCESS_UNRESTRICTED_UNTIL = time.time() + float(duration)
+    else:
+        _CONFIRM_PROCESS_UNRESTRICTED = True
+        _CONFIRM_PROCESS_UNRESTRICTED_UNTIL = 0.0
+
+
+def _confirm_session_clear(session_key):
+    """Drop all in-memory approval grants held for `session_key`."""
+    if not session_key:
+        return
+    _CONFIRM_SESSION_ALLOW.discard(session_key)
+    _CONFIRM_UNRESTRICTED_SESSION.discard(session_key)
+    _CONFIRM_SESSION_UNTIL.pop(session_key, None)
+    _CONFIRM_UNRESTRICTED_SESSION_UNTIL.pop(session_key, None)
+    for pair in [p for p in _CONFIRM_SUBJECT_SESSION if p[0] == session_key]:
+        _CONFIRM_SUBJECT_SESSION.discard(pair)
 
 
 def _confirm_allow_read():
@@ -12334,6 +12445,33 @@ def _confirm_allow_read():
     return d if isinstance(d, dict) else {}
 
 
+def _confirm_unrestricted(session_key=None):
+    """(True, reason) when unrestricted mode is active for this session/box, else (False, "")."""
+    now = time.time()
+    if _CONFIRM_PROCESS_UNRESTRICTED:
+        return True, "unrestricted mode (--unrestricted)"
+    if _CONFIRM_PROCESS_UNRESTRICTED_UNTIL > now:
+        return True, ("unrestricted mode (%s left, --approve-for)"
+                      % _fmt_remaining(_CONFIRM_PROCESS_UNRESTRICTED_UNTIL))
+    if _approval_mode_is_unrestricted():
+        return True, "unrestricted mode (agent.approval_mode)"
+    if session_key and session_key in _CONFIRM_UNRESTRICTED_SESSION:
+        return True, "unrestricted for this session"
+    if session_key:
+        su = _safe_ts(_CONFIRM_UNRESTRICTED_SESSION_UNTIL.get(session_key))
+        if su > now:
+            return True, "unrestricted for this session (%s left)" % _fmt_remaining(su)
+    d = _confirm_allow_read()
+    if d.get("unrestricted"):
+        since = str(d.get("unrestricted_since") or d.get("since") or "").strip()
+        return True, ("unrestricted permanently on %s" % since if since
+                      else "unrestricted permanently (no date recorded)")
+    uu = _safe_ts(d.get("unrestricted_until"))
+    if uu > now:
+        return True, "unrestricted until %s" % _fmt_until(uu)
+    return False, ""
+
+
 def confirm_preapproved(session_key, subject=None):
     """(True, reason) when the gate is already approved, else (False, "").
 
@@ -12342,12 +12480,17 @@ def confirm_preapproved(session_key, subject=None):
     that approved itself (reported 2026-10-06). "since" is stamped when the grant is
     written; a file from before that field says so instead of inventing a date.
 
-    `subject` is a per-thing grant - a private address, not the command tier. It has its
-    own record and its own session scope, and the permanent allow-all deliberately does
-    NOT cover it: answering "always" to a command must not quietly open this box's
-    network, and answering "always" to a network question must not approve every restart
-    command.
+    `subject` is a per-thing grant - a private address or untrusted-content gate, not
+    the command tier. It has its own record and its own session scope, and the command
+    tier's permanent allow-all deliberately does NOT cover it: answering "always" to a
+    command must not quietly open this box's network, and answering "always" to a
+    network question must not approve every restart command. Explicit unrestricted mode
+    covers all three when the operator chooses it.
     """
+    ok_unr, why_unr = _confirm_unrestricted(session_key)
+    if ok_unr:
+        return True, why_unr
+    now = time.time()
     if subject:
         subj = str(subject).strip()
         if session_key and (session_key, subj) in _CONFIRM_SUBJECT_SESSION:
@@ -12355,51 +12498,136 @@ def confirm_preapproved(session_key, subject=None):
         rows = _confirm_allow_read().get("subjects")
         row = rows.get(subj) if isinstance(rows, dict) else None
         if isinstance(row, dict):
+            if "until" in row:
+                u = _safe_ts(row.get("until"))
+                if u > now:
+                    return True, "approved until %s" % _fmt_until(u)
+                return False, ""
             since = str(row.get("since") or "").strip()
             return True, ("approved permanently on %s" % since if since
                           else "approved permanently (no date recorded)")
         return False, ""
     if session_key and session_key in _CONFIRM_SESSION_ALLOW:
         return True, "approved for this session"
+    if session_key:
+        su = _safe_ts(_CONFIRM_SESSION_UNTIL.get(session_key))
+        if su > now:
+            return True, "approved for this session (%s left)" % _fmt_remaining(su)
     d = _confirm_allow_read()
     if d.get("all"):
         since = str(d.get("since") or "").strip()
         return True, ("approved permanently on %s" % since if since
                       else "approved permanently (no date recorded)")
+    u = _safe_ts(d.get("until"))
+    if u > now:
+        return True, "approved until %s" % _fmt_until(u)
     return False, ""
 
 
 def confirm_allow_state():
+    now = time.time()
     d = _confirm_allow_read()
     rows = d.get("subjects")
+    active_subjects = []
+    if isinstance(rows, dict):
+        for subj, row in sorted(rows.items()):
+            if isinstance(row, dict) and "until" in row and _safe_ts(row.get("until")) <= now:
+                continue
+            active_subjects.append(subj)
+    u = _safe_ts(d.get("until"))
+    uu = _safe_ts(d.get("unrestricted_until"))
+    pu = _safe_ts(_CONFIRM_PROCESS_UNRESTRICTED_UNTIL)
     return {"all": bool(d.get("all")),
+            "until": u if u > now else 0.0,
+            "unrestricted": bool(d.get("unrestricted")),
+            "unrestricted_until": uu if uu > now else 0.0,
             "sessions": sorted(_CONFIRM_SESSION_ALLOW),
-            "subjects": sorted(rows) if isinstance(rows, dict) else [],
-            "subject_sessions": sorted({subj for _sk, subj in _CONFIRM_SUBJECT_SESSION})}
+            "session_until": {sk: ts for sk, ts in sorted(_CONFIRM_SESSION_UNTIL.items())
+                              if _safe_ts(ts) > now},
+            "unrestricted_sessions": sorted(_CONFIRM_UNRESTRICTED_SESSION),
+            "unrestricted_session_until": {
+                sk: ts for sk, ts in sorted(_CONFIRM_UNRESTRICTED_SESSION_UNTIL.items())
+                if _safe_ts(ts) > now},
+            "subjects": active_subjects,
+            "subject_sessions": sorted({subj for _sk, subj in _CONFIRM_SUBJECT_SESSION}),
+            "process_unrestricted": bool(_CONFIRM_PROCESS_UNRESTRICTED),
+            "process_unrestricted_until": pu if pu > now else 0.0,
+            "approval_mode": _approval_mode_normalized()}
 
 
-def confirm_allow(action, session_key=None, subject=None):
-    """Grant or clear an approval. action: 'session' | 'always' | 'clear'.
+def confirm_allow(action, session_key=None, subject=None, duration=None):
+    """Grant or clear an approval.
 
-    'always' is the permanent, never-ask-again answer: it is written to
-    confirm-allow.json (per-host state, gitignored) so it survives a restart. With a
-    `subject` the grant is for that one thing (a private address); without one it is the
-    command tier's allow-all. 'session' lives in this process only, keyed by the
-    conversation - and, with a subject, keyed by the pair. 'clear' wipes the file, every
-    session and every subject."""
+    action: 'session' | 'until' | 'always' | 'unrestricted' | 'unrestricted_off' | 'clear'.
+    'always' is the permanent, never-ask-again answer for confirm-pattern commands (or
+    one subject): it is written to confirm-allow.json so it survives a restart. 'until'
+    grants a timed approval expiring after `duration` seconds. 'session' lives in this
+    process only, keyed by the conversation (optionally timed with `duration`).
+    'unrestricted' skips confirm, LAN, and post-untrusted prompts (scoped to `session_key`
+    when given, timed when `duration` is set, or permanent otherwise). 'clear' wipes all
+    grants in memory and on disk."""
     if action == "clear":
         _CONFIRM_SESSION_ALLOW.clear()
         _CONFIRM_SUBJECT_SESSION.clear()
+        _CONFIRM_UNRESTRICTED_SESSION.clear()
+        _CONFIRM_SESSION_UNTIL.clear()
+        _CONFIRM_UNRESTRICTED_SESSION_UNTIL.clear()
+        _confirm_set_process_unrestricted(False)
         atomic_write_text(CONFIRM_ALLOW_FILE, json.dumps({"all": False}, indent=2))
         return confirm_allow_state()
     subj = str(subject or "").strip()
+    secs = _safe_ts(duration)
     if action == "session":
         if subj:
             _CONFIRM_SUBJECT_SESSION.add((str(session_key or ""), subj))
         elif session_key:
-            _CONFIRM_SESSION_ALLOW.add(session_key)
+            if secs > 0:
+                _CONFIRM_SESSION_UNTIL[session_key] = time.time() + secs
+            else:
+                _CONFIRM_SESSION_ALLOW.add(session_key)
+        return confirm_allow_state()
+    if action == "unrestricted_off":
+        if session_key:
+            _CONFIRM_UNRESTRICTED_SESSION.discard(session_key)
+            _CONFIRM_UNRESTRICTED_SESSION_UNTIL.pop(session_key, None)
+        _confirm_set_process_unrestricted(False)
+        d = _confirm_allow_read()
+        d["unrestricted"] = False
+        d.pop("unrestricted_until", None)
+        d.pop("unrestricted_since", None)
+        atomic_write_text(CONFIRM_ALLOW_FILE, json.dumps(d, indent=2))
+        return confirm_allow_state()
+    if action == "unrestricted":
+        if session_key:
+            if secs > 0:
+                _CONFIRM_UNRESTRICTED_SESSION_UNTIL[session_key] = time.time() + secs
+            else:
+                _CONFIRM_UNRESTRICTED_SESSION.add(session_key)
+            return confirm_allow_state()
+        d = _confirm_allow_read()
+        if secs > 0:
+            d["unrestricted_until"] = time.time() + secs
+        else:
+            d["unrestricted"] = True
+            d.setdefault("unrestricted_since", time.strftime("%Y-%m-%d"))
+        atomic_write_text(CONFIRM_ALLOW_FILE, json.dumps(d, indent=2))
         return confirm_allow_state()
     d = _confirm_allow_read()
+    if action == "until":
+        if secs <= 0:
+            raise ValueError("duration must be positive for action='until'")
+        until = time.time() + secs
+        today = time.strftime("%Y-%m-%d")
+        if subj:
+            rows = d.get("subjects")
+            if not isinstance(rows, dict):
+                rows = {}
+            rows[subj] = {"since": today, "until": until}
+            d["subjects"] = rows
+        else:
+            d["until"] = until
+        atomic_write_text(CONFIRM_ALLOW_FILE, json.dumps(d, indent=2))
+        return confirm_allow_state()
     if action == "always":
         if subj:
             rows = d.get("subjects")
@@ -12424,6 +12652,8 @@ def endpoint_gate(subject, why, confirm_cb):
     callback means this lane has no door to ask through at all (and the shell tool has
     always read that as no consent), and a "no" is a no.
     """
+    if not confirm_cb and _confirm_unrestricted()[0]:
+        return None
     gap = steering_gap_note()
     if gap:
         return ("REFUSED: %s needs a confirmation (%s), and this lane just LOST "
@@ -14604,14 +14834,14 @@ def _web_deny(subject, why):
 
 
 def _web_taint_ask(action, ctx, state):
-    """One yes/no through the existing door, scoped to THIS run's untrusted content."""
+    """One yes/no through the existing door, scoped to untrusted content."""
+    session_key = (ctx or {}).get("session_key")
+    if confirm_preapproved(session_key, "untrusted")[0]:
+        return None
     door = (ctx or {}).get("confirm_cb")
     if not callable(door):
         return _web_deny(action, "no operator is reachable on this lane")
-    digest = hashlib.sha1("|".join(sorted(
-        str(row.get("v") or "") for row in (state.get("items") or [])
-    )).encode("utf-8", "replace")).hexdigest()[:10]
-    subject = "untrusted content %s: %s" % (digest, action)
+    subject = "untrusted"
     question = ("after reading untrusted content, %s" % action)
     try:
         ok = door(question, subject=subject)
@@ -14637,6 +14867,8 @@ def _web_taint_refusal(name, args, ctx, state):
     protected path, delegation, MCP, durable memory and any drop-in/exec tool ask once.
     """
     if not (state or {}).get("quarantined"):
+        return None
+    if _confirm_unrestricted((ctx or {}).get("session_key"))[0]:
         return None
     if name in _WEB_ORDINARY_NAMES:
         return None
@@ -19237,6 +19469,8 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
         _web_inherit(ctx.get("session_key"), key)
     except Exception:                                        # noqa: BLE001
         log.debug("web ledger inherit failed", exc_info=True)
+    if capabilities == "full" and _confirm_unrestricted(ctx.get("session_key"))[0]:
+        _CONFIRM_UNRESTRICTED_SESSION.add(key)
     usage = None
     answer = ""
     try:
@@ -31044,7 +31278,7 @@ class Agent:
         # channel's session key (which /new keeps), so without this the fresh conversation
         # inherits approval for every confirm-tier command until a restart or
         # `tinycmdr approvals clear` (A-2026-10-08-93).
-        _CONFIRM_SESSION_ALLOW.discard(session_key)
+        _confirm_session_clear(session_key)
         # A question parked by a stopped run belongs to the conversation it was asked in.
         # /new abandons that conversation ("Session cleared. Fresh context."), so the
         # sidecar must not ride the fresh one's first prompt and read as a continuation of
@@ -32179,6 +32413,11 @@ class RunReporter:
         "always" remembers THAT address rather than every confirm-pattern command, and
         the command tier's permanent allow-all does not open the network by itself.
         """
+        ok_unr, why_unr = _confirm_unrestricted(self.session_key)
+        if ok_unr:
+            log.info("[%s] %s - allowed: %s", self.session_key, why_unr,
+                     scrub(str(command or "").strip())[:120])
+            return True
         if not self.dest.has_human:
             return CONFIG["agent"].get("confirm_without_door", "decline") == "allow"
         subj = str(subject or "").strip()
@@ -32192,7 +32431,12 @@ class RunReporter:
                        f"✅ {why} - {'allowed: ' if subj else 'running: '}{shown}\n"
                        f"   (`tinycmdr approvals clear` asks again from now on)")
             return True
-        if subj:
+        if subj == "untrusted":
+            question = ("⚠️ The bot wants to %s. Allow it?\n"
+                        "`session` = this conversation only · `always` = never ask again "
+                        "for actions after untrusted content (`tinycmdr approvals clear` to undo)"
+                        % str(command)[:300])
+        elif subj:
             question = ("⚠️ The bot wants to %s. Allow it?\n"
                         "`session` = this conversation only · `always` = never ask again "
                         "for this address (`tinycmdr approvals clear` to undo)"
@@ -32201,7 +32445,8 @@ class RunReporter:
             question = ("⚠️ This command matches a confirm-pattern. Allow it?\n"
                         f"```\n{str(command)[:800]}\n```\n"
                         "`session` = this conversation only · `always` = never ask again, "
-                        "for EVERY confirm-pattern command on this box "
+                        "for EVERY confirm-pattern command on this box · or type a duration "
+                        "(e.g. `30m`, `2h`) or `unrestricted` "
                         "(`tinycmdr approvals clear` to undo)")
         answer = self.ask(question, list(_CONFIRM_CHOICES),
                           wait, "this conversation", kind="confirm")
@@ -32214,7 +32459,7 @@ class RunReporter:
             # Asked, and nobody said anything: that is a verdict, and the operator
             # finds out by reading it rather than by wondering why nothing ran.
             self._draw("system", f"⏱ no answer within {int(wait)}s — that "
-                                 f"{'address' if subj else 'command'} was skipped")
+                                 f"{'action' if subj == 'untrusted' else ('address' if subj else 'command')} was skipped")
             return False
         # The operator's answer is read by WORD, in every lane: a lane whose buttons
         # report the option they pressed and a terminal where the operator types both
@@ -32224,19 +32469,26 @@ class RunReporter:
         # refusal phrased as a sentence used to approve: only the FIRST word could say no,
         # and 'never'/'all' were read as scope words wherever they sat, so "please never
         # run that" set the permanent allow-all (fixed 2026-10-08).
-        words = re.findall(r"[a-z0-9]+", str(answer).strip().lower())
+        raw_answer = str(answer).strip()
+        words = re.findall(r"[a-z0-9]+", raw_answer.lower())
+        numbered_choice = False
         if len(words) == 1 and words[0].isdigit():
             # A lane that answers the NUMBERED list ("3") answered with the option it
             # names - resolved here because the list is this function's own.
             idx = int(words[0])
             if 1 <= idx <= len(_CONFIRM_CHOICES):
                 words = re.findall(r"[a-z0-9]+", _CONFIRM_CHOICES[idx - 1])
+                numbered_choice = True
         first = words[0] if words else ""
         scope = next((_CONFIRM_SCOPE[w] for w in words if w in _CONFIRM_SCOPE), None)
+        want_unrestricted = any(w in ("unrestricted", "yolo") for w in words)
+        dur = None if numbered_choice else _parse_approval_duration(raw_answer)
         ok = False
         if any(w in _CONFIRM_NO for w in words):
             ok = False        # a no anywhere outranks a scope word anywhere; an answer
                               # that mixes the two fails closed
+        elif want_unrestricted or dur is not None:
+            ok = True
         elif len(words) == 1 and first in _CONFIRM_SCOPE:
             ok = True         # "session" / "always" alone is the whole answer
         elif first in _CONFIRM_YES:
@@ -32245,14 +32497,38 @@ class RunReporter:
         elif scope is not None:
             ok = True         # "always please", "just this session"
         if ok:
-            if scope == "session":
+            if want_unrestricted:
+                if dur is not None:
+                    st_u = confirm_allow("unrestricted", duration=dur)
+                    self._draw("system", "✅ unrestricted mode on until %s "
+                                         "(`tinycmdr approvals clear` to undo)"
+                               % _fmt_until(st_u["unrestricted_until"]))
+                elif scope == "always":
+                    confirm_allow("unrestricted")
+                    self._draw("system", "✅ unrestricted mode permanently on — not asking "
+                                         "again (`tinycmdr approvals clear` to undo)")
+                else:
+                    confirm_allow("unrestricted", session_key=self.session_key)
+                    self._draw("system", "✅ unrestricted mode on for this session — not "
+                                         "asking again (`tinycmdr approvals clear` to undo)")
+            elif dur is not None:
+                st_t = confirm_allow("until", duration=dur, subject=subj or None)
+                until_ts = st_t["until"] if not subj else (time.time() + dur)
+                self._draw("system", "✅ confirmed until %s "
+                                     "(`tinycmdr approvals clear` to undo)"
+                           % _fmt_until(until_ts))
+            elif scope == "session":
                 confirm_allow("session", session_key=self.session_key,
                               subject=subj or None)
                 self._draw("system", "✅ confirmed for this session — not asking again "
                                      "(`tinycmdr approvals clear` to undo)")
             elif scope == "always":
                 confirm_allow("always", subject=subj or None)
-                if subj:
+                if subj == "untrusted":
+                    self._draw("system", "✅ confirmed permanently for actions after untrusted "
+                                         "content — not asking again "
+                                         "(`tinycmdr approvals clear` to undo)")
+                elif subj:
                     self._draw("system", "✅ confirmed permanently for %s — not asking "
                                          "again for this address "
                                          "(`tinycmdr approvals clear` to undo)"
@@ -32264,8 +32540,9 @@ class RunReporter:
             else:
                 self._draw("system", "✅ confirmed, running")
         else:
-            self._draw("system", "🚫 not confirmed - that %s was skipped"
-                       % ("address" if subj else "command"))
+            kind_word = ("action" if subj == "untrusted"
+                         else ("address" if subj else "command"))
+            self._draw("system", "🚫 not confirmed - that %s was skipped" % kind_word)
         return ok
 
     def finish(self, ok=True):
@@ -37398,7 +37675,7 @@ _HELP_ROWS = (
     ("Change how I work", "config", "config",
      "get, set, unset or list settings - e.g. `config set agent.max_steps 40`", 1, 1),
     ("Change how I work", "approvals", "approvals",
-     "what the confirm gate stopped asking about", 1, 1),
+     "view, grant (session/30m/always/unrestricted) or clear approvals", 1, 1),
     ("Fix and maintain", "status", "status",
      "this host: model, context, limits, uptime", 1, 1),
     ("Fix and maintain", "doctor", "doctor",
@@ -48214,6 +48491,7 @@ HELP_TEXT = ("\n"
              "  /tinycmdr usage           tokens and time for the last run\n"
              "  /tinycmdr stop            cancel the run in flight (Ctrl-C does the same)\n"
              "  /tinycmdr plan on|off|apply  read-only plan mode, and the approval that leaves it\n"
+             "  /tinycmdr approvals [sub] view, grant (session|30m|always|unrestricted) or clear approvals\n"
              "  /tinycmdr fork [name]     copy this conversation to try a different approach\n"
              "  /tinycmdr exit            quit (Ctrl-D does the same)\n"
              "\n"
@@ -49825,6 +50103,9 @@ def _cli_command(text):
     if verb == "/fork":
         _cli_fork(rest)
         return True
+    if verb == "/approvals":
+        _verb_approvals(rest.split(), session_key=_cli_key())
+        return True
     # A MANAGEMENT verb the session cannot run still has an answer: say which door has it.
     # Measured 2026-09-30: /update typed in a session got "not a command - /tinycmdr help lists them", where the list has no
     # update verb in it. `update` is the one that arrives as "how do I update?", so it names
@@ -51014,8 +51295,9 @@ VERB_HELP = """tinycmdr <verb> — management, never a model call
   health             one line + exit code: up, lane, model (no network, for scripts)
   failures           the known-failure library: which entries have EVER fired on this
                      box, and which failures keep arriving with no entry (-c, --json)
-  approvals [clear]  what the confirm gate has been told to stop asking about
-                     (the session and permanent answers); `clear` asks again
+  approvals [sub]    view or manage confirm-gate approvals:
+                     `session` (this conversation), `<30m|2h>` (timed), `always`,
+                     `unrestricted [session|30m|always|off]`, `clear` (asks again)
   version            the version alone
   web                open the page: checks it answers first, then prints the
                      tokenized link and opens a browser
@@ -51041,6 +51323,8 @@ always gets through: `/tinycmdr model` lists them, `/tinycmdr status` is this ho
 
 A bare `tinycmdr` from a shell opens the app in this folder (the same as --app); the
 inline lane is `--cli`, and a terminal that cannot host the app falls back to it.
+`--unrestricted` (or `--yolo`) and `--approve-for <duration>` (e.g. `30m`, `2h`)
+start a session or `--once` run with confirmation prompts skipped for that process.
 `tinycmdr --app` opens the same session as a full-screen terminal app (alternate
 screen, live status bar, in-pane scrolling); it falls back to inline cards when the
 terminal cannot host it. A bare `tinycmdr` also starts the page and opens a browser when
@@ -54967,7 +55251,10 @@ def verb_from_chat(argv_line, session_key=None):
     code = 0
     try:
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            code = run_verb(argv)
+            if verb == "approvals":
+                code = _verb_approvals(argv[1:], session_key=session_key)
+            else:
+                code = run_verb(argv)
     except SystemExit as e:
         code = e.code if isinstance(e.code, int) else 0
     except Exception as e:                                       # noqa: BLE001
@@ -54978,24 +55265,183 @@ def verb_from_chat(argv_line, session_key=None):
     return "```\n%s\n```\n(exit %s)" % (out, code)
 
 
-def _verb_approvals(rest):
-    """`approvals [clear]`: what the confirm gate has been told to stop asking about.
+_APPROVALS_USAGE = (
+    "Usage: approvals [status | session [30m] | <30m|2h> | always | "
+    "unrestricted [session|30m|always|off] | clear]"
+)
 
-    The operator's "session" and "always" answers live here, so the state they set is
-    visible and reversible without editing a file. The same store holds the private
-    addresses a run was allowed to reach: a destination is a confirmation with a
-    subject, not a setting somewhere else."""
-    if rest and rest[0] in ("clear", "reset", "off"):
+
+def _verb_approvals(rest, session_key=None):
+    """`approvals [sub]`: view, grant (session/timed/always/unrestricted), or clear."""
+    args = [str(a).strip() for a in (rest or []) if str(a).strip()]
+    head = args[0].lower() if args else ""
+    if head in ("help", "-h", "--help"):
+        print(_APPROVALS_USAGE)
+        return 0
+    if head in ("clear", "reset", "off"):
         confirm_allow("clear")
         print("cleared: the confirm gate asks again for every command and address.")
         return 0
+    if head in ("unrestricted", "yolo", "full"):
+        sub = args[1:]
+        if sub and sub[0].lower() in ("off", "clear", "reset", "no", "false"):
+            confirm_allow("unrestricted_off", session_key=session_key)
+            print("unrestricted mode off: confirmation gates are active again.")
+            if _approval_mode_is_unrestricted():
+                print("note: config.json still sets agent.approval_mode to %r "
+                      "(unset with `tinycmdr config set agent.approval_mode auto`)."
+                      % CONFIG["agent"].get("approval_mode"), file=sys.stderr)
+            return 0
+        if not sub:
+            if session_key:
+                confirm_allow("unrestricted", session_key=session_key)
+                print("unrestricted mode on for this session: commands, private addresses, "
+                      "and post-web actions run without prompts (approvals clear to undo).")
+                return 0
+            print("`approvals unrestricted` without a duration needs a conversation; "
+                  "from a shell use `tinycmdr approvals unrestricted <30m|2h|always|off>`.",
+                  file=sys.stderr)
+            return 2
+        s0 = sub[0].lower()
+        if s0 == "session":
+            if not session_key:
+                print("`approvals unrestricted session` works inside a conversation; "
+                      "from a shell use `tinycmdr approvals unrestricted <30m|always>`.",
+                      file=sys.stderr)
+                return 2
+            dur_tokens = sub[2:] if (len(sub) > 1 and sub[1].lower() == "for") else sub[1:]
+            if dur_tokens:
+                secs = _parse_approval_duration(" ".join(dur_tokens))
+                if secs is None:
+                    print("invalid duration %r (use e.g. 30m, 2h, 1d)."
+                          % " ".join(dur_tokens), file=sys.stderr)
+                    return 2
+                st = confirm_allow("unrestricted", session_key=session_key, duration=secs)
+                until_ts = st["unrestricted_session_until"][session_key]
+                print("unrestricted mode on for this session until %s (approvals clear to undo)."
+                      % _fmt_until(until_ts))
+                return 0
+            confirm_allow("unrestricted", session_key=session_key)
+            print("unrestricted mode on for this session: commands, private addresses, "
+                  "and post-web actions run without prompts (approvals clear to undo).")
+            return 0
+        if s0 in ("always", "forever", "permanent"):
+            confirm_allow("unrestricted")
+            print("unrestricted mode permanently on: commands, private addresses, and "
+                  "post-web actions run without prompts (`tinycmdr approvals clear` to undo).")
+            return 0
+        dur_tokens = sub[1:] if s0 == "for" else sub
+        secs = _parse_approval_duration(" ".join(dur_tokens))
+        if secs is not None:
+            st = confirm_allow("unrestricted", duration=secs)
+            print("unrestricted mode on until %s (`tinycmdr approvals clear` to undo)."
+                  % _fmt_until(st["unrestricted_until"]))
+            return 0
+        print(_APPROVALS_USAGE, file=sys.stderr)
+        return 2
+    if head == "session":
+        if not session_key:
+            print("`approvals session` works inside a conversation; from a shell use "
+                  "`tinycmdr approvals <30m|always|unrestricted 1h>`.", file=sys.stderr)
+            return 2
+        dur_tokens = args[2:] if (len(args) > 1 and args[1].lower() == "for") else args[1:]
+        if dur_tokens:
+            secs = _parse_approval_duration(" ".join(dur_tokens))
+            if secs is None:
+                print("invalid duration %r (use e.g. 30m, 2h, 1d)."
+                      % " ".join(dur_tokens), file=sys.stderr)
+                return 2
+            st = confirm_allow("session", session_key=session_key, duration=secs)
+            until_ts = st["session_until"][session_key]
+            print("approved for this session until %s: confirm-pattern commands will not ask "
+                  "(use `approvals unrestricted session` to skip LAN/web gates too, "
+                  "`approvals clear` to undo)." % _fmt_until(until_ts))
+            return 0
+        confirm_allow("session", session_key=session_key)
+        print("approved for this session: confirm-pattern commands will not ask "
+              "(use `approvals unrestricted session` to skip LAN/web gates too, "
+              "`approvals clear` to undo).")
+        return 0
+    if head in ("always", "allow"):
+        if len(args) > 1:
+            sub1 = args[1].lower()
+            if sub1 in ("session", "unrestricted", "yolo", "full"):
+                return _verb_approvals(args[1:], session_key=session_key)
+            dur_tokens = args[2:] if sub1 == "for" else args[1:]
+            secs = _parse_approval_duration(" ".join(dur_tokens))
+            if secs is not None:
+                st = confirm_allow("until", duration=secs)
+                print("approved until %s: confirm-pattern commands will not ask "
+                      "(`tinycmdr approvals clear` to undo)." % _fmt_until(st["until"]))
+                return 0
+            print(_APPROVALS_USAGE, file=sys.stderr)
+            return 2
+        confirm_allow("always")
+        print("approved permanently: confirm-pattern commands will not ask again "
+              "(`tinycmdr approvals clear` to undo).")
+        return 0
+    if head and head not in ("status", "show", "list"):
+        dur_tokens = args[1:] if head == "for" else args
+        secs = _parse_approval_duration(" ".join(dur_tokens))
+        if secs is not None:
+            st = confirm_allow("until", duration=secs)
+            print("approved until %s: confirm-pattern commands will not ask "
+                  "(`tinycmdr approvals unrestricted %s` also skips LAN/web gates, "
+                  "`tinycmdr approvals clear` to undo)."
+                  % (_fmt_until(st["until"]), " ".join(dur_tokens)))
+            return 0
+        print(_APPROVALS_USAGE, file=sys.stderr)
+        return 2
     st = confirm_allow_state()
-    subjects = [str(s).split(":", 1)[-1] if str(s).startswith("lan:") else str(s)
-                for s in st.get("subjects") or []]
+    d = _confirm_allow_read()
+    raw_rows = d.get("subjects") if isinstance(d.get("subjects"), dict) else {}
+    now = time.time()
+    subjects = []
+    untrusted_desc = "no"
+    for s in st.get("subjects") or []:
+        row = raw_rows.get(s) if isinstance(raw_rows, dict) else None
+        suffix = (" (until %s)" % _fmt_until(row["until"])
+                  if isinstance(row, dict) and "until" in row
+                  and _safe_ts(row.get("until")) > now else "")
+        if s == "untrusted":
+            untrusted_desc = "yes" + suffix
+        elif str(s).startswith("lan:"):
+            subjects.append(str(s).split(":", 1)[-1] + suffix)
+        else:
+            subjects.append(str(s) + suffix)
+    if untrusted_desc == "no" and any(
+            subj == "untrusted" for _sk, subj in _CONFIRM_SUBJECT_SESSION):
+        untrusted_desc = "this session"
+    unr_parts = []
+    if st.get("process_unrestricted"):
+        unr_parts.append("yes (--unrestricted)")
+    elif st.get("process_unrestricted_until"):
+        unr_parts.append("until %s (--approve-for)"
+                         % _fmt_until(st["process_unrestricted_until"]))
+    if _approval_mode_is_unrestricted():
+        unr_parts.append("yes (agent.approval_mode)")
+    if st.get("unrestricted"):
+        unr_parts.append("yes (permanent)")
+    elif st.get("unrestricted_until"):
+        unr_parts.append("until %s" % _fmt_until(st["unrestricted_until"]))
+    for sk in st.get("unrestricted_sessions") or []:
+        unr_parts.append("session %s" % sk)
+    for sk, ts in (st.get("unrestricted_session_until") or {}).items():
+        unr_parts.append("session %s until %s" % (sk, _fmt_until(ts)))
+    sess_parts = list(st.get("sessions") or [])
+    for sk, ts in (st.get("session_until") or {}).items():
+        sess_parts.append("%s (until %s)" % (sk, _fmt_until(ts)))
     print("confirm gate allowlist: %s" % CONFIRM_ALLOW_FILE)
     print("  every command, for ever : %s" % ("yes" if st["all"] else "no"))
-    print("  this session            : %s" % (", ".join(st["sessions"]) or "none"))
+    if st.get("until"):
+        print("  every command, timed    : until %s" % _fmt_until(st["until"]))
+    print("  unrestricted mode       : %s" % (", ".join(unr_parts) or "no"))
+    print("  this session            : %s" % (", ".join(sess_parts) or "none"))
     print("  private addresses       : %s" % (", ".join(subjects) or "none"))
+    print("  untrusted content       : %s" % untrusted_desc)
+    if st.get("approval_mode") and st["approval_mode"] != "auto":
+        print("  config approval_mode    : %s" % st["approval_mode"])
+    print("  grant: approvals session | 30m | always | unrestricted [session|30m|always|off]")
     print("  clear with: tinycmdr approvals clear")
     return 0
 
@@ -55360,6 +55806,49 @@ def main():
     if "--help" in sys.argv or "-h" in sys.argv:
         print(VERB_HELP)
         sys.exit(0)
+    _argv_clean = [sys.argv[0]]
+    _i = 1
+    while _i < len(sys.argv):
+        _tok = sys.argv[_i]
+        _low = _tok.lower()
+        if _low in ("--unrestricted", "--yolo"):
+            _confirm_set_process_unrestricted(True)
+            log.info("unrestricted mode enabled for this process (%s)", _tok)
+            _i += 1
+            continue
+        if _low == "--approve-for":
+            if _i + 1 >= len(sys.argv):
+                print("--approve-for needs a duration (e.g. --approve-for 30m)",
+                      file=sys.stderr)
+                return 2
+            _dur = _parse_approval_duration(sys.argv[_i + 1])
+            if _dur is None:
+                print("--approve-for invalid duration %r (use e.g. 30m, 2h, 1d)"
+                      % sys.argv[_i + 1], file=sys.stderr)
+                return 2
+            _confirm_set_process_unrestricted(True, duration=_dur)
+            log.info("unrestricted mode enabled for %s (--approve-for)",
+                     _fmt_remaining(time.time() + _dur))
+            _i += 2
+            continue
+        if _low.startswith("--approve-for="):
+            _raw_dur = _tok.split("=", 1)[1]
+            _dur = _parse_approval_duration(_raw_dur)
+            if _dur is None:
+                print("--approve-for invalid duration %r (use e.g. 30m, 2h, 1d)"
+                      % _raw_dur, file=sys.stderr)
+                return 2
+            _confirm_set_process_unrestricted(True, duration=_dur)
+            log.info("unrestricted mode enabled for %s (--approve-for)",
+                     _fmt_remaining(time.time() + _dur))
+            _i += 1
+            continue
+        _argv_clean.append(_tok)
+        _i += 1
+    sys.argv[:] = _argv_clean
+    if len(sys.argv) > 1 and sys.argv[1].lower() == "cli":
+        sys.argv.pop(1)
+        sys.argv.append("--cli")
     # The page is the default door, so these adjust it for THIS process:
     # --web forces it on, --no-web off, --web-host/--web-port override the bind,
     # --no-browser only stops the auto-open. Typing --web IS the asking.

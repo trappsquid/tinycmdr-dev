@@ -1626,6 +1626,56 @@ def _body():
         check("approvals clear resets it",
               rc == 0 and fb.confirm_preapproved("x")[0] is False, (rc, err[:120]))
 
+        # ---- approvals: proactive session, timed, and unrestricted modes --------
+        fb.confirm_allow("clear")
+        try:
+            rc, out, err = call(fb, ["approvals", "30m"])
+            check("approvals 30m sets a timed command approval",
+                  rc == 0 and fb.confirm_preapproved("any")[0] is True, (rc, out, err))
+            rc, out, err = call(fb, ["approvals", "clear"])
+            check("approvals clear after 30m resets it", rc == 0, (rc, out, err))
+            rc, out, err = call(fb, ["approvals", "allow"])
+            check("approvals allow aliases approvals always",
+                  rc == 0 and fb.confirm_preapproved("any")[0] is True, (rc, out, err))
+            rc, out, err = call(fb, ["approvals", "unrestricted", "30m"])
+            check("approvals unrestricted 30m sets timed unrestricted mode",
+                  rc == 0 and fb.confirm_preapproved("any", "lan:10.0.0.1")[0] is True, (rc, out, err))
+            rc, out, err = call(fb, ["approvals", "unrestricted", "off"])
+            check("approvals unrestricted off turns unrestricted mode off",
+                  rc == 0 and fb.confirm_preapproved("any", "lan:10.0.0.1")[0] is False, (rc, out, err))
+            rc, out, err = call(fb, ["approvals", "unrestricted", "always"])
+            check("approvals unrestricted always persists unrestricted mode",
+                  rc == 0 and fb.confirm_preapproved("any", "untrusted")[0] is True, (rc, out, err))
+            rc, out, err = call(fb, ["approvals", "clear"])
+            check("approvals clear wipes unrestricted and timed grants",
+                  rc == 0 and fb.confirm_preapproved("any")[0] is False, (rc, out, err))
+            rc, out, err = call(fb, ["approvals", "unrestricted"])
+            check("bare approvals unrestricted from shell exits 2 with usage",
+                  rc == 2, (rc, out, err))
+            rc, out, err = call(fb, ["approvals", "notaduration"])
+            check("invalid approvals argument exits 2",
+                  rc == 2, (rc, out, err))
+
+            chat_out = fb.verb_from_chat("approvals session", session_key="chat-s1")
+            check("verb_from_chat approvals session grants only that session",
+                  "(exit 0)" in chat_out
+                  and fb.confirm_preapproved("chat-s1")[0] is True
+                  and fb.confirm_preapproved("chat-s2")[0] is False,
+                  chat_out)
+            chat_unr = fb.verb_from_chat("approvals unrestricted", session_key="chat-s1")
+            check("verb_from_chat approvals unrestricted enables session unrestricted",
+                  "(exit 0)" in chat_unr
+                  and fb.confirm_preapproved("chat-s1", "lan:192.168.1.1")[0] is True
+                  and fb.confirm_preapproved("chat-s2", "lan:192.168.1.1")[0] is False,
+                  chat_unr)
+            chat_off = fb.verb_from_chat("approvals unrestricted off", session_key="chat-s1")
+            check("verb_from_chat approvals unrestricted off revokes session unrestricted",
+                  "(exit 0)" in chat_off
+                  and fb.confirm_preapproved("chat-s1", "lan:192.168.1.1")[0] is False,
+                  chat_off)
+        finally:
+            fb.confirm_allow("clear")
+
         rc, out, err = call(fb, ["model", "remove", "cloud"])
         check("model remove drops the entry it names", rc == 0 and "removed" in out,
               (rc, err[:160]))

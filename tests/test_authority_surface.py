@@ -758,6 +758,20 @@ the mode, and "unknown = exec" so a new tool cannot be born auto-approved. The h
             check(fb.resolve_approval("read_file", {"path": "x"}, {}) is None,
                   "auto mode lets a read through")
 
+            # ---- unrestricted / yolo allows all tiers while keeping tool_policy deny
+            for _unr in ("unrestricted", "yolo"):
+                fb.CONFIG["agent"]["approval_mode"] = _unr
+                fb.CONFIG["agent"]["tool_policy"] = {}
+                check(fb.resolve_approval("shell", {"command": "echo hi"}, {}) is None,
+                      f"{_unr} mode allows exec without prompting")
+                check(fb.resolve_approval("edit_file", {"path": "x"}, {}) is None,
+                      f"{_unr} mode allows write without prompting")
+                fb.CONFIG["agent"]["tool_policy"] = {"shell": "deny"}
+                check((fb.resolve_approval("shell", {"command": "echo hi"}, {}) or "").startswith("REFUSED"),
+                      f"{_unr} mode still enforces tool_policy deny")
+            fb.CONFIG["agent"]["approval_mode"] = "auto"
+            fb.CONFIG["agent"]["tool_policy"] = {}
+
             # ---- deny by name beats every mode
             fb.CONFIG["agent"]["tool_policy"] = {"shell": "deny"}
             ref = fb.resolve_approval("shell", {"command": "echo hi"}, {})

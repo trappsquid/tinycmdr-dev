@@ -21,7 +21,7 @@ mid-run steering, truthful stop and restart semantics, and prose runbooks it rea
 
 <!-- measured:surface:start -->
 ```
-code                55,558 lines / 2.62 MB in ONE file, no package, no framework
+code                56,047 lines / 2.64 MB in ONE file, no package, no framework
 dependencies        3 required (requests, mmpy_bot, mattermostautodriver); 3 optional
                     (croniter for `schedule`; rich + prompt_toolkit for the console)
                     - 6 lines in requirements.txt, none of them a framework
@@ -38,7 +38,7 @@ custom tools        4 example tools ship in ./tools/ (native .py, register-style
 chat commands       21 CLI verbs, 13 chat verbs (section 3.1)
 prose skills        no runbook ships in the repo - ./skills/ is per-host and gitignored,
                     read on demand when a box has any
-tests               67 suites / 60,934 lines / 6,542 checks that need no model, plus a graded
+tests               67 suites / 61,128 lines / 6,579 checks that need no model, plus a graded
                     set of 22 tasks against a real endpoint (9 support scripts;
                     run_all.py is the gate)
 config              config.json, 6 blocks: llm 31, telegram 4, mattermost 6, web 5, search 3, agent 125
@@ -123,7 +123,8 @@ model            show, list or switch the model (`list` numbers them; a number s
                  (`add`/`remove`/`endpoint`/`failover`)
 reasoning        how hard it thinks, for this conversation
 config           get, set, unset or list settings - e.g. `config set agent.max_steps 40`
-approvals        what the confirm gate stopped asking about (`approvals clear` asks again)
+approvals        view, grant (`session`, timed like `30m`, `always`, or `unrestricted`), or
+                 clear confirm-gate approvals (`approvals clear` asks again)
 status           this host: model, context, limits, uptime
 doctor           what is configured and what is missing (exits 1 when it is)
 health           one line + exit code, no network (for scripts)
@@ -259,8 +260,10 @@ A private or local destination (including Tailscale/WireGuard/CGNAT overlay peer
 hostnames resolving to private IPs) is a confirmation, not a setting: public page reads are free
 (with per-hop DNS validation and IP pinning against DNS rebinding), and the first time a run needs
 a device on a private network it asks the same question every guarded command asks - yes, no, this
-session, or always - and "always" remembers that one address in the approval store. The model
-cannot approve itself, no key has to be found, and the refusal never prints one.
+session, or always (or a typed duration like `30m`, or `unrestricted`) - and "always" remembers
+that one address in the approval store. Operators can also pre-approve a session, a time window, or
+unrestricted mode with `approvals` (or `--unrestricted` / `--approve-for 30m` on the CLI). The
+model cannot approve itself, no key has to be found, and the refusal never prints one.
 
 What that is not: a sandbox. There is no container, no seccomp, no capability drop, no per-tool
 permission model. The agent runs as the login user on the host, with that user's rights. The blocklist
@@ -388,7 +391,9 @@ Execution safety
   no container or VM sandbox per session (OpenHands runs each session in its own Docker runtime)
   no security analyzer: an action is judged by patterns and a tier table, nothing reads intent
   a coarse authority layer, not a sandbox: agent.approval_mode asks before write- and exec-tier
-  tools ('auto', the default, asks nothing), agent.tool_policy denies or prompts for a whole
+  tools ('auto', the default, adds no tool-tier prompts; 'unrestricted' or 'yolo' skips
+  confirmation prompts while keeping blocked_patterns and tool_policy: deny), agent.tool_policy
+  denies or prompts for a whole
   tool by name, and the confirm/blocked/allow patterns match command and write text; a tool no
   table names is exec, so a stricter mode fails closed. It is per tool and per pattern, never
   per path or per argument - the bot's own memory/notes is the one path that must be asked about
@@ -504,7 +509,7 @@ means read out of this repo.
 ```
                               tinycmdr (observed)        OpenHands              Claude Code            Aider
 -----------------------------------------------------------------------------------------------
-shape                         one 55,558-line file,       full platform:         closed-source CLI      CLI pair
+shape                         one 56,047-line file,       full platform:         closed-source CLI      CLI pair
                               one process, no daemon      agent server + SDK     + IDE + web
 execution                     directly on the host,       per-session Docker     local machine with     local machine
                               as the login user           sandbox runtime        permission prompts
@@ -549,7 +554,7 @@ surface, no ops runtime. Comparing tinycmdr to them mostly measures "library ver
 fixed prompt overhead     measured by hand in section 4.1 - est_tokens as sent on
                           a clean unpack, plus the endpoint's own count when it
                           answers /tokenize; the command and both legs are there
-readability               55,558 lines, one file, no dependency tree to audit
+readability               56,047 lines, one file, no dependency tree to audit
 ops runtime               stall watchdog, periodic check-ins, live steering, and a
                           /tinycmdr stop that reports the truth about three different states
 self-extension            a new tool is a .py file the agent writes itself, live on the next call
@@ -574,7 +579,7 @@ The definition that survives comparison:
 > it runs commands, reads logs, edits configs, schedules checks, and reports in chat, under a runtime
 > built around budgets, a stall watchdog, a loop guard, and honest stop and restart
 > semantics. Where a team-maintained harness gives you a sandbox, an ecosystem, and a permission model,
-> this gives you a 55,558-line file, three dependencies, and a runtime that assumes things will go
+> this gives you a 56,047-line file, three dependencies, and a runtime that assumes things will go
 > wrong on a box you cannot see.
 
 The honest limitation, which is what makes the claim credible:
