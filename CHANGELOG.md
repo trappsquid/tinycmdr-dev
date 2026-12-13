@@ -5,6 +5,14 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.8] - 2026-12-13
+
+### Added
+- **Endpoint-sized concurrency and the limits command:** I added one process-wide request gate per endpoint, sized automatically from the endpoint's own concurrency answer (llama.cpp `/props total_slots`, SGLang `max_running_requests`, TGI `max_concurrent_requests`, or an older llama.cpp `/slots`) and re-read every minute, plus a second gate bounding sub-agent runs and a bounded wait list that fails fast instead of queueing at the server, and a `limits` command in shell, Mattermost, Telegram, the page and the CLI that shows each width with its source and live counts and pins requests, subagents, queue, tokens or ceiling through `config set` without a restart (tests/test_limits.py, tests/test_endpoint_surface.py, tests/test_protocol_surface.py).
+
+### Fixed
+- **Sub-agent output and probes inside timed paths:** I capped a delegated child's generation at `agent.subagent_output_cap` (16,384 by default), including the cut-off-mid-think escalation that previously reached `llm.max_tokens_ceiling`, moved the capacity probe out of the timed request window and off `/status` and `/limits` so it can neither shrink the measured decode rate and the wrap-up cap nor stall a display read, and made a stopped child return before the gate (tests/test_limits.py, tests/test_eval_surface.py, tests/test_interaction_surface.py).
+
 ## [1.2.7] - 2026-12-11
 
 ### Added
