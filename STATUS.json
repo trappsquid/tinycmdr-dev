@@ -5324,10 +5324,10 @@
     {
       "id": "endpoint-sized-concurrency-and-limits",
       "title": "one endpoint-sized request gate, sub-agent gate and limits command",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "555ca2f",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "I added one process-wide request gate per endpoint sized from the endpoint's own concurrency answer and re-read every minute, a second gate for sub-agent runs, a bounded wait list that fails fast, a limits command in every lane that shows and pins requests, subagents, queue, tokens and ceiling, and a sub-agent output cap that includes the cut-off escalation, and I moved the capacity probe out of timed and display paths.",
       "gate": "tests/test_limits.py, tests/test_endpoint_surface.py, tests/test_protocol_surface.py, tests/test_eval_surface.py and tests/test_interaction_surface.py grade these limits."
@@ -5335,10 +5335,10 @@
     {
       "id": "mcp-death-reports-its-reason",
       "title": "a dead MCP server reports its exit code and stderr during the handshake",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "555ca2f",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "I made the stdio client wait briefly for a child whose stdin closed, so a server that exits before answering the handshake is reported with its exit code and stderr instead of a bare broken-pipe error, and a dead server skips the legacy handshake that would only write to a corpse.",
       "gate": "tests/test_protocol_surface.py grades the death notice and the stderr reason."
