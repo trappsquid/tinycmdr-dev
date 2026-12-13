@@ -5326,7 +5326,7 @@
       "title": "one endpoint-sized request gate, sub-agent gate and limits command",
       "state": "unreleased",
       "anchor": {
-        "commit": "e9e2231",
+        "commit": "555ca2f",
         "expect": "untagged"
       },
       "detail": "I added one process-wide request gate per endpoint sized from the endpoint's own concurrency answer and re-read every minute, a second gate for sub-agent runs, a bounded wait list that fails fast, a limits command in every lane that shows and pins requests, subagents, queue, tokens and ceiling, and a sub-agent output cap that includes the cut-off escalation, and I moved the capacity probe out of timed and display paths.",
@@ -5337,7 +5337,7 @@
       "title": "a dead MCP server reports its exit code and stderr during the handshake",
       "state": "unreleased",
       "anchor": {
-        "commit": "e9e2231",
+        "commit": "555ca2f",
         "expect": "untagged"
       },
       "detail": "I made the stdio client wait briefly for a child whose stdin closed, so a server that exits before answering the handshake is reported with its exit code and stderr instead of a bare broken-pipe error, and a dead server skips the legacy handshake that would only write to a corpse.",
