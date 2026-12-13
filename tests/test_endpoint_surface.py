@@ -525,6 +525,10 @@ What this suite guards, in order of what would hurt most:
             check("  four SHELLS are local work and still run in parallel",
                   fb.batch_workers(four_shells, "http://127.0.0.1:8081/v1") == 4)
             fb._llama_props = lambda url: {"build_info": "b1", "default_generation_settings": {}}
+            # The capacity answer is cached for a minute (a restart with a different
+            # --parallel is obeyed while the bot runs), so a fake that changes its mind
+            # must clear it. The cache itself is graded in tests/test_limits.py.
+            fb._SLOTS_CACHE.clear()
             check("an endpoint that does not report slots keeps the old fan-out",
                   fb.batch_workers(four_delegated, "http://127.0.0.1:8081/v1") == 4)
             check("  0 means 'did not say', never a guess",

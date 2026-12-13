@@ -21,7 +21,7 @@ mid-run steering, truthful stop and restart semantics, and prose runbooks it rea
 
 <!-- measured:surface:start -->
 ```
-code                56,047 lines / 2.64 MB in ONE file, no package, no framework
+code                56,593 lines / 2.66 MB in ONE file, no package, no framework
 dependencies        3 required (requests, mmpy_bot, mattermostautodriver); 3 optional
                     (croniter for `schedule`; rich + prompt_toolkit for the console)
                     - 6 lines in requirements.txt, none of them a framework
@@ -35,13 +35,13 @@ core tools          21, 13 of them always-on; the rest answer by name (section 2
 custom tools        4 example tools ship in ./tools/ (native .py, register-style .py,
                     <name>.tool.json); a working box's own drop-ins load from the same
                     folder, and the agent writes its own with create_tool
-chat commands       21 CLI verbs, 13 chat verbs (section 3.1)
+chat commands       22 CLI verbs, 14 chat verbs (section 3.1)
 prose skills        no runbook ships in the repo - ./skills/ is per-host and gitignored,
                     read on demand when a box has any
-tests               67 suites / 61,128 lines / 6,579 checks that need no model, plus a graded
+tests               68 suites / 61,464 lines / 6,625 checks that need no model, plus a graded
                     set of 22 tasks against a real endpoint (9 support scripts;
                     run_all.py is the gate)
-config              config.json, 6 blocks: llm 31, telegram 4, mattermost 6, web 5, search 3, agent 125
+config              config.json, 6 blocks: llm 33, telegram 4, mattermost 6, web 5, search 3, agent 127
                     (all of section 3 is configurable)
 state on disk       sessions/*.json (per channel), memory/ (OKF knowledge),
                     notes.md (legacy, still read), jobs.json (cron), uploads/, logs
@@ -123,6 +123,10 @@ model            show, list or switch the model (`list` numbers them; a number s
                  (`add`/`remove`/`endpoint`/`failover`)
 reasoning        how hard it thinks, for this conversation
 config           get, set, unset or list settings - e.g. `config set agent.max_steps 40`
+limits           cap concurrent requests and sub-agents; the widths are automatic from the
+                 endpoint's own answer (llama.cpp /props, SGLang, TGI), `requests N` /
+                 `subagents N` pin one, `tokens` / `ceiling` cap a child and the retry a
+                 cut-off call may make, and `limits` shows what is running and queued
 approvals        view, grant (`session`, timed like `30m`, `always`, or `unrestricted`), or
                  clear confirm-gate approvals (`approvals clear` asks again)
 status           this host: model, context, limits, uptime
@@ -161,6 +165,9 @@ shell_timeout 300             per command
 tool_output_max_chars 10000 what a tool may hand back into context
 max_context_tokens          context budget, with `context` reporting the fill
 history_exchanges           session depth kept in the prompt
+max_parallel 0                   requests in flight per endpoint; 0 = ask the endpoint
+max_subagents 0                  sub-agents at once; 0 = follow requests, child cap 16384
+max_queue 8                       requests may wait, then one fails fast; 0 = no bound
 memory caps: index / per-concept / max_concepts (OKF); notes_max_chars legacy
 ```
 <!-- measured:budgets:end -->
@@ -509,7 +516,7 @@ means read out of this repo.
 ```
                               tinycmdr (observed)        OpenHands              Claude Code            Aider
 -----------------------------------------------------------------------------------------------
-shape                         one 56,047-line file,       full platform:         closed-source CLI      CLI pair
+shape                         one 56,593-line file,       full platform:         closed-source CLI      CLI pair
                               one process, no daemon      agent server + SDK     + IDE + web
 execution                     directly on the host,       per-session Docker     local machine with     local machine
                               as the login user           sandbox runtime        permission prompts
@@ -554,7 +561,7 @@ surface, no ops runtime. Comparing tinycmdr to them mostly measures "library ver
 fixed prompt overhead     measured by hand in section 4.1 - est_tokens as sent on
                           a clean unpack, plus the endpoint's own count when it
                           answers /tokenize; the command and both legs are there
-readability               56,047 lines, one file, no dependency tree to audit
+readability               56,593 lines, one file, no dependency tree to audit
 ops runtime               stall watchdog, periodic check-ins, live steering, and a
                           /tinycmdr stop that reports the truth about three different states
 self-extension            a new tool is a .py file the agent writes itself, live on the next call
@@ -579,7 +586,7 @@ The definition that survives comparison:
 > it runs commands, reads logs, edits configs, schedules checks, and reports in chat, under a runtime
 > built around budgets, a stall watchdog, a loop guard, and honest stop and restart
 > semantics. Where a team-maintained harness gives you a sandbox, an ecosystem, and a permission model,
-> this gives you a 56,047-line file, three dependencies, and a runtime that assumes things will go
+> this gives you a 56,593-line file, three dependencies, and a runtime that assumes things will go
 > wrong on a box you cannot see.
 
 The honest limitation, which is what makes the claim credible:

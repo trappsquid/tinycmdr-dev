@@ -194,6 +194,7 @@ tinycmdr web                            # print the tokenized link (checks the p
 | `logs [n]` · `version` · `proc` | log tail, version, process + lock state |
 | `update` | fetch the published build (`update <file\|zip\|folder>` by hand) |
 | `clean` · `token` · `config get\|set <dotted.key>` | folder junk, secrets, config.json |
+| `limits` | concurrent requests and sub-agents: automatic from the endpoint's own answer, `limits requests N` pins one |
 | `restart` | through this host's own door (launchd, systemd, Task Scheduler) |
 | `/stop` in the session/chat | cancel the run now |
 | a plain message mid-run | steer: folded in at the next step |

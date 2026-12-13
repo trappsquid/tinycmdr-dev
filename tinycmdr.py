@@ -403,6 +403,21 @@ DEFAULT_CONFIG = {
         "max_tokens": 16384,
         "final_max_tokens": 8192,     # forced wrap-up call at the budget limit
         "max_tokens_ceiling": 65536,  # one-shot retry cap when cut off mid-think
+        # How many model requests may be IN FLIGHT against one endpoint at once. 0 is
+        # the shipped value and means "ask the endpoint": a llama.cpp box answers /props
+        # with total_slots, SGLang answers /get_server_info, TGI answers /info, and the
+        # number is re-read every minute so a restart with a different --parallel is
+        # obeyed without restarting this process (see endpoint_slots). A number PINS the
+        # width - the lever for a box shared with somebody else, or for trading
+        # throughput for latency with 1. Measured 2026-12-12: a 2-slot lane saw 2 active
+        # + 9 queued requests from one install, because only delegated children were
+        # gated; every chat turn, scheduled job and retry opened its own connection.
+        "max_parallel": 0,
+        # How many requests may WAIT for a slot before one fails fast instead. The
+        # server should never be the queue: a request that waits at the endpoint longer
+        # than request_timeout is abandoned and retried, and the queue grows. 0 lifts
+        # the bound.
+        "max_queue": 8,
         # How many model requests a CLOUD endpoint may serve at once. A local
         # llama.cpp box answers /props with its own total_slots; a provider does not
         # report one, and that absence used to serialize every delegated batch to one
@@ -907,6 +922,18 @@ DEFAULT_CONFIG = {
         # no commands) or full. The tool can name a different one per call; read is the
         # ship default because a hallucinating child with shell is the likelier incident.
         "subagent_capabilities": "read",
+        # How many sub-agent RUNS may be in flight at once. 0 = follow the endpoint's
+        # request width (llm.max_parallel, or what the endpoint reports), so a 2-slot
+        # box runs 2 children and a cloud endpoint 8. A number is the lever when a batch
+        # you would rather have in waves fans out.
+        "max_subagents": 0,
+        # The most tokens ONE delegated child may generate. The main conversation keeps
+        # llm.max_tokens / llm.max_tokens_ceiling; a child is bounded here, including
+        # the cut-off-mid-think retry that otherwise escalates to llm.max_tokens_ceiling
+        # - measured 2026-12-12, two thinking children at a 65,536-token ceiling held a
+        # 2-slot lane for ~45 minutes each. 0 = follow llm.max_tokens_ceiling (the old
+        # behaviour).
+        "subagent_output_cap": 16384,
         # An SSH public key (line or file) that signs release SHA256SUMS. Empty = the
         # update checks the digest only, as before; set it and a release without a valid
         # signature is refused before anything is unpacked. The private key never lives
@@ -1443,6 +1470,7 @@ _KNOWN_CONFIG_KEYS = {
         "allow_cloud_fallback", "api_key", "base_url",
         "cloud_slots", "context_window", "fallbacks", "final_max_tokens",
         "llama_extensions", "local", "max_call_seconds", "max_context_tokens",
+        "max_parallel", "max_queue",
         "max_tokens", "max_tokens_ceiling", "max_turns",
         "model", "no_think", "profiles",
         "prompt_cache_key", "reasoning", "reasoning_flags",
@@ -1508,7 +1536,8 @@ _KNOWN_CONFIG_KEYS = {
         "skills_always_max_chars", "skills_index_max_chars", "soul_max_chars",
         "spill_keep", "spill_max_bytes", "spill_output",
         "stall_abandon_minutes", "stall_warn_minutes", "subagent_capabilities",
-        "subagent_model", "subagent_timeout_seconds", "theme",
+        "subagent_output_cap", "subagent_model", "subagent_timeout_seconds",
+        "max_subagents", "theme",
         "tool_carry", "tool_carry_chars", "tool_disclosure",
         "tool_index_max_categories", "tool_index_max_names_per_line", "tool_output_max_chars",
         "tool_policy", "ui_payload_max_chars", "unicode",
@@ -5259,12 +5288,14 @@ def _endpoint_root(url):
 # root (vLLM serves /v1/models + /metrics, SGLang /get_server_info, hosted APIs
 # nothing), so the reply IS the fingerprint. Keyed by the exact base_url: a
 # fallback chain can be two different servers and only one may be llama.cpp.
-# Positive answers are kept for the process's life (a restart of the SERVER is
-# what would change them); a negative is retried after five minutes, so a box that
-# was down when the run started is not written off for ever.
+# A positive answer expires too (`_LLAMA_PROPS_TTL`): total_slots is the number the
+# request gate obeys, and a server restarted with a different --parallel has to be
+# noticed while the bot runs, not on its next restart. A negative is retried after five
+# minutes, so a box that was down when the run started is not written off for ever.
 _LLAMA_PROPS_CACHE = {}
 
 _LLAMA_PROPS_MISS_TTL = 300
+_LLAMA_PROPS_TTL = 60
 
 
 def _llama_props(base_url, headers=None, timeout=5):
@@ -5278,13 +5309,19 @@ def _llama_props(base_url, headers=None, timeout=5):
     base = str(base_url or "").rstrip("/")
     if not base:
         return None
+    # Keyed by the SERVER ROOT, not the spelling a caller happened to hold: the window
+    # detector asks with the `/v1` base_url and the capacity probe with the root, and one
+    # box answering both was being asked /props twice for one answer (measured in
+    # tests/test_protocol_surface.py: three metadata probes where the caller made two).
+    base = _endpoint_root(base)
     hit = _LLAMA_PROPS_CACHE.get(base)
     if hit is not None:
         props, at = hit
-        if props is not None or (time.time() - at) < _LLAMA_PROPS_MISS_TTL:
+        ttl = _LLAMA_PROPS_TTL if props is not None else _LLAMA_PROPS_MISS_TTL
+        if (time.time() - at) < ttl:
             return props
     props = None
-    root = _endpoint_root(base)
+    root = base
     try:
         got = requests.get(root + "/props", headers=headers,
                            timeout=_probe_timeout(timeout)).json()
@@ -5334,19 +5371,108 @@ def _messages_wire_note(url=None):
     return _MESSAGES_WIRE_SENTENCE
 
 
-def endpoint_slots(url):
-    """How many requests this endpoint will serve AT ONCE, or 0 when nothing says.
+# How long an endpoint's own concurrency answer is trusted. A positive /props answer used
+# to be kept for the process's life, and that is exactly the number most likely to change
+# while a bot runs for weeks: a server restarted from --parallel 2 to 4 (or back to 1)
+# kept the old width until THIS process restarted. The answer is re-read once a minute and
+# the gate reads it on every acquire, so a changed width applies to the next request.
+_SLOTS_TTL = 60.0
+_SLOTS_CACHE = {}          # server root -> (slots, source, monotonic time)
+_SLOTS_CACHE_LOCK = threading.Lock()
+_SLOTS_PROBE_LOCKS = {}
 
-    llama.cpp answers /props with total_slots; every other local backend reports nothing,
-    and 0 means "unknown" so the caller keeps its own default. Read from the same reply
-    the llama.cpp fingerprint already fetches, so it costs no extra request, and only for
-    an on-LAN endpoint - an off-LAN metadata GET is not something this harness does.
 
-    A CLOUD endpoint is a different animal: it never says, and treating "did not say" as
-    "one at a time" serialized every delegated batch against a hosted frontier model
-    (measured 2026-12-07 in review: four subtasks queued behind a hard-coded 1 while the
-    provider served them in parallel). `llm.cloud_slots` is the declared width, 8 by
-    default; a strict rate limit lowers it, and a 429 is still honoured and retried.
+def _slots_probe_lock(root):
+    """One probe at a time per endpoint, so a fan-out does not stampede a stale cache."""
+    with _SLOTS_CACHE_LOCK:
+        lock = _SLOTS_PROBE_LOCKS.get(root)
+        if lock is None:
+            lock = _SLOTS_PROBE_LOCKS[root] = threading.Lock()
+        return lock
+
+
+def _metadata_json(url, timeout=3.0):
+    """One read-only metadata GET as JSON, or None. Never raises, never retried.
+
+    Asking the endpoint is how the harness finds out what it serves, so a failure is a
+    fact ("it did not say"), not an error: logged at debug, and the caller falls back to
+    one request at a time.
+    """
+    try:
+        resp = requests.get(url, timeout=_probe_timeout(timeout))
+        try:
+            return resp.json()
+        finally:
+            try:
+                resp.close()
+            except Exception:                                # noqa: BLE001
+                pass
+    except Exception as e:                                   # noqa: BLE001
+        log.debug("capacity probe: %s did not answer: %s", url, e)
+        return None
+
+
+# Each route's field is that server's own name for request concurrency, so a 200 from an
+# unrelated server that happens to answer the path cannot be read as an answer.
+_SERVER_CAPACITY_ROUTES = (
+    ("/get_server_info", "max_running_requests", "SGLang /get_server_info"),
+    ("/info", "max_concurrent_requests", "TGI /info"),
+)
+
+
+def _probe_slots(base):
+    """Ask a self-hosted server what concurrency it serves: (n, source) or (0, "").
+
+    llama.cpp answers /props with total_slots (the same reply fingerprints the server);
+    SGLang names max_running_requests and TGI max_concurrent_requests; older llama.cpp
+    builds answer /slots with the slot array. A server that says none of these returns 0
+    - "did not say", never a guess. Hosted APIs are never probed (see endpoint_capacity).
+    """
+    props = _llama_props(base)
+    if isinstance(props, dict):
+        try:
+            n = int(props.get("total_slots") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            return n, "llama.cpp /props total_slots"
+        # Fingerprinted as llama.cpp: its only other route is /slots, and asking a known
+        # llama.cpp box SGLang's and TGI's metadata would be two probes with one certain
+        # 404 each (older builds answer /slots and predate total_slots).
+        got = _metadata_json(base + "/slots")
+        if isinstance(got, list) and got:
+            return len(got), "llama.cpp /slots"
+        return 0, ""
+    for route, field, label in _SERVER_CAPACITY_ROUTES:
+        got = _metadata_json(base + route)
+        if not isinstance(got, dict):
+            continue
+        try:
+            n = int(got.get(field) or 0)
+        except (TypeError, ValueError):
+            continue
+        if n > 0:
+            return n, label
+    got = _metadata_json(base + "/slots")
+    if isinstance(got, list) and got:
+        return len(got), "llama.cpp /slots"
+    return 0, ""
+
+
+def endpoint_capacity(url):
+    """(slots, source, pinned) - how many requests this endpoint serves at once.
+
+    The number the whole harness obeys, from the most authoritative source available:
+
+      * a pin - `llm.max_parallel`, or a per-endpoint `slots` - is the operator's word
+        and wins outright;
+      * a CLOUD endpoint cannot be asked (and an off-LAN metadata GET is not something
+        this harness does), so `llm.cloud_slots` is the declared width, 8 by default;
+      * a self-hosted endpoint is asked: llama.cpp /props total_slots, SGLang
+        max_running_requests, TGI max_concurrent_requests, llama.cpp /slots. The answer
+        is cached for `_SLOTS_TTL` and re-read, so a restarted server is obeyed.
+
+    0 means "nothing says" - the callers treat that as one at a time, never as a guess.
     """
     ent = _endpoint_config_entry(url)
     if isinstance(ent, dict):
@@ -5357,21 +5483,43 @@ def endpoint_slots(url):
         except (TypeError, ValueError):
             pinned_slots = 0
         if pinned_slots > 0:
-            return pinned_slots
+            return pinned_slots, "pinned by a slots setting", True
     if not _is_local_url(url):
         try:
             cloud = int(CONFIG["llm"].get("cloud_slots") or 0)
         except (TypeError, ValueError):
             cloud = 0
-        return cloud if cloud > 0 else 0
-    props = _llama_props(url)
-    if not isinstance(props, dict):
-        return 0
-    try:
-        n = int(props.get("total_slots") or 0)
-    except (TypeError, ValueError):
-        return 0
-    return n if n > 0 else 0
+        return (cloud if cloud > 0 else 0), "llm.cloud_slots (declared)", True
+    base = _endpoint_root(url)
+    hit = _SLOTS_CACHE.get(base)
+    if hit is not None and now_mono() - hit[2] < _SLOTS_TTL:
+        return hit[0], hit[1], False
+    with _slots_probe_lock(base):
+        hit = _SLOTS_CACHE.get(base)      # another thread probed while this one waited
+        if hit is not None and now_mono() - hit[2] < _SLOTS_TTL:
+            return hit[0], hit[1], False
+        n, source = _probe_slots(base)
+        old = hit[0] if hit else None
+        _SLOTS_CACHE[base] = (n, source, now_mono())
+        if old is None:
+            log.info("endpoint %s: %s", base,
+                     ("serves %d concurrent request(s) (%s)" % (n, source)) if n else
+                     "did not report its concurrency - one request at a time")
+        elif old != n:
+            log.info("endpoint %s now serves %s concurrent request(s) (was %d, %s)",
+                     base, n or "an unknown number of", old, source or "no answer")
+        return n, source, False
+
+
+def endpoint_slots(url):
+    """How many requests this endpoint will serve AT ONCE, or 0 when nothing says.
+
+    The number and its reasoning live in `endpoint_capacity`; this is the scalar every
+    caller has always read. Only self-hosted endpoints are probed, the answer is cached
+    for a minute, and 0 means "did not say" so the caller picks its own conservative
+    default rather than inventing a number.
+    """
+    return endpoint_capacity(url)[0]
 
 
 # The most tool calls from ONE batch this harness will ever run at once. A frontier
@@ -5400,34 +5548,197 @@ def batch_workers(tool_calls, url):
     return min(workers, slots) if slots else workers
 
 
-# ONE gate per endpoint root, shared by every child run in this process. The pool in
-# _run_delegate_batch is sized per CALL, and that is not the same number: an assistant
-# turn that emits two delegate_task calls runs them on two executor threads, and each
-# call then runs its own pool of `slots` children - four concurrent model requests
-# against a box that answers /props with total_slots=2. Two lanes delegating at once
-# stack the same way, and neither caller can see the other. The gate reads the box's
-# own number once, so ALL children queue behind the same slots wherever they came from.
+# The width the whole process obeys, one gate per endpoint root. Two gates, because they
+# answer two different questions:
+#   * _REQUEST_GATES bounds MODEL REQUESTS in flight - a chat turn, a scheduled job, a
+#     failover retry and a delegated child all pass the same door;
+#   * _DELEGATE_GATES bounds sub-agent RUNS, so a fan-out starts only as many children as
+#     the box will actually serve and the rest are not holding threads at all.
+# Measured 2026-12-12: a 2-slot lane saw 2 active + 9 queued requests from one install,
+# because only children were gated - every chat turn, scheduled job and retry opened its
+# own connection, the server did the queueing, and its 45-minute generations outlived the
+# harness's own 20-minute request timeout, so abandoned calls were retried on top.
+_REQUEST_GATES = {}
 _DELEGATE_GATES = {}
-_DELEGATE_GATES_LOCK = threading.Lock()
+_GATE_LOCK = threading.Lock()
 
 
-def _delegate_gate(url):
-    """The semaphore every delegate child passes through, keyed to the endpoint root.
+def _config_int(section, key):
+    """One integer setting, or 0 for missing/blank/not-a-number (never a crash)."""
+    try:
+        return int(CONFIG.get(section, {}).get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
 
-    Width is `endpoint_slots() or 1` - the same number _run_delegate_batch sizes its
-    pool to, and 0-says-nothing means one at a time, never a guess. Read once at
-    creation: a probe that failed at process start keeps the strict width, and the
-    log line names the width every child then ran under.
+
+def request_limit(url=None):
+    """How many model requests may be in flight against this endpoint at once.
+
+    `llm.max_parallel` pins it; 0 - the shipped value - asks the endpoint. "Did not say"
+    is one at a time, never a guess: that is slow but cannot over-subscribe a server, and
+    `/limits requests N` is the lever when the box is known to serve more.
+    """
+    n = _config_int("llm", "max_parallel")
+    if n > 0:
+        return n
+    return max(1, endpoint_slots(url or CONFIG["llm"].get("base_url")) or 1)
+
+
+def subagent_limit(url=None):
+    """How many sub-agent runs may be in flight at once.
+
+    `agent.max_subagents` when it is set; otherwise the same width as requests, so a box
+    that serves 2 requests runs 2 children and a cloud endpoint 8.
+    """
+    n = _config_int("agent", "max_subagents")
+    return n if n > 0 else request_limit(url)
+
+
+def _is_subagent_key(session_key):
+    """True for a delegated child's throwaway session key (see _run_delegate_one)."""
+    return str(session_key or "").startswith("sub-")
+
+
+def subagent_token_cap():
+    """The most tokens ONE delegated child may generate, or 0 for no extra cap."""
+    return max(0, _config_int("agent", "subagent_output_cap"))
+
+
+def max_output_ceiling(session_key=None):
+    """The output cap a cut-off-mid-think retry may escalate to for this session.
+
+    The main conversation gets `llm.max_tokens_ceiling`; a child is additionally bounded
+    by `agent.subagent_output_cap`, so a thinking child that fills its first cap cannot
+    escalate into the 65,536-token, 45-minute generation that held a 2-slot lane
+    (measured 2026-12-12). 0 means "no ceiling" and is passed through unchanged.
+    """
+    ceiling = _config_int("llm", "max_tokens_ceiling")
+    if ceiling and _is_subagent_key(session_key):
+        sub = subagent_token_cap()
+        if sub > 0:
+            ceiling = min(ceiling, sub)
+    return ceiling
+
+
+def wait_list_limit():
+    """How many requests may WAIT for a slot before one fails fast (0 = no bound)."""
+    return max(0, _config_int("llm", "max_queue"))
+
+
+class _SlotGate:
+    """A resizable slot gate with a bounded wait list, shared per endpoint.
+
+    The width is a CALLABLE, read on every acquire, so a new /props answer or a
+    `/limits` change applies to the next request instead of the next restart. A request
+    over the wait-list bound fails with a sentence naming `/limits` rather than sitting
+    until its own transport timeout and being retried - the retry that grows a
+    server-side queue.
+    """
+
+    def __init__(self, root, what):
+        self.root = root
+        self.what = what
+        self._cv = threading.Condition()
+        self.inflight = 0
+        self.waiting = 0
+        self.peak = 0
+        self.served = 0
+        self.refused = 0
+
+    def snapshot(self):
+        with self._cv:
+            return {"root": self.root, "what": self.what,
+                    "inflight": self.inflight, "waiting": self.waiting,
+                    "peak": self.peak, "served": self.served,
+                    "refused": self.refused}
+
+    def acquire(self, width_fn, queue_cap_fn, cancel_event=None):
+        # The width is read BEFORE this gate's lock, and used for the whole wait: the
+        # callable may ask the endpoint (one metadata GET a minute), and holding the
+        # condition while a probe runs would block every RELEASE too - a finished request
+        # could not hand its slot back until the probe returned. A width that changes
+        # while a request is already queued applies to the next request, never to one
+        # that is waiting under an older answer.
+        width = max(1, int(width_fn()))
+        cap = int(queue_cap_fn())
+        with self._cv:
+            if cap > 0 and self.waiting >= cap:
+                self.refused += 1
+                raise InfraError(
+                    "%s did not start: %d already in flight against %s and %d waiting, "
+                    "and the wait list is capped at %d. The endpoint is not broken - this "
+                    "box is at its own limit. `/limits` shows the numbers; `/limits queue "
+                    "N` raises the wait and `/limits requests N` the width."
+                    % (self.what, self.inflight, self.root, self.waiting, cap))
+            self.waiting += 1
+            try:
+                while self.inflight >= width:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise OperatorStop(
+                            "stopped by the operator while waiting for a free %s slot "
+                            "on %s" % (self.what, self.root))
+                    self._cv.wait(0.25)
+            finally:
+                self.waiting -= 1
+            self.inflight += 1
+            self.peak = max(self.peak, self.inflight)
+            self.served += 1
+
+    def release(self):
+        with self._cv:
+            self.inflight = max(0, self.inflight - 1)
+            self._cv.notify_all()
+
+
+def _gate_for(table, root, what):
+    with _GATE_LOCK:
+        gate = table.get(root)
+        if gate is None:
+            gate = table[root] = _SlotGate(root, what)
+        return gate
+
+
+@contextlib.contextmanager
+def model_request_slot(url, session_key=None, cancel_event=None):
+    """Hold one model-request slot against this endpoint for the whole exchange.
+
+    The slot is held until the response body has been consumed (the stream included), so
+    a streaming call keeps its place for exactly as long as it is using the endpoint; a
+    retry releases it first and queues again, which is the honest accounting.
     """
     root = _endpoint_root(url)
-    with _DELEGATE_GATES_LOCK:
-        gate = _DELEGATE_GATES.get(root)
-        if gate is None:
-            width = max(1, endpoint_slots(url) or 1)
-            gate = threading.Semaphore(width)
-            _DELEGATE_GATES[root] = gate
-            log.info("delegate gate for %s: %d concurrent child run(s)", root, width)
-        return gate
+    gate = _gate_for(_REQUEST_GATES, root, "a model request")
+    gate.acquire(lambda: request_limit(url), wait_list_limit,
+                 cancel_event=cancel_event)
+    try:
+        yield gate
+    finally:
+        gate.release()
+
+
+@contextlib.contextmanager
+def _delegate_gate(url, cancel_event=None):
+    """Hold one sub-agent slot for a child RUN (not just its model calls), keyed to the
+    endpoint root. The width follows `subagent_limit`, read on every acquire."""
+    root = _endpoint_root(url)
+    gate = _gate_for(_DELEGATE_GATES, root, "a sub-agent")
+    gate.acquire(lambda: subagent_limit(url), wait_list_limit,
+                 cancel_event=cancel_event)
+    try:
+        yield gate
+    finally:
+        gate.release()
+
+
+def gate_snapshots():
+    """Live counts for /limits and /status: every request and sub-agent gate."""
+    rows = []
+    for table in (_REQUEST_GATES, _DELEGATE_GATES):
+        with _GATE_LOCK:
+            gates = list(table.values())
+        for gate in gates:
+            rows.append(gate.snapshot())
+    return rows
 
 
 # The decode rates this process MEASURED per endpoint, tokens/second, from the server's own
@@ -19474,9 +19785,11 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
     usage = None
     answer = ""
     try:
-        # The box's own concurrency, process-wide (see _delegate_gate): sized to the
-        # child's routed endpoint so a DeepSeek child under a local primary gets cloud_slots.
-        with _delegate_gate(child_url):
+        # The box's own concurrency, process-wide (see _delegate_gate): a child RUN holds a
+        # slot until it returns, so `agent.max_subagents` (or the endpoint's own width when
+        # that is unset) bounds how many are actually working, not just how many are
+        # waiting on a model call. A stop flag is honoured while the child is still queued.
+        with _delegate_gate(child_url, ctx.get("cancel_event")):
             answer = AGENT.run(key, body,
                                depth=ctx.get("depth", 0) + 1,
                                source=sub_src,
@@ -28448,6 +28761,14 @@ class Agent:
             #     WINDOW and never by window // 4 - clamping a retry to the cap that just
             #     failed would make it the no-op it is not (see the escalation below).
             cap = int(max_tokens) if max_tokens else int(env.get("reply") or 0)
+            # A child's output is bounded separately from the conversation's: an explicit
+            # caller cap (the wrap-up) is already small, and the child's own ceiling is
+            # agent.subagent_output_cap when that is set. The escalation further down is
+            # bounded by the same number, so a thinking child cannot turn a 16k cap into
+            # a 65k generation.
+            _sub_cap = subagent_token_cap() if _is_subagent_key(session_key) else 0
+            if _sub_cap:
+                cap = min(cap, _sub_cap) if cap else _sub_cap
             wire = _wire_for(url)
             # Disclosure decides what is SENT, not what exists: the registry still
             # holds every tool, so a call for a hidden one is executed and revealed.
@@ -28555,74 +28876,75 @@ class Agent:
                 t0 = time.time()
                 sstats = None
                 try:
-                    use_stream = bool(stream_on and url not in _STREAM_UNSUPPORTED
-                                      and payload.get("stream"))
-                    resp = _post_watchdog(
-                        url, headers, payload,
-                        CONFIG["llm"].get("request_timeout", 600),
-                        CONFIG["llm"].get("request_grace", 30),
-                        cancel_event=cancel_event, stream=use_stream)
-                    if not use_stream:
-                        # CLOSE the response, on every path out: raise_for_status can
-                        # raise before the body is touched and json() can raise on a
-                        # malformed reply, and each of those leaked a connection until
-                        # the garbage collector found it (a busy failover chain hit the
-                        # pool's cap). The body is read before the close.
-                        try:
-                            resp.raise_for_status()
-                            data = resp.json()
-                            if wire == "responses":
-                                # The Responses body is mapped to the chat shape HERE so
-                                # every downstream decision (usage, escalation, clamp) is
-                                # shared.
-                                data = _responses_as_chat(data)
-                        finally:
+                    with model_request_slot(url, session_key, cancel_event):
+                        use_stream = bool(stream_on and url not in _STREAM_UNSUPPORTED
+                                          and payload.get("stream"))
+                        resp = _post_watchdog(
+                            url, headers, payload,
+                            CONFIG["llm"].get("request_timeout", 600),
+                            CONFIG["llm"].get("request_grace", 30),
+                            cancel_event=cancel_event, stream=use_stream)
+                        if not use_stream:
+                            # CLOSE the response, on every path out: raise_for_status can
+                            # raise before the body is touched and json() can raise on a
+                            # malformed reply, and each of those leaked a connection until
+                            # the garbage collector found it (a busy failover chain hit the
+                            # pool's cap). The body is read before the close.
                             try:
-                                resp.close()
-                            except Exception:      # noqa: BLE001 - already failing
-                                pass
-                    else:
-                        try:
-                            resp.raise_for_status()
-                            # The Responses SSE stream is translated to chat chunks by the
-                            # adapter; _stream_chat's machinery is otherwise untouched.
-                            _stream_src = (_ResponsesStreamAdapter(resp)
-                                           if wire == "responses" else resp)
-                            data, sstats = _stream_chat(
-                                _stream_src, cancel_event=cancel_event,
-                                idle_seconds=CONFIG["llm"].get("stream_idle_seconds", 120),
-                                on_delta=on_delta,
-                                # The prefill wait is bounded by the request timeout, NOT by
-                                # the idle gap.
-                                first_byte_seconds=CONFIG["llm"].get("request_timeout", 600))
-                        finally:
+                                resp.raise_for_status()
+                                data = resp.json()
+                                if wire == "responses":
+                                    # The Responses body is mapped to the chat shape HERE so
+                                    # every downstream decision (usage, escalation, clamp) is
+                                    # shared.
+                                    data = _responses_as_chat(data)
+                            finally:
+                                try:
+                                    resp.close()
+                                except Exception:      # noqa: BLE001 - already failing
+                                    pass
+                        else:
                             try:
-                                resp.close()
-                            except Exception:      # noqa: BLE001 - already failing
-                                pass
-                        if usage is not None:
-                            usage["streamed"] = usage.get("streamed", 0) + 1
-                            if sstats.get("ttft"):
-                                usage["ttft_secs"] = (usage.get("ttft_secs", 0.0)
-                                                      + sstats["ttft"])
-                            if sstats.get("server_tps"):
-                                usage["server_tps"] = sstats["server_tps"]
-                                # Noted once, where usage is accounted: the timings that
-                                # carry this number now travel with `data`, and noting it
-                                # here too would put two samples in the window per call.
-                        log.info("stream %s: %d chunk(s)%s%s, first delta %s, "
-                                 "%s tok/s (server), %s",
-                                 url, sstats.get("deltas", 0),
-                                 (f" ({sstats['progress_events']} prompt-progress "
-                                  f"event(s))" if sstats.get("progress_events")
-                                  else ""),
-                                 (f" ({sstats['pings']} keep-alive ping(s))"
-                                  if sstats.get("pings") else ""),
-                                 (f"{sstats['ttft']:.1f}s" if sstats.get("ttft")
-                                  else "n/a"),
-                                 (f"{sstats['server_tps']:.1f}"
-                                  if sstats.get("server_tps") else "?"),
-                                 f"{int(time.time() - t0)}s")
+                                resp.raise_for_status()
+                                # The Responses SSE stream is translated to chat chunks by the
+                                # adapter; _stream_chat's machinery is otherwise untouched.
+                                _stream_src = (_ResponsesStreamAdapter(resp)
+                                               if wire == "responses" else resp)
+                                data, sstats = _stream_chat(
+                                    _stream_src, cancel_event=cancel_event,
+                                    idle_seconds=CONFIG["llm"].get("stream_idle_seconds", 120),
+                                    on_delta=on_delta,
+                                    # The prefill wait is bounded by the request timeout, NOT by
+                                    # the idle gap.
+                                    first_byte_seconds=CONFIG["llm"].get("request_timeout", 600))
+                            finally:
+                                try:
+                                    resp.close()
+                                except Exception:      # noqa: BLE001 - already failing
+                                    pass
+                            if usage is not None:
+                                usage["streamed"] = usage.get("streamed", 0) + 1
+                                if sstats.get("ttft"):
+                                    usage["ttft_secs"] = (usage.get("ttft_secs", 0.0)
+                                                          + sstats["ttft"])
+                                if sstats.get("server_tps"):
+                                    usage["server_tps"] = sstats["server_tps"]
+                                    # Noted once, where usage is accounted: the timings that
+                                    # carry this number now travel with `data`, and noting it
+                                    # here too would put two samples in the window per call.
+                            log.info("stream %s: %d chunk(s)%s%s, first delta %s, "
+                                     "%s tok/s (server), %s",
+                                     url, sstats.get("deltas", 0),
+                                     (f" ({sstats['progress_events']} prompt-progress "
+                                      f"event(s))" if sstats.get("progress_events")
+                                      else ""),
+                                     (f" ({sstats['pings']} keep-alive ping(s))"
+                                      if sstats.get("pings") else ""),
+                                     (f"{sstats['ttft']:.1f}s" if sstats.get("ttft")
+                                      else "n/a"),
+                                     (f"{sstats['server_tps']:.1f}"
+                                      if sstats.get("server_tps") else "?"),
+                                     f"{int(time.time() - t0)}s")
                 except StreamFailed as e:
                     # Only a server that ignored "stream": true and answered with
                     # plain JSON has proven it cannot stream: THAT one is remembered
@@ -29073,8 +29395,7 @@ class Agent:
                 if (cap and finish == "length"
                         and not (msg.get("content") or "").strip()
                         and not msg.get("tool_calls")):
-                    ceiling = int(
-                        CONFIG["llm"].get("max_tokens_ceiling") or 0)
+                    ceiling = max_output_ceiling(session_key)
                     # Bounded by the window AND by the same time budget that sized this
                     # call: a retry above the window is cut off and answers nothing, and
                     # a retry under an unbounded ceiling is the slow box's nine-hour
@@ -29139,7 +29460,7 @@ class Agent:
                     if cap and not escalated:
                         _win = int(env.get("window") or 0)
                         _bigger = _escalation_cap(
-                            cap, int(CONFIG["llm"].get("max_tokens_ceiling") or 0),
+                            cap, max_output_ceiling(session_key),
                             _win, decode_rate(url), _call_seconds())
                         if _bigger:
                             log.warning("tool call cut at max_tokens=%d - retrying "
@@ -37674,6 +37995,9 @@ _HELP_ROWS = (
      "how hard it thinks, for this conversation", 1, 1),
     ("Change how I work", "config", "config",
      "get, set, unset or list settings - e.g. `config set agent.max_steps 40`", 1, 1),
+    ("Change how I work", "limits", "limits [requests|subagents|queue|tokens|ceiling] [N]",
+     "cap concurrent requests and sub-agents; automatic from the endpoint, N pins it",
+     1, 1),
     ("Change how I work", "approvals", "approvals",
      "view, grant (session/30m/always/unrestricted) or clear approvals", 1, 1),
     ("Fix and maintain", "status", "status",
@@ -40367,6 +40691,9 @@ def _web_command(text, key="web"):
         return ("reply", f"tinycmdr v{VERSION}")
     if low == "/status":
         return ("reply", status_text(key))
+    if low == "/limits" or low.startswith("/limits "):
+        parts = text.strip().split(maxsplit=1)
+        return ("reply", _limits_reply(parts[1] if len(parts) > 1 else ""))
     if low == "/undo" or low.startswith("/undo "):
         parts = low.split()
         try:
@@ -44647,6 +44974,11 @@ class MattermostDispatcher:
             self._post(channel_id, post_root,
                        status_text(session_key, paused=self.paused))
             return
+        if low == "/limits" or low.startswith("/limits "):
+            parts = stripped.split(maxsplit=1)
+            self._post(channel_id, post_root,
+                       _limits_reply(parts[1] if len(parts) > 1 else ""))
+            return
         if low == "/undo" or low.startswith("/undo "):
             parts = stripped.split()
             try:
@@ -44927,6 +45259,19 @@ def status_text(key, paused=None):
         f"stall {a.get('stall_warn_minutes')}/{a.get('stall_abandon_minutes')}m "
         f"· dedupe {a.get('loop_dedupe_after')} · loop-stop "
         f"{a.get('loop_stop_repeats')}")
+    # How hard this box may push its endpoint, and what it is doing right now. The widths
+    # are automatic (the endpoint's own answer, see endpoint_capacity); `/limits` explains
+    # where each came from and pins one.
+    _url = CONFIG["llm"].get("base_url")
+    _slots, _src, _pin = endpoint_capacity(_url)
+    _model_gate = next((g for g in gate_snapshots()
+                        if g["root"] == _endpoint_root(_url)
+                        and g["what"].startswith("a model")), None)
+    lines.append(
+        f"concurrency: {request_limit(_url)} request(s), {subagent_limit(_url)} "
+        f"sub-agent(s) · " + (_src if _slots else "endpoint silent")
+        + (f" · {_model_gate['inflight']} running, {_model_gate['waiting']} waiting"
+           if _model_gate else ""))
     _ask_lim = (f"on, wait {int(float(a.get('ask_user_wait_seconds') or 120))}s"
                 if a.get("ask_user") else "off (agent.ask_user)")
     # The parked question comes from the ask machinery itself - the same source the
@@ -45673,8 +46018,8 @@ TG_QUEUE_MAX = 5              # DMs allowed to queue behind a live run in one ch
 # answered "the operator is requesting a restart" while the bot kept running
 # (2026-10-11).
 _TG_VERBS = ("/start", "/help", "/stop", "/new", "/reset", "/usage", "/version",
-             "/status", "/model", "/reasoning", "/plan", "/fork", "/undo", "/retry",
-             "/save", "/bg", "/pause", "/restart")
+             "/status", "/limits", "/model", "/reasoning", "/plan", "/fork", "/undo",
+             "/retry", "/save", "/bg", "/pause", "/restart")
 
 # The two that run on the poll loop's own thread even while a run owns the chat,
 # exactly as the Mattermost listener reads them mid-run: a /stop has to bite the run
@@ -47098,6 +47443,12 @@ class TelegramPoller:
         if verb == "/status":
 
             self._say(chat_id, status_text(key, paused=self.paused))
+
+            return True
+
+        if verb == "/limits":
+
+            self._say(chat_id, _limits_reply(" ".join(text.split()[1:])))
 
             return True
 
@@ -50017,6 +50368,9 @@ def _cli_command(text):
     if verb == "/resume":
         _cli_resume(rest)
         return True
+    if verb == "/limits":
+        print(_limits_reply(rest))
+        return True
     if verb == "/status":
         u = AGENT.last_usage.get(_cli_key()) or {}
         s = AGENT.stats(_cli_key())
@@ -51075,7 +51429,7 @@ def user_is_allowed(sender, user_id):
 
 VERBS = ("status", "doctor", "health", "model", "reasoning", "config", "setup", "logs", "proc",
          "restart", "update", "clean", "token", "version", "run", "help", "failures",
-         "approvals", "web", "search", "quit")
+         "approvals", "web", "search", "limits", "quit")
 
 def ensure_launcher_executable():
     """Give the folder's launcher its execute bit back after a pull or an adoption.
@@ -51292,6 +51646,12 @@ VERB_HELP = """tinycmdr <verb> — management, never a model call
   config list [section]
                      what config.json can adjust, and what it is set to (a `*` marks a
                      value that differs from the shipped default; secrets are never printed)
+  limits [requests|subagents|queue|tokens|ceiling] [<n>|auto]
+                     how many model requests run at once, how many sub-agents, how many
+                     may wait, a child's output cap and the cut-off retry ceiling. The
+                     widths are automatic: the endpoint's own answer (llama.cpp /props,
+                     SGLang, TGI) is obeyed and re-read every minute; a number pins one,
+                     `auto` gives it back
   health             one line + exit code: up, lane, model (no network, for scripts)
   failures           the known-failure library: which entries have EVER fired on this
                      box, and which failures keep arriving with no entry (-c, --json)
@@ -52658,6 +53018,190 @@ def _verb_config(rest):
     _refresh_secrets()
     if _verb_running() is True:
         print("a running bot reads config.json at start: `tinycmdr restart`.")
+    return 0
+
+
+_LIMITS_USAGE = (
+    "limits [show] | requests <n|auto> | subagents <n|auto> | queue <n|auto> | "
+    "tokens <n|auto> | ceiling <n|auto> | reset [all|requests|subagents|queue|tokens|"
+    "ceiling]"
+)
+
+# The setting behind each lever, and the alias words an operator may type for it. A tuple
+# list rather than a dict: a dict whose values are the full dotted setting is exactly the
+# shape the tool registry has, and the docs suite reads that shape as a GATED TOOL (it
+# found `subagents` and `tokens` in the first draft of this table). The path is assembled
+# below instead.
+_LIMIT_SETTINGS = (
+    ("requests", "llm", "max_parallel"),
+    ("subagents", "agent", "max_subagents"),
+    ("queue", "llm", "max_queue"),
+    ("tokens", "agent", "subagent_output_cap"),
+    ("ceiling", "llm", "max_tokens_ceiling"),
+)
+_LIMIT_NAMES = tuple(name for name, _section, _key in _LIMIT_SETTINGS)
+_LIMIT_PATHS = {name: "%s.%s" % (section, key)
+                for name, section, key in _LIMIT_SETTINGS}
+_LIMIT_WORDS = {
+    "requests": "requests", "request": "requests", "parallel": "requests",
+    "slots": "requests",
+    "subagents": "subagents", "subagent": "subagents", "agents": "subagents",
+    "queue": "queue", "wait": "queue", "waiting": "queue",
+    "tokens": "tokens", "token": "tokens", "child": "tokens",
+    "child-tokens": "tokens",
+    "ceiling": "ceiling", "escalation": "ceiling", "retry-tokens": "ceiling",
+}
+_LIMIT_LEVERS = {"requests": "pin the number of requests in flight",
+                 "subagents": "pin how many sub-agents run at once",
+                 "queue": "how many requests may WAIT for a slot",
+                 "tokens": "the most tokens ONE sub-agent may generate",
+                 "ceiling": "the most a cut-off call is retried at (main and children)"}
+
+
+def _config_verb_quiet(argv):
+    """Run the config verb with its chatter captured: (exit code, output).
+
+    `limits` writes through the same door `config set` uses - the known-key table, the
+    shipped-type checks and the live reload - so a second writer with its own validation
+    cannot drift from it.
+    """
+    buf = io.StringIO()
+    code = 0
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = _verb_config(list(argv))
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 0
+    except Exception as e:                                   # noqa: BLE001
+        return 1, str(e)
+    return int(code or 0), buf.getvalue().strip()
+
+
+def limits_text():
+    """The one /limits renderer: the four levers, where each number came from, and what is
+    running now.
+
+    Automatic by default: `requests` is what the endpoint itself reports (llama.cpp
+    /props total_slots, SGLang max_running_requests, TGI max_concurrent_requests), re-read
+    every minute, and `subagents` follows it. The operator needs this command only to pin
+    a number the endpoint cannot report, or to trade throughput for latency with 1.
+    """
+    url = CONFIG["llm"].get("base_url")
+    root = _endpoint_root(url)
+    slots, source, _pinned = endpoint_capacity(url)
+    req = request_limit(url)
+    sub = subagent_limit(url)
+    pinned_req = _config_int("llm", "max_parallel")
+    pinned_sub = _config_int("agent", "max_subagents")
+    queue = wait_list_limit()
+    tokens = subagent_token_cap()
+    ceiling = _config_int("llm", "max_tokens_ceiling")
+    if pinned_req > 0:
+        why_req = "pinned"
+    elif slots > 0:
+        why_req = "auto - %s" % source
+    else:
+        why_req = "auto - the endpoint does not report it, so one at a time"
+    lines = ["Concurrency on %s" % root,
+             "  requests   %-5s %s" % (req, why_req),
+             "  subagents  %-5s %s" % (sub, "pinned" if pinned_sub > 0
+                                      else "auto - follows requests"),
+             "  queue      %-5s %s" % (queue,
+                                       "requests may wait; past that one fails fast"
+                                       if queue else "no wait bound"),
+             "  child cap  %-5s %s" % (tokens or "none",
+                                       "tokens one sub-agent may generate"
+                                       if tokens else "the box's own ceiling"),
+             "  ceiling    %-5s %s" % (ceiling or "none",
+                                       "the most a cut-off call is retried at"
+                                       if ceiling else "no escalation retry")]
+    live = [row for row in gate_snapshots() if row["root"] == root]
+    if not live:
+        lines.append("  live       nothing has called the endpoint in this process yet")
+    for row in live:
+        label = "subagents" if row["what"].startswith("a sub-agent") else "requests"
+        lines.append("  live       %-9s %d running, %d waiting (peak %d, served %d, "
+                     "refused %d)"
+                     % (label, row["inflight"], row["waiting"], row["peak"],
+                        row["served"], row["refused"]))
+    lines.append("A number pins it, `auto` follows the endpoint again; both apply to the "
+                 "next request.")
+    return "\n".join(lines)
+
+
+def _limits_reply(arg_text):
+    """One chat `/limits` line -> its reply, through the verb's own parser."""
+    buf = io.StringIO()
+    code = 0
+    try:
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = _verb_limits(str(arg_text or "").split())
+    except Exception as e:                                   # noqa: BLE001
+        return "limits failed: %s" % e
+    out = buf.getvalue().strip()
+    return out + ("\n(exit %d)" % code if code else "")
+
+
+def _verb_limits(rest):
+    """`limits` - the concurrency levers, automatic by default.
+
+    Four words, one each: requests (model requests in flight per endpoint), subagents
+    (child runs), queue (how many may wait), tokens (a child's output cap). The two widths
+    default to what the endpoint says it serves, so a 2-slot lane is obeyed with no
+    configuration; a number pins one, `auto` gives it back to the endpoint.
+    """
+    args = [str(a).strip() for a in (rest or []) if str(a).strip()]
+    head = args[0].lower() if args else "show"
+    if head in ("help", "-h", "--help"):
+        print(_LIMITS_USAGE)
+        return 0
+    if head in ("show", "status"):
+        print(limits_text())
+        return 0
+    if head == "reset":
+        names = [_LIMIT_WORDS.get(a.lower(), a.lower()) for a in args[1:]] or ["all"]
+        if "all" in names:
+            names = list(_LIMIT_NAMES)
+        unknown = [n for n in names if n not in _LIMIT_PATHS]
+        if unknown:
+            print("limits: unknown %s. %s" % (", ".join(unknown), _LIMITS_USAGE),
+                  file=sys.stderr)
+            return 2
+        for name in names:
+            _config_verb_quiet(["unset", _LIMIT_PATHS[name]])
+        print(limits_text())
+        return 0
+    what = _LIMIT_WORDS.get(head)
+    if what is None:
+        print("limits: %r is not one of the levers. %s" % (head, _LIMITS_USAGE),
+              file=sys.stderr)
+        return 2
+    path = _LIMIT_PATHS[what]
+    if len(args) < 2:
+        print(limits_text())
+        print("\n`%s`: %s." % (what, _LIMIT_LEVERS[what]))
+        return 0
+    word = args[1].lower()
+    if word in ("auto", "default", "follow", "endpoint"):
+        code, out = _config_verb_quiet(["unset", path])
+        if code and "is not set" not in out:
+            print(out or "could not clear %s" % what, file=sys.stderr)
+            return code
+    else:
+        try:
+            n = int(word)
+        except ValueError:
+            print("%s takes a whole number or auto, not %r." % (what, args[1]),
+                  file=sys.stderr)
+            return 2
+        if n < 0:
+            print("%s cannot be negative." % what, file=sys.stderr)
+            return 2
+        code, out = _config_verb_quiet(["set", path, str(n)])
+        if code:
+            print(out or "could not set %s" % what, file=sys.stderr)
+            return code
+    print(limits_text())
     return 0
 
 
@@ -55208,7 +55752,7 @@ def _verb_run(rest):
 # "**Commands**" block), which names the chat verbs a host-side help page cannot, and a
 # suite pins it.
 _CHAT_VERB_SET = frozenset(("status", "doctor", "health", "version", "proc",
-                            "config", "model", "logs", "clean", "update",
+                            "config", "limits", "model", "logs", "clean", "update",
                             "reasoning", "approvals", "failures"))
 
 
@@ -55536,6 +56080,8 @@ def run_verb(argv, ask=False):
         return run_setup(rest)
     if verb == "config":
         return _verb_config(rest)
+    if verb == "limits":
+        return _verb_limits(rest)
     if verb == "update":
         return _verb_update(rest, ask=ask)
     if verb == "clean":

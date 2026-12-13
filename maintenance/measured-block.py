@@ -275,7 +275,7 @@ def render(name, f):
                f["suites"], f"{f['test_lines']:,}", f"{f['checks']:,}", f["graded"],
                f["support"], len(f["blocks"]), cfg_keys))
     if name == "budgets":
-        a = f["agent"]
+        a, l = f["agent"], f["llm"]
         return (
             "max_steps %-19s hard stop on tool calls per run\n"
             "max_minutes %-17s wall clock per run\n"
@@ -283,9 +283,13 @@ def render(name, f):
             "tool_output_max_chars %-5s what a tool may hand back into context\n"
             "max_context_tokens          context budget, with `context` reporting the fill\n"
             "history_exchanges           session depth kept in the prompt\n"
+            "max_parallel %-19s requests in flight per endpoint; 0 = ask the endpoint\n"
+            "max_subagents %-18s sub-agents at once; 0 = follow requests, child cap %s\n"
+            "max_queue %-23s requests may wait, then one fails fast; 0 = no bound\n"
             "memory caps: index / per-concept / max_concepts (OKF); notes_max_chars legacy"
             % (a["max_steps"], a["max_minutes"], a["shell_timeout"],
-               a["tool_output_max_chars"]))
+               a["tool_output_max_chars"], l["max_parallel"], a.get("max_subagents", 0),
+               a.get("subagent_output_cap", 0), l["max_queue"]))
     if name == "readability":
         # NO number for the fixed-prompt line, on purpose: the prompt embeds per-host
         # facts (hostname, OS, Python version) and the context files found from the
