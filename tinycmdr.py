@@ -5459,7 +5459,54 @@ def _probe_slots(base):
     return 0, ""
 
 
-def endpoint_capacity(url):
+def _probe_capacity_now(base):
+    """Probe one endpoint, store the answer, and log a change: (slots, source)."""
+    n, source = _probe_slots(base)
+    old = _SLOTS_CACHE.get(base)
+    _SLOTS_CACHE[base] = (n, source, now_mono())
+    if old is None:
+        log.info("endpoint %s: %s", base,
+                 ("serves %d concurrent request(s) (%s)" % (n, source)) if n else
+                 "did not report its concurrency - one request at a time")
+    elif old[0] != n:
+        log.info("endpoint %s now serves %s concurrent request(s) (was %d, %s)",
+                 base, n or "an unknown number of", old[0], source or "no answer")
+    return n, source
+
+
+_SLOTS_PROBING = set()
+
+
+def _kick_slots_probe(base):
+    """Refresh a stale capacity answer on a daemon thread, one probe per endpoint.
+
+    A DISPLAY read (`/status`, `/limits`) must never wait on an endpoint metadata GET:
+    four routes against a dead box measured 8.1s on a Windows runner, and the page showed
+    a command that had not answered. The read returns the last answer immediately and the
+    next read has the new one.
+    """
+    with _SLOTS_CACHE_LOCK:
+        if base in _SLOTS_PROBING:
+            return
+        _SLOTS_PROBING.add(base)
+
+    def _run():
+        try:
+            with _slots_probe_lock(base):
+                hit = _SLOTS_CACHE.get(base)
+                if hit is not None and now_mono() - hit[2] < _SLOTS_TTL:
+                    return
+                _probe_capacity_now(base)
+        except Exception:                                    # noqa: BLE001
+            log.debug("capacity probe for %s failed", base, exc_info=True)
+        finally:
+            with _SLOTS_CACHE_LOCK:
+                _SLOTS_PROBING.discard(base)
+
+    threading.Thread(target=_run, daemon=True, name="slots-probe").start()
+
+
+def endpoint_capacity(url, probe=True):
     """(slots, source, pinned) - how many requests this endpoint serves at once.
 
     The number the whole harness obeys, from the most authoritative source available:
@@ -5471,6 +5518,10 @@ def endpoint_capacity(url):
       * a self-hosted endpoint is asked: llama.cpp /props total_slots, SGLang
         max_running_requests, TGI max_concurrent_requests, llama.cpp /slots. The answer
         is cached for `_SLOTS_TTL` and re-read, so a restarted server is obeyed.
+
+    `probe=False` is for a display surface: it returns the cached answer at once and
+    refreshes it in the background. The gate uses `probe=True`, where the answer decides
+    how many requests may start.
 
     0 means "nothing says" - the callers treat that as one at a time, never as a guess.
     """
@@ -5494,21 +5545,17 @@ def endpoint_capacity(url):
     hit = _SLOTS_CACHE.get(base)
     if hit is not None and now_mono() - hit[2] < _SLOTS_TTL:
         return hit[0], hit[1], False
-    with _slots_probe_lock(base):
-        hit = _SLOTS_CACHE.get(base)      # another thread probed while this one waited
-        if hit is not None and now_mono() - hit[2] < _SLOTS_TTL:
-            return hit[0], hit[1], False
-        n, source = _probe_slots(base)
-        old = hit[0] if hit else None
-        _SLOTS_CACHE[base] = (n, source, now_mono())
-        if old is None:
-            log.info("endpoint %s: %s", base,
-                     ("serves %d concurrent request(s) (%s)" % (n, source)) if n else
-                     "did not report its concurrency - one request at a time")
-        elif old != n:
-            log.info("endpoint %s now serves %s concurrent request(s) (was %d, %s)",
-                     base, n or "an unknown number of", old, source or "no answer")
-        return n, source, False
+    if probe:
+        with _slots_probe_lock(base):
+            hit = _SLOTS_CACHE.get(base)  # another thread probed while this one waited
+            if hit is not None and now_mono() - hit[2] < _SLOTS_TTL:
+                return hit[0], hit[1], False
+            n, source = _probe_capacity_now(base)
+            return n, source, False
+    _kick_slots_probe(base)
+    if hit is not None:
+        return hit[0], hit[1], False
+    return 0, "asking the endpoint", False
 
 
 def endpoint_slots(url):
@@ -5571,27 +5618,33 @@ def _config_int(section, key):
         return 0
 
 
-def request_limit(url=None):
+def request_limit(url=None, probe=True):
     """How many model requests may be in flight against this endpoint at once.
 
     `llm.max_parallel` pins it; 0 - the shipped value - asks the endpoint. "Did not say"
     is one at a time, never a guess: that is slow but cannot over-subscribe a server, and
     `/limits requests N` is the lever when the box is known to serve more.
+
+    `probe=False` is for a display surface: it reads the cached answer (and refreshes it
+    behind the scenes) instead of making a chat command wait on a metadata GET.
     """
     n = _config_int("llm", "max_parallel")
     if n > 0:
         return n
-    return max(1, endpoint_slots(url or CONFIG["llm"].get("base_url")) or 1)
+    url = url or CONFIG["llm"].get("base_url")
+    if probe:
+        return max(1, endpoint_slots(url) or 1)
+    return max(1, endpoint_capacity(url, probe=False)[0] or 1)
 
 
-def subagent_limit(url=None):
+def subagent_limit(url=None, probe=True):
     """How many sub-agent runs may be in flight at once.
 
     `agent.max_subagents` when it is set; otherwise the same width as requests, so a box
     that serves 2 requests runs 2 children and a cloud endpoint 8.
     """
     n = _config_int("agent", "max_subagents")
-    return n if n > 0 else request_limit(url)
+    return n if n > 0 else request_limit(url, probe=probe)
 
 
 def _is_subagent_key(session_key):
@@ -5653,6 +5706,13 @@ class _SlotGate:
                     "refused": self.refused}
 
     def acquire(self, width_fn, queue_cap_fn, cancel_event=None):
+        # A stop that is already flagged must win over everything below: the width call
+        # may ask the endpoint (a metadata GET) and is not worth making a stopped request
+        # wait for. Everything else here is the normal path.
+        if cancel_event is not None and cancel_event.is_set():
+            raise OperatorStop(
+                "stopped by the operator before a %s slot on %s"
+                % (self.what, self.root))
         # The width is read BEFORE this gate's lock, and used for the whole wait: the
         # callable may ask the endpoint (one metadata GET a minute), and holding the
         # condition while a probe runs would block every RELEASE too - a finished request
@@ -19784,22 +19844,31 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
         _CONFIRM_UNRESTRICTED_SESSION.add(key)
     usage = None
     answer = ""
+    _stop = ctx.get("cancel_event")
     try:
         # The box's own concurrency, process-wide (see _delegate_gate): a child RUN holds a
         # slot until it returns, so `agent.max_subagents` (or the endpoint's own width when
         # that is unset) bounds how many are actually working, not just how many are
-        # waiting on a model call. A stop flag is honoured while the child is still queued.
-        with _delegate_gate(child_url, ctx.get("cancel_event")):
-            answer = AGENT.run(key, body,
-                               depth=ctx.get("depth", 0) + 1,
-                               source=sub_src,
-                               cancel_event=ctx.get("cancel_event"),
-                               system_prompt=build_system_prompt(
-                                   subagent=True,
-                                   compact=AGENT._prompt_profile(probe=False)),
-                               max_seconds=(cap or None),
-                               capabilities=capabilities,
-                               **_relay_callbacks(ctx, sub_src))
+        # waiting on a model call.
+        #
+        # A stop that arrived BEFORE the child started short-circuits here, ahead of the
+        # gate and its metadata probe: waiting for a slot or asking the endpoint how wide it
+        # is, only to stop, made a cancelled child take 8.1s on a Windows runner. The run's
+        # own cancel check is behind both, so it never got the chance to answer at once.
+        if _stop is not None and _stop.is_set():
+            answer = "🛑 Stopped before this sub-agent began."
+        else:
+            with _delegate_gate(child_url, _stop):
+                answer = AGENT.run(key, body,
+                                   depth=ctx.get("depth", 0) + 1,
+                                   source=sub_src,
+                                   cancel_event=_stop,
+                                   system_prompt=build_system_prompt(
+                                       subagent=True,
+                                       compact=AGENT._prompt_profile(probe=False)),
+                                   max_seconds=(cap or None),
+                                   capabilities=capabilities,
+                                   **_relay_callbacks(ctx, sub_src))
     except Exception as e:                  # noqa: BLE001 - a crash is a typed failure
         log.warning("sub-agent %s raised %s: %s", sub_src, type(e).__name__, e)
         answer = "The sub-agent failed: %s: %s" % (type(e).__name__, e)
@@ -28877,6 +28946,12 @@ class Agent:
                 sstats = None
                 try:
                     with model_request_slot(url, session_key, cancel_event):
+                        # The ATTEMPT's clock starts here, after the gate and its metadata
+                        # probe: a wait for a slot is not a slow decode. The rate measured
+                        # below sizes the next call's cap, and a probe inside the window
+                        # read as 0.3 tok/s on a Windows runner, which cut the wrap-up to
+                        # 297 tokens (measured 2026-12-13, windows / pure-python suites).
+                        t0 = time.time()
                         use_stream = bool(stream_on and url not in _STREAM_UNSUPPORTED
                                           and payload.get("stream"))
                         resp = _post_watchdog(
@@ -45263,12 +45338,12 @@ def status_text(key, paused=None):
     # are automatic (the endpoint's own answer, see endpoint_capacity); `/limits` explains
     # where each came from and pins one.
     _url = CONFIG["llm"].get("base_url")
-    _slots, _src, _pin = endpoint_capacity(_url)
+    _slots, _src, _pin = endpoint_capacity(_url, probe=False)
     _model_gate = next((g for g in gate_snapshots()
                         if g["root"] == _endpoint_root(_url)
                         and g["what"].startswith("a model")), None)
     lines.append(
-        f"concurrency: {request_limit(_url)} request(s), {subagent_limit(_url)} "
+        f"concurrency: {request_limit(_url, probe=False)} request(s), {subagent_limit(_url, probe=False)} "
         f"sub-agent(s) · " + (_src if _slots else "endpoint silent")
         + (f" · {_model_gate['inflight']} running, {_model_gate['waiting']} waiting"
            if _model_gate else ""))
@@ -53088,9 +53163,9 @@ def limits_text():
     """
     url = CONFIG["llm"].get("base_url")
     root = _endpoint_root(url)
-    slots, source, _pinned = endpoint_capacity(url)
-    req = request_limit(url)
-    sub = subagent_limit(url)
+    slots, source, _pinned = endpoint_capacity(url, probe=False)
+    req = request_limit(url, probe=False)
+    sub = subagent_limit(url, probe=False)
     pinned_req = _config_int("llm", "max_parallel")
     pinned_sub = _config_int("agent", "max_subagents")
     queue = wait_list_limit()

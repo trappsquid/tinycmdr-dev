@@ -318,6 +318,38 @@ def main():
         st = fb.status_text("mm-1")
         check("concurrency:" in st, "/status carries the concurrency line", st[-300:])
 
+        # A display read must never wait on the endpoint. Four metadata routes against a
+        # dead box measured 8.1s on a Windows runner, and a chat command that had not
+        # answered looked like a hung bot; /limits and /status read the cached answer and
+        # refresh it behind the scenes.
+        fb._SLOTS_CACHE.clear()
+        real_probe = fb._probe_slots
+        fb._probe_slots = lambda base: (time.sleep(4), (3, "slow test probe"))[1]
+        try:
+            t0 = time.time()
+            block = fb.limits_text()
+            took = time.time() - t0
+        finally:
+            fb._probe_slots = real_probe
+        check(took < 1.0,
+              "/limits answers at once instead of waiting on a metadata GET",
+              "%.1fs" % took)
+        check("asking the endpoint" in block or "Concurrency on" in block,
+              "...and says the endpoint has not answered yet", block[:200])
+
+        # A stop that arrived before a child started must return at once, ahead of the
+        # gate and its probe - not queue for a slot first.
+        ev = threading.Event()
+        ev.set()
+        t0 = time.time()
+        out = fb.tool_delegate_task(
+            {"task": "Say the word ok."},
+            {"depth": 0, "cancel_event": ev, "session_key": "mm-stop", "report": {}})
+        took = time.time() - t0
+        check("Stopped" in out and took < 2.0,
+              "a child stopped before it starts returns at once, ahead of the gate",
+              (out[:60], round(took, 2)))
+
         if FAILS:
             print("\n%d FAILED: %s" % (len(FAILS), ", ".join(FAILS)))
             return 1
