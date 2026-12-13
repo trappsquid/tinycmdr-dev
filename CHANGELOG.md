@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Sub-agent output and probes inside timed paths:** I capped a delegated child's generation at `agent.subagent_output_cap` (16,384 by default), including the cut-off-mid-think escalation that previously reached `llm.max_tokens_ceiling`, moved the capacity probe out of the timed request window and off `/status` and `/limits` so it can neither shrink the measured decode rate and the wrap-up cap nor stall a display read, and made a stopped child return before the gate (tests/test_limits.py, tests/test_eval_surface.py, tests/test_interaction_surface.py).
+- **MCP death during the handshake:** I made the stdio client wait briefly for a child whose stdin closed, so a server that exits before answering is reported with its exit code and stderr instead of a bare broken-pipe error, and a dead server skips the legacy handshake (tests/test_protocol_surface.py).
 
 ## [1.2.7] - 2026-12-11
 

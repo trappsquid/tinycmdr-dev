@@ -1149,9 +1149,19 @@ for line in sys.stdin:
 
 
     def test_a_death_is_noticed_and_says_why():
+        # The child closes its stdin FIRST, so the client's handshake write can land on a
+        # dead pipe - the ordering that used to report "stdin is closed ([Errno 22] Invalid
+        # argument)" and lose the exit code and stderr (Windows install surface,
+        # 2026-12-13). Both orderings must say the server exited and why.
         ON.CONFIG["agent"]["mcp_servers"]["crash"] = {
             "command": sys.executable,
-            "args": ["-c", "import sys; sys.stderr.write('boom: bad module\\n'); "
+            "args": ["-c", "import sys\n"
+                           "try:\n"
+                           "    sys.stdin.close()\n"
+                           "except Exception:\n"
+                           "    pass\n"
+                           "sys.stderr.write('boom: bad module\\n')\n"
+                           "sys.stderr.flush()\n"
                            "sys.exit(3)"]}
         ON.CONFIG["agent"]["mcp_timeout"] = 5
         try:

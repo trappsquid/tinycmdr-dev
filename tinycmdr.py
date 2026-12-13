@@ -18559,9 +18559,19 @@ def _mcp_rpc_locked(ent, method, params, timeout, modern):
         proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
         proc.stdin.flush()
     except Exception as e:                                       # noqa: BLE001
-        dead = proc.poll() is not None
-        return None, _mcp_fail(ent, "the server's stdin is closed (%s)" % e,
-                               wait=0.25 if dead else 0.0)
+        # A failed write is usually a server that has already stopped reading, and poll()
+        # can still say None for a few milliseconds after its stdin closes: the caller then
+        # reported the dead pipe instead of the exit code and the reason the server printed
+        # (measured on the Windows install surface 2026-12-13: a child that wrote its
+        # stderr and exited was answered with "stdin is closed ([Errno 22] Invalid
+        # argument)"). Give it a bounded moment to be reaped, then report the death.
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:                                        # noqa: BLE001
+            pass
+        if proc.poll() is not None:
+            return None, _mcp_exit_reason(ent)
+        return None, _mcp_fail(ent, "the server's stdin is closed (%s)" % e, wait=0.25)
     deadline = time.time() + timeout
     while True:
         left = deadline - time.time()
@@ -18606,6 +18616,10 @@ def _mcp_negotiate(ent, timeout):
         ent["fail_reason"] = ""
         return True, ""
     first = err
+    if ent["proc"].poll() is not None:
+        # The server is gone. Asking the legacy handshake would write to a corpse and
+        # append a second, identical failure to the real reason (its exit code and stderr).
+        return False, first
     res, err = _mcp_rpc(ent, "initialize",
                         {"protocolVersion": MCP_LEGACY_VERSION,
                          "capabilities": {},
