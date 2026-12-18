@@ -254,6 +254,7 @@ def fake_venv(inst, py):
                  f'case "$1" in\n'
                  f'  -V) echo "Python 3.12.11" ;;\n'
                  f'  -m) exit 0 ;;\n'                      # pip install -r requirements.txt
+                 f'  */tools/computer_use.py) echo "$@" > "{inst}/.cua-install-called"; exit 0 ;;\n'
                  f'  -c) case "$2" in\n'
                  f'        *importlib.metadata*) echo "9.9.9" ;;\n'
                  f'        *requests*) exit 0 ;;\n'
@@ -1639,6 +1640,14 @@ def main():
           and 'firewall-cmd --permanent --add-port="${WEB_PORT}/tcp"' in _llin)
     check("Linux: a non-root run can still SEE an active ufw (the conf fallback)",
           "/etc/ufw/ufw.conf" in _llin and "ENABLED=yes" in _llin)
+    for _label, _src in (("macOS", _lmac), ("Linux", _llin)):
+        check("%s: supports --skip-computer-use and installs cua-driver by default" % _label,
+              "--skip-computer-use" in _src
+              and "tools/computer_use.py" in _src
+              and "Install computer-use desktop driver" in _src)
+    check("macOS: offers install-time CuaDriver.app permissions grant",
+          "tools/computer_use.py\" permissions" in _lmac
+          and "Accessibility + Screen Recording" in _lmac)
     print()
     if FAILS:
         print(f"{len(FAILS)} check(s) failed:")

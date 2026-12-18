@@ -333,7 +333,8 @@ APP_FILES = ("INSTALL-WINDOWS.cmd", "UNINSTALL-WINDOWS.cmd",
              "install/install-tinycmdr-macos.sh", "install/com.tinycmdr.agent.plist",
              "maintenance/restart-tinycmdr-macos.sh",
              "tools/patch.py", "tools/process.py", "tools/toolsmith.py",
-             "tools/computer_use.py", "tools/README.md")
+             "tools/computer_use.py", "tools/README.md",
+             "skills/computer-use/SKILL.md")
 
 # --------------------------------------------------------------- public build ---
 # Skills that belong to ONE box and must not ride along in a fleet build. They document a
@@ -347,20 +348,19 @@ HOST_SKILLS_SKIP = ("devops/mail-vps-admin", "web/example-blog", "devops/the fil
 # post): no fleet defaults, no keys, no private runbooks, and a scan that
 # FAILS if a single personal string survives.
 
-# The public package ships NO skills. The bot is the product; the skills are
-# whatever the operator brings. The format is documented for drag-and-drop, and
-# a reader has no use for this fleet's runbooks. Shipping a library would also
-# mean shipping other people's copyrights (some bundled skills are MIT by other
-# authors), which a standalone download has no reason to do.
+# The public package prunes operator skills while keeping the shipped starter
+# skill(s) listed in SHIPPED_SKILLS. Everything else in skills/ is whatever the
+# operator brings.
 PUBLIC_PRUNE = ("skills",)
+SHIPPED_SKILLS = ("skills/computer-use/SKILL.md",)
 
 # Written to skills/README.md in a public build, so whoever opens that folder
 # knows the contract without reading the whole README.
 PUBLIC_SKILLS_README = """# Skills go here
 
-tinycmdr ships no skills of its own, and it does not need any. Anything you put
-in this folder that follows the SKILL.md skill convention is picked up
-automatically:
+tinycmdr ships one starter skill (`skills/computer-use/SKILL.md`, paired with
+`tools/computer_use.py`). Anything else you put in this folder that follows the
+SKILL.md skill convention is picked up automatically:
 
     skills/<category>/<name>/SKILL.md      or just   skills/<name>/SKILL.md
 
@@ -1072,9 +1072,17 @@ def main():
                   f"{', '.join(PUBLIC_PRUNE)} (skills are the operator's to bring)")
             sk = stage_dir / "skills"
             sk.mkdir(parents=True, exist_ok=True)
+            for srel in SHIPPED_SKILLS:
+                ssrc = ROOT / srel
+                if ssrc.is_file():
+                    sdst = stage_dir / srel
+                    sdst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(ssrc, sdst)
+                    lf_only(sdst)
             (sk / "README.md").write_text(PUBLIC_SKILLS_README, encoding="utf-8",
                                           newline="\n")
-            print("public: wrote skills/README.md (the drag-and-drop contract)")
+            print("public: wrote skills/README.md and kept %d starter skill(s)"
+                  % len(SHIPPED_SKILLS))
         if not args.no_fleet:
             fleet = write_fleet_defaults(stage_dir)
             print(f"fleet defaults: {fleet['mattermost_url']} | {fleet['model_base_url']} "

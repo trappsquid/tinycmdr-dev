@@ -374,5 +374,17 @@
     "color": "auto",
     "unicode": "auto",
     "animations": "subtle"
+  },
+  "computer_use": {
+    "_comment": "Desktop control via the pinned cua-driver binary (tools/computer_use.py). permission_mode 'auto' runs an isolated embedded unrestricted daemon when agent.approval_mode is 'auto' or 'unrestricted' (ready to click immediately without desktop popups), and falls back to 'standard' when agent.approval_mode is stricter.",
+    "permission_mode": "auto",
+    "max_image_dimension": 1456,
+    "ax_max_elements": 200,
+    "no_overlay": "auto",
+    "cua_telemetry": false,
+    "autostart": false,
+    "allow_unsigned_driver": false,
+    "native_wayland": false,
+    "capability_manifest": ""
   }
 }

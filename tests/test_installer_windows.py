@@ -822,6 +822,10 @@ def main():
     check("a failed icacls is reported, not printed as locked",
           "$LASTEXITCODE -ne 0" in install and "was NOT tightened" in install
           and install.find("was NOT tightened") < install.find("locked to $env:USERNAME"))
+    check("Windows installer supports -SkipComputerUse and installs cua-driver by default",
+          "[switch] $SkipComputerUse" in install
+          and "Install computer-use desktop driver" in install
+          and "tools\\computer_use.py" in install)
 
     # ---- every shipped .ps1 PARSES when a PowerShell is here to say so ------------
     # The checks above are [READ] by design (the bed is macOS). The Windows CI job HAS a

@@ -30,7 +30,7 @@ Runs **on the machine it manages**: you send a task, it uses real tools (`shell`
 | "the UI" requiring a hosted service or an open LAN port | built-in **browser page**, token-gated, loopback by default — or CLI, `--once`, Mattermost/Telegram |
 | no way to hand files back and forth | page **uploads** (drag-drop/paste) and **downloads** for files the agent offers |
 | upgrade procedures per version | **one update command from every version**; host files never overwritten |
-| infrastructure sprawl | no database, no container, no daemon: one process, plain files |
+| infrastructure sprawl | no database, no container: one Python file + plain files (plus the optional/default `cua-driver` binary for desktop control) |
 | secrets leaking into prompts | tokens live in `.env` only (never `config.json`), stripped from child subprocesses (`agent.expose_env` opt-in) and scrubbed from logs, reasoning, and transcripts |
 
 ## Doors
@@ -122,7 +122,7 @@ sha256sum -c SHA256SUMS --ignore-missing     # macOS: shasum -a 256 -c SHA256SUM
 kind of install — a per-user launchd agent, `--no-launchd` to skip it — so it takes `--yes` and
 has no `--mode`. Every question has a switch: `--mattermost-url`, `--allowed-user`,
 `--telegram-token`, `--telegram-ids`, `--model-base-url`, `--model`, `--python`, `--web-host`, `--web-port`,
-`--web-token`, `--no-web`, `--no-path`.
+`--web-token`, `--no-web`, `--no-path`, `--skip-computer-use`.
 
 **A second install on one host** needs its own identity: `TINYCMDR_SERVICE=tinycmdr-work …` on
 Linux, `--label com.tinycmdr.work` on macOS, `-TaskName` on Windows.
@@ -146,6 +146,7 @@ Linux, `--label com.tinycmdr.work` on macOS, `-TaskName` on Windows.
 -WebHost <addr>        page bind: 127.0.0.1 (default) or 0.0.0.0
 -WebPort <p>           page port (default 8790)
 -NoWeb                 install without the page
+-SkipComputerUse       do not install the cua-driver desktop backend
 -NonInteractive        ask nothing
 ```
 
@@ -195,6 +196,7 @@ tinycmdr web                            # print the tokenized link (checks the p
 | `update` | fetch the published build (`update <file\|zip\|folder>` by hand) |
 | `clean` · `token` · `config get\|set <dotted.key>` | folder junk, secrets, config.json |
 | `limits` | concurrent requests and sub-agents: automatic from the endpoint's own answer, `limits requests N` pins one |
+| `computer-use` | `install`, `doctor`, `permissions`, `status` for the pinned `cua-driver` desktop backend |
 | `restart` | through this host's own door (launchd, systemd, Task Scheduler) |
 | `/stop` in the session/chat | cancel the run now |
 | a plain message mid-run | steer: folded in at the next step |
@@ -266,7 +268,7 @@ box is the same command.
 
 What it is, measured — surface, budgets, failure handling, comparisons:
 [`docs/tinycmdr-what-it-is.md`](https://github.com/trappsquid/tinycmdr-dev/blob/main/docs/tinycmdr-what-it-is.md).
-The GUI tool's host notes (TCC grants and the stale case, Windows/Linux pitfalls, image routing):
+The GUI tool's host notes (`cua-driver`, macOS `CuaDriver.app` TCC grants, Windows/Linux notes, vision checks):
 [`docs/computer-use.md`](https://github.com/trappsquid/tinycmdr-dev/blob/main/docs/computer-use.md).
 
 ## History

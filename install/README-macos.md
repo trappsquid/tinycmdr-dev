@@ -66,6 +66,10 @@ answer `Install now?`:
                                                 llm.fallbacks entry, tried in order
                                                 when the primary fails; its key goes
                                                 to .env (api_key_env), never config.json
+    Install computer-use desktop driver? [Y/n]  downloads the signed CuaDriver.app
+                                                bundle (~73 MB, SHA-256 verified) and
+                                                offers to grant Accessibility + Screen
+                                                Recording right away
     Install now? [Y/n]
 
 After `Install now?` it asks about the page once: this machine only or reachable from
@@ -120,6 +124,7 @@ Options worth knowing:
     --label <name>                        launchd label (default com.tinycmdr.agent);
                                           recorded in the install folder for --uninstall
     --no-path                             do not put the `tinycmdr` verb on PATH
+    --skip-computer-use                   do not install the cua-driver desktop backend
     --verify-only                         report on an install, change nothing
     --uninstall                           stop the agent, remove the agent and the folder
 

@@ -104,6 +104,7 @@ param(
     [int]    $WebPort         = 8790,            # page port (the published default)
     [string] $WebToken        = "",              # page token: set your own, or keep/mint
     [switch] $NoWeb,                             # install without the page
+    [switch] $SkipComputerUse,                   # do not install the cua-driver desktop backend
     [switch] $NonInteractive                     # never ask: for scripts and fleet pushes
                                                  # (a redirected stdin also means "do not ask")
 )
@@ -913,6 +914,9 @@ if ($VerifyOnly) {
         try { Stop-TranscriptRedacted } catch { }
         exit 1
     }
+    $cuExe = Join-Path $InstallDir "bin\cua-driver\cua-driver.exe"
+    if (Test-Path $cuExe) { Say "computer : cua-driver installed ($cuExe)" }
+    else { Say "computer : cua-driver not installed (run: tinycmdr computer-use install)" }
     $p = Invoke-Probe -Dir $InstallDir -Python $probePy
     Write-Host (($p.Trim() -split "`n" | Select-Object -Last 6) -join "`n")
     try { Stop-TranscriptRedacted } catch { }
@@ -1528,6 +1532,11 @@ if ($Ask -and -not $KeepConn) {
         }
     }
 
+    if (-not $SkipComputerUse) {
+        if (-not (Ask-Yes "Install computer-use desktop driver (cua-driver ~33 MB) so the agent can see and click on screen?" $true)) {
+            $SkipComputerUse = $true
+        }
+    }
     Write-Host ""
     Write-Host "  ---- about to install ----"
     Write-Host ("  folder       : {0}" -f $InstallDir)
@@ -1550,6 +1559,11 @@ if ($Ask -and -not $KeepConn) {
         Write-Host "  web search   : on, and may leave this machine"
     } else {
         Write-Host "  web search   : LAN only (own providers work; off-LAN ones are refused until allowed)"
+    }
+    if ($SkipComputerUse) {
+        Write-Host "  computer use : skipped (-SkipComputerUse; install later with tinycmdr computer-use install)"
+    } else {
+        Write-Host "  computer use : cua-driver (background desktop control)"
     }
     Write-Host ""
     if (-not (Ask-Yes "Install now?" $true)) {
@@ -1737,6 +1751,23 @@ if ($missing.Count) {
 # Everything below - the hidden launcher, the autostart entry and the probe - runs
 # the bot with this interpreter.
 $py = @{ Path = $venvPy; Version = $py.Version }
+
+$cuScript = Join-Path $InstallDir "tools\computer_use.py"
+if ((-not $SkipComputerUse) -and (Test-Path $cuScript)) {
+    Head "computer-use driver (cua-driver)"
+    try {
+        $cuOut = Invoke-Py $venvPy $cuScript "install"
+        if ($LASTEXITCODE -eq 0) {
+            Say "cua-driver: installed (Windows/SmartScreen may prompt once for cua-driver-uia.exe)"
+        } else {
+            Say "cua-driver: install skipped/failed - run later: tinycmdr computer-use install"
+        }
+    } catch {
+        Say "cua-driver: could not install now (offline?) - run later: tinycmdr computer-use install"
+    }
+} elseif ($SkipComputerUse) {
+    Say "cua-driver: skipped (-SkipComputerUse)"
+}
 
 # ------------------------------------------------------ the verb surface on PATH
 # An install left no command behind, so day-two work meant hand-editing
@@ -2335,10 +2366,9 @@ if ($RegisterTask -and $AsService) {
             -Settings $set -Principal $principal -Force `
             -Description "tinycmdr: Mattermost ops agent (@$BotName)" | Out-Null
         Say "task    : $AppName registered (logon +30s, boot +4min, S4U)"
-        Say "gui     : computer_use drives the logged-on desktop through a GUI bridge"
-        Say "          task it registers on first use; with nobody logged on there is no"
-        Say "          desktop anywhere - set Windows auto-logon (netplwiz) if the bot must"
-        Say "          drive a GUI while you only talk to it over chat"
+        Say "gui     : computer_use uses cua-driver; in Session 0 / service mode run"
+        Say "          `cua-driver autostart enable` from an elevated shell (or set"
+        Say "          Windows auto-logon via netplwiz) so an interactive desktop exists"
     } catch {
         Say "S4U registration failed ($($_.Exception.Message)) - falling back to interactive logon"
         $principal = New-ScheduledTaskPrincipal -UserId $acct -LogonType Interactive

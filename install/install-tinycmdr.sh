@@ -63,6 +63,8 @@
 #   --force               reinstall in place (stops the running service first)
 #   --no-start            install and enable, do not start it now
 #   --no-service          files only: write no systemd unit (macOS's --no-launchd)
+#   --skip-computer-use   do not install the cua-driver desktop backend (install
+#                         later with `tinycmdr computer-use install`)
 #   --no-deps             do not touch apt (python3-venv must already be present)
 #   --no-sudoers         do not grant the service user passwordless sudo
 #   --no-path            do not put the `tinycmdr` verb on PATH
@@ -123,7 +125,7 @@ WEB_ON=1; WEB_HOST_ARG=""; WEB_HOST_GIVEN=0; WEB_PORT="8790"; WEB_PORT_GIVEN=0
 # an update must only change what it was told to change.
 MODEL_BASE_GIVEN=""; MODEL_GIVEN=""
 TG_TOKEN=""; TG_IDS=""
-FORCE=0; NO_START=0; NO_DEPS=0; VERIFY_ONLY=0; UNINSTALL=0; NO_SUDOERS=0; NO_SERVICE=0
+FORCE=0; NO_START=0; NO_DEPS=0; VERIFY_ONLY=0; UNINSTALL=0; NO_SUDOERS=0; NO_SERVICE=0; SKIP_COMPUTER_USE=0
 SECRETS_FILE=""          # --secrets-file: KEY=VALUE lines, read BEFORE the lane is chosen
 YES=0                     # -y/--yes: ask nothing, take the switches and the defaults
 MODEL_KEY=""              # the model endpoint's key, when the reader gives one
@@ -175,6 +177,7 @@ while [ $# -gt 0 ]; do
         --force)            FORCE=1; shift ;;
         --no-start)         NO_START=1; shift ;;
         --no-service)       NO_SERVICE=1; shift ;;
+        --skip-computer-use) SKIP_COMPUTER_USE=1; shift ;;
         --no-path)          NO_PATH=1; shift ;;
         --no-deps)          NO_DEPS=1; shift ;;
         --no-sudoers)       NO_SUDOERS=1; shift ;;
@@ -618,6 +621,10 @@ Remove it with:  sudo bash $SELF --uninstall --mode system"
                 else
                     die "refusing to delete $INSTALL_DIR without --yes (no terminal to confirm on)"
                 fi
+            fi
+            _cu_bin="$INSTALL_DIR/bin/cua-driver/cua-driver"
+            if [ -x "$_cu_bin" ]; then
+                CUA_DRIVER_RS_TELEMETRY_ENABLED=0 "$_cu_bin" stop >/dev/null 2>&1 || true
             fi
             rm -rf "$INSTALL_DIR"
             _removed=1
@@ -1144,6 +1151,11 @@ if [ "$ASK_Q" = 1 ] && [ -z "$SEARCH_EGRESS" ]; then
 fi
 
 if [ "$ASK_Q" = 1 ]; then
+    if [ "$SKIP_COMPUTER_USE" != 1 ]; then
+        if ! ask_yes "Install computer-use desktop driver (cua-driver ~31 MB) so the agent can see and click on screen?" y; then
+            SKIP_COMPUTER_USE=1
+        fi
+    fi
     say "about to install"
     info "folder       : $INSTALL_DIR"
     if [ -n "$TOKEN" ]; then
@@ -1173,6 +1185,11 @@ if [ "$ASK_Q" = 1 ]; then
         info "web search   : on, and may leave this machine"
     else
         info "web search   : LAN only (own providers work; off-LAN ones are refused until allowed)"
+    fi
+    if [ "$SKIP_COMPUTER_USE" = 1 ]; then
+        info "computer use : skipped (--skip-computer-use; install later with tinycmdr computer-use install)"
+    else
+        info "computer use : cua-driver (background desktop control with AT-SPI / X11 / Wayland)"
     fi
     if ! ask_yes "Install now?"; then
         info "nothing was changed"
@@ -1421,6 +1438,18 @@ info "requests : $("$INSTALL_DIR/venv/bin/python" -c 'import importlib.metadata 
 "$INSTALL_DIR/venv/bin/python" -c 'import requests, mmpy_bot, croniter' \
     || die "the venv is missing a dependency (requests/mmpy_bot/croniter) - install it by hand:
   $INSTALL_DIR/venv/bin/python -m pip install -r $INSTALL_DIR/requirements.txt"
+
+if [ "$SKIP_COMPUTER_USE" != 1 ] && [ -f "$INSTALL_DIR/tools/computer_use.py" ]; then
+    say "computer-use driver (cua-driver)"
+    if "$INSTALL_DIR/venv/bin/python" "$INSTALL_DIR/tools/computer_use.py" install; then
+        chown_to "$INSTALL_DIR/bin"
+        info "cua-driver installed; check display/AT-SPI readiness with: tinycmdr computer-use doctor"
+    else
+        warn "could not install cua-driver now (offline or unsupported arch?) - install later with: tinycmdr computer-use install"
+    fi
+elif [ "$SKIP_COMPUTER_USE" = 1 ]; then
+    info "computer_use: skipped (--skip-computer-use)"
+fi
 
 # ------------------------------------------------------------------- config ---
 # ---- the page: loopback, or reachable from your network? --------------------

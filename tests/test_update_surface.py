@@ -211,6 +211,7 @@ ship), so it is not a capability and is not listed here.
         # only mint one. Every platform must understand it.
         "page token": ("--web-token", "--web-token", "WebToken"),
         "no page": ("--no-web", "--no-web", "NoWeb"),
+        "skip computer use": ("--skip-computer-use", "--skip-computer-use", "SkipComputerUse"),
     }
 
     # flag -> (files it must exist in, why it is not portable)

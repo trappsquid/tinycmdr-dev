@@ -49,6 +49,8 @@
 #   --no-path do not put the `tinycmdr` verb on PATH
 #   --no-launchd install the files only; do not register the agent
 #                         (also the way to dry-run this installer off macOS)
+#   --skip-computer-use do not install the cua-driver desktop backend (install
+#                         later with `tinycmdr computer-use install`)
 # The questions, in order: the bot token, the Mattermost server and your user id,
 # a Telegram lane (optional), the model endpoint and its key, and "Add another
 # endpoint?" for as many fallbacks as you want. Nothing is written until you answer
@@ -127,7 +129,7 @@ WEB_ON=1; WEB_HOST_ARG=""; WEB_HOST_GIVEN=0; WEB_PORT="8790"; WEB_PORT_GIVEN=0
 TG_TOKEN=""; TG_IDS=""
 MM_URL_ARG=""; MM_PORT_ARG=""; SECRETS_FILE=""
 FORCE=0; NO_START=0; VERIFY_ONLY=0; UNINSTALL=0
-NO_LAUNCHD=0; FORCE_PYTHON=0; USE_FLEET_MODEL=0; INSTALL_PYTHON=0; YES=0
+NO_LAUNCHD=0; FORCE_PYTHON=0; USE_FLEET_MODEL=0; INSTALL_PYTHON=0; YES=0; SKIP_COMPUTER_USE=0
 # Filled by the questions (or the switches) and written into config.json.
 MODEL_KEY=""; VERB_PATH=""; PATH_ADDED=""; CLOUD_FALLBACK=false
 SEARCH_EGRESS=""       # --search-egress true|false ("" = leave the host's own); an
@@ -162,6 +164,7 @@ while [ $# -gt 0 ]; do
         --label)           LABEL="$2"; LABEL_GIVEN=1; PLIST="$PLIST_DIR/$LABEL.plist"; shift 2 ;;
         --secrets-file)    SECRETS_FILE="$2"; shift 2 ;;
         --no-launchd)      NO_LAUNCHD=1; shift ;;
+        --skip-computer-use) SKIP_COMPUTER_USE=1; shift ;;
         --force)           FORCE=1; shift ;;
         -y|--yes)          YES=1; shift ;;
         --search-egress)   SEARCH_EGRESS="$2"; shift 2 ;;
@@ -489,6 +492,10 @@ if [ "$UNINSTALL" = 1 ]; then
                 fi
             fi
             info "removing $INSTALL_DIR"
+            _cu_bin="$INSTALL_DIR/bin/cua-driver/CuaDriver.app/Contents/MacOS/cua-driver"
+            if [ -x "$_cu_bin" ]; then
+                CUA_DRIVER_RS_TELEMETRY_ENABLED=0 "$_cu_bin" stop >/dev/null 2>&1 || true
+            fi
             rm -rf "$INSTALL_DIR"
             _removed=1
         fi
@@ -712,6 +719,11 @@ if [ "$VERIFY_ONLY" = 1 ]; then
         warn "no venv at $INSTALL_DIR/venv"
     fi
     [ -f "$INSTALL_DIR/config.json" ] && info "config.json: present" || warn "no config.json"
+    if [ -x "$INSTALL_DIR/bin/cua-driver/CuaDriver.app/Contents/MacOS/cua-driver" ]; then
+        info "computer_use: cua-driver installed (CuaDriver.app)"
+    else
+        info "computer_use: cua-driver not installed (run: tinycmdr computer-use install)"
+    fi
     if [ -x /usr/local/bin/tinycmdr ] || [ -x "$RUN_HOME/.local/bin/tinycmdr" ]; then
         info "verb: tinycmdr is on PATH"
     else
@@ -1042,6 +1054,11 @@ if [ "$ASK" = 1 ] && [ -z "$SEARCH_EGRESS" ]; then
 fi
 
 if [ "$ASK" = 1 ]; then
+    if [ "$SKIP_COMPUTER_USE" != 1 ]; then
+        if ! ask_yes "Install computer-use desktop driver (cua-driver ~73 MB) so the agent can see and click on screen?" y; then
+            SKIP_COMPUTER_USE=1
+        fi
+    fi
     say "about to install"
     info "folder       : $INSTALL_DIR"
     if [ -n "$TOKEN" ]; then
@@ -1071,6 +1088,11 @@ if [ "$ASK" = 1 ]; then
         info "web search   : on, and may leave this machine"
     else
         info "web search   : LAN only (own providers work; off-LAN ones are refused until allowed)"
+    fi
+    if [ "$SKIP_COMPUTER_USE" = 1 ]; then
+        info "computer use : skipped (--skip-computer-use; install later with tinycmdr computer-use install)"
+    else
+        info "computer use : cua-driver (CuaDriver.app) for background desktop control"
     fi
     if ! ask_yes "Install now?"; then
         if [ "${FETCHED_PYTHON:-0}" = 1 ]; then
@@ -1204,6 +1226,27 @@ VPY="$INSTALL_DIR/venv/bin/python"
     || die "the venv is missing a dependency (requests/mmpy_bot/croniter)"
 info "mmpy_bot : $("$VPY" -c 'import importlib.metadata as m; print(m.version("mmpy_bot"))')"
 info "requests : $("$VPY" -c 'import importlib.metadata as m; print(m.version("requests"))')"
+
+if [ "$SKIP_COMPUTER_USE" != 1 ] && [ -f "$INSTALL_DIR/tools/computer_use.py" ]; then
+    say "computer-use driver (cua-driver)"
+    if "$VPY" "$INSTALL_DIR/tools/computer_use.py" install; then
+        info "cua-driver installed (CuaDriver.app)"
+        if [ "$IS_MAC" = 1 ] && [ "$ASK" = 1 ]; then
+            if ask_yes "Grant macOS Accessibility + Screen Recording to CuaDriver.app now (recommended)?" y; then
+                "$VPY" "$INSTALL_DIR/tools/computer_use.py" permissions \
+                    || warn "permission grant skipped - run: tinycmdr computer-use permissions"
+            else
+                info "grant later with: tinycmdr computer-use permissions"
+            fi
+        elif [ "$IS_MAC" = 1 ]; then
+            info "grant macOS Accessibility + Screen Recording to CuaDriver.app: tinycmdr computer-use permissions"
+        fi
+    else
+        warn "could not install cua-driver now (offline?) - install later with: tinycmdr computer-use install"
+    fi
+elif [ "$SKIP_COMPUTER_USE" = 1 ]; then
+    info "computer_use: skipped (--skip-computer-use)"
+fi
 
 # ---------------------------------------------------------------- token ---
 say "credentials"

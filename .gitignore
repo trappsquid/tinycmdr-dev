@@ -5,6 +5,7 @@
 # per-host file would read as canonical and be wrong.
 
 # --- per-host state ---
+bin/
 logs/
 sessions/
 spill/
@@ -57,7 +58,10 @@ inbox/
 *.log.*
 *.lock
 *.tmp
-skills/
+# skills/ is per-host runbooks, except the shipped starter skill for computer_use.
+skills/*
+!skills/computer-use/
+!skills/computer-use/SKILL.md
 .env.*
 !.env.example
 web-token.txt.*

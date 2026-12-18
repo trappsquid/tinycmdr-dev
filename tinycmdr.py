@@ -1093,6 +1093,17 @@ DEFAULT_CONFIG = {
             r"encodedcomman|encodedcommand)\b\s+[A-Za-z0-9+/=]{8,}",
         ],
     },
+    "computer_use": {
+        "permission_mode": "auto",
+        "max_image_dimension": 1456,
+        "ax_max_elements": 200,
+        "no_overlay": "auto",
+        "cua_telemetry": False,
+        "autostart": False,
+        "allow_unsigned_driver": False,
+        "native_wayland": False,
+        "capability_manifest": "",
+    },
 }
 
 
@@ -1543,6 +1554,11 @@ _KNOWN_CONFIG_KEYS = {
         "tool_policy", "ui_payload_max_chars", "unicode",
         "update_url", "uploads_keep_days", "verify_after_write",
         "verify_max_bytes", "vision", "windows_task_name",
+    }),
+    "computer_use": frozenset({
+        "allow_unsigned_driver", "autostart", "ax_max_elements",
+        "capability_manifest", "cua_telemetry", "max_image_dimension",
+        "native_wayland", "no_overlay", "permission_mode",
     }),
 }
 
@@ -30041,6 +30057,7 @@ class Agent:
                    # is how a tool knows this build understands that shape - without
                    # it a dict return would be stringified into the model's view.
                    "tool_images": True,
+                   "vision_status": image_switch,
                    "confirm_cb": confirm_cb, "channel_id": channel_id,
                    # Web-origin actions get their own yes/no door. The ordinary confirm
                    # door is also the box's permanent "always" allowlist; a standing
@@ -51518,7 +51535,7 @@ def user_is_allowed(sender, user_id):
 
 VERBS = ("status", "doctor", "health", "model", "reasoning", "config", "setup", "logs", "proc",
          "restart", "update", "clean", "token", "version", "run", "help", "failures",
-         "approvals", "web", "search", "limits", "quit")
+         "approvals", "web", "search", "limits", "computer_use", "quit")
 
 def ensure_launcher_executable():
     """Give the folder's launcher its execute bit back after a pull or an adoption.
@@ -51729,6 +51746,8 @@ VERB_HELP = """tinycmdr <verb> — management, never a model call
   search allow [true|false]
                      may providers off this machine answer? (search.allow_cloud_egress)
   search test [q]    run one query through the chain and say what each provider answered
+  computer-use [install|doctor|permissions|status]
+                     manage the pinned cua-driver desktop backend for computer_use
   setup              interactive wizard: model, Mattermost, Telegram, the page, web search
   config get|set|unset <dotted.key> [value]
                      read or edit config.json (a read-back is printed; secrets refused)
@@ -51948,9 +51967,22 @@ def _verb_doctor():
     elif _vwant is False:
         print("  vision    : off - images are saved, not shown; `tinycmdr config set "
               "agent.vision auto` follows the endpoint's own answer")
+        notes.append("agent.vision is off: screenshot-based computer_use will not show "
+                     "the screen to the model (enable agent.vision auto or use mode='ax')")
     else:
         print("  vision    : auto - %s; images are saved, not shown (set agent.vision "
               "true to attach anyway)" % _vwhy)
+        notes.append("the configured model does not support vision (%s): screenshot-based "
+                     "computer_use will not work visually - switch to a vision-capable "
+                     "model, or use mode='ax' for text-only accessibility control" % _vwhy)
+
+    _cu_bin = _cua_driver_binary()
+    if _cu_bin:
+        print("  computer  : cua-driver installed (%s)" % _cu_bin)
+    else:
+        print("  computer  : cua-driver not installed - run `tinycmdr computer-use install`")
+        notes.append("computer_use desktop driver (cua-driver) is not installed; run "
+                     "`tinycmdr computer-use install` so the agent can see and click on screen")
 
     # What this endpoint speaks, said once where it can be read. This build sends the
     # OpenAI-compatible wire; an endpoint whose only chat path is `messages` still
@@ -56132,6 +56164,84 @@ def _verb_failures(rest):
     return 0
 
 
+def _cua_driver_binary():
+    """Locate the installed cua-driver executable without spawning it."""
+    override = str(os.environ.get("TINYCMDR_CUA_DRIVER_CMD") or "").strip()
+    if override:
+        expanded = os.path.expanduser(override)
+        if os.sep in expanded or (os.altsep and os.altsep in expanded):
+            return expanded if os.path.isfile(expanded) else None
+        return shutil.which(expanded)
+    candidates = []
+    if sys.platform == "darwin":
+        candidates.append(BASE_DIR / "bin" / "cua-driver" / "CuaDriver.app"
+                          / "Contents" / "MacOS" / "cua-driver")
+    candidates.append(BASE_DIR / "bin" / "cua-driver"
+                      / ("cua-driver.exe" if os.name == "nt" else "cua-driver"))
+    for p in candidates:
+        if p.is_file() and (os.name == "nt" or os.access(p, os.X_OK)):
+            return str(p)
+    return shutil.which("cua-driver")
+
+
+def _load_computer_use_module():
+    """Load tools/computer_use.py on demand for CLI management commands."""
+    path = BASE_DIR / "tools" / "computer_use.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("tinycmdr_computer_use_cli", path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _verb_computer_use(rest):
+    """Manage the pinned cua-driver desktop backend: install | doctor | permissions | status."""
+    sub = (rest[0].lower() if rest else "status")
+    if sub in ("help", "-h", "--help"):
+        print("usage: tinycmdr computer-use <install|doctor|permissions|status> [--force|--json]")
+        return 0
+    if sub == "status":
+        binary = _cua_driver_binary()
+        vok, vwhy = image_switch()
+        print("computer_use:")
+        print("  driver : %s" % (binary if binary else "not installed (run `tinycmdr computer-use install`)"))
+        print("  vision : %s" % ("ok" if vok else ("NOT supported (%s) - screenshot clicking needs a vision-capable model" % vwhy)))
+        return 0 if binary else 1
+    mod = _load_computer_use_module()
+    if mod is None:
+        print("ERROR: %s is missing; re-run the installer or restore tools/computer_use.py"
+              % (BASE_DIR / "tools" / "computer_use.py"), file=sys.stderr)
+        return 1
+    ctx = {"config": CONFIG, "child_env": _child_env, "vision_status": image_switch}
+    if sub == "install":
+        force = "--force" in rest[1:]
+        ok, msg, _ = mod.install_cua_driver(base_dir=BASE_DIR, force=force)
+        if not ok:
+            print("ERROR: %s" % msg, file=sys.stderr)
+            return 1
+        vok, vwhy = image_switch()
+        if not vok:
+            print("WARNING: the configured model does not support vision (%s). "
+                  "Screenshot-based computer_use will not see the screen until you "
+                  "switch to a vision-capable model (mode='ax' still works text-only)." % vwhy)
+        return 0
+    if sub == "doctor":
+        rep = mod.doctor_report(ctx=ctx)
+        if "--json" in rest[1:]:
+            print(json.dumps(rep, indent=2, sort_keys=True))
+        else:
+            print(mod.format_doctor_text(rep))
+        return 0 if rep.get("ok") else 1
+    if sub in ("permissions", "grant"):
+        return int(mod.request_permissions_grant(ctx=ctx))
+    print("unknown computer-use subcommand %r (use install|doctor|permissions|status)" % (sub,),
+          file=sys.stderr)
+    return 2
+
+
 def run_verb(argv, ask=False):
     """Dispatch one management verb. Returns the process exit code.
 
@@ -56142,6 +56252,8 @@ def run_verb(argv, ask=False):
     verb = (argv[0] or "").strip().lower()
     if verb in ("kill", "exit"):
         verb = "quit"          # one door, three names
+    if verb == "computer-use":
+        verb = "computer_use"
     rest = list(argv[1:])
     if verb in ("help", "-h", "--help"):
         print(VERB_HELP)
@@ -56191,6 +56303,8 @@ def run_verb(argv, ask=False):
         return _verb_web(rest)
     if verb == "search":
         return _verb_search(rest)
+    if verb == "computer_use":
+        return _verb_computer_use(rest)
     if verb == "run":
         return _verb_run(rest)
     return 2
@@ -56422,6 +56536,8 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1].lower() == "cli":
         sys.argv.pop(1)
         sys.argv.append("--cli")
+    if len(sys.argv) > 1 and sys.argv[1].lower() == "computer-use":
+        sys.argv[1] = "computer_use"
     # Management verbs, and the two inert flags. Nothing here starts the agent loop:
     # `tinycmdr status` asks the endpoint for metadata and answers a question.
     if len(sys.argv) > 1 and sys.argv[1].lower() in VERBS:
@@ -56484,6 +56600,8 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1].lower() == "cli":
         sys.argv.pop(1)
         sys.argv.append("--cli")
+    if len(sys.argv) > 1 and sys.argv[1].lower() == "computer-use":
+        sys.argv[1] = "computer_use"
     # The page is the default door, so these adjust it for THIS process:
     # --web forces it on, --no-web off, --web-host/--web-port override the bind,
     # --no-browser only stops the auto-open. Typing --web IS the asking.

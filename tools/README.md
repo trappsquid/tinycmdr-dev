@@ -11,12 +11,12 @@ tinycmdr and are also the examples for each shape:
     toolsmith.py    make, import or index a drop-in tool: scaffold a native tool,
                     wrap an existing script as a manifest, list what tools/ has
                     and check one file through the harness's own loader
-    computer_use.py see and drive this machine's screen: capture the screen or a
-                    window (screenshots reach the model when agent.vision is on),
-                    then click/type/scroll by element number or point - macOS,
-                    Windows and Linux, no third-party driver. Run
-                    `python tools/computer_use.py` for its own checks, or
-                    action=doctor for the permission/grant state.
+    computer_use.py see and drive this machine's desktop via the pinned
+                    `cua-driver` binary (background-first on macOS, Windows, and
+                    Linux; `mode=som` screenshot + numbered elements by default,
+                    over stdlib MCP stdio with no extra Python packages). Run
+                    `python tools/computer_use.py` for hermetic checks, or
+                    `tinycmdr computer-use doctor` / `install` / `permissions`.
 
 Delete them, edit them, or add your own. Three file shapes are recognised.
 
@@ -77,6 +77,7 @@ description points at):
     send_file    hand the operator a file (None when the lane has no door)
     render_ui    draw a card (A2UI) when the lane has a renderer
     tool_images  True when this build attaches {"text":..., "images":[...]} returns to the model
+    vision_status callable () -> (ok, reason) returning whether the active model accepts images
 
 Every native tool this tree ships - and every file `toolsmith action=new` writes - ends
 with a standalone block, so the file is also a runnable script:
