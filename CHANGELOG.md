@@ -5,6 +5,14 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.9] - 2026-12-18
+
+### Added
+- **Hermes-style cua-driver computer_use backend, starter skill, and CLI:** I replaced the DIY JXA, PowerShell, and xdotool desktop control code in `tools/computer_use.py` with a stdlib-only MCP JSON-RPC client and CLI fallback driving the pinned `cua-driver` v0.76.3 binary across macOS, Windows, and Linux with background-first verify-escalate verdicts, Set-of-Mark default capture, opaque per-snapshot element tokens, and isolated unrestricted execution when `agent.approval_mode` is auto or unrestricted, added the shipped starter skill `skills/computer-use/SKILL.md` preserved by public builds, and added `tinycmdr computer-use <install|doctor|permissions|status>` alongside `computer_use` config settings and text-only model vision warnings (tests/test_delivery_surface.py, tests/test_console_window.py, tests/test_config_example.py, tests/test_authority_surface.py).
+
+### Changed
+- **Cross-platform interactive installers and public docs for computer_use:** I updated the macOS, Linux, and Windows installers to install and SHA-256-verify the pinned `cua-driver` binary by default with `--skip-computer-use` / `-SkipComputerUse` opt-outs and install-time macOS `CuaDriver.app` Accessibility and Screen Recording grant prompts, and updated README.md, docs/computer-use.md, docs/tinycmdr-what-it-is.md, tools/README.md, and install/README-macos.md to match (tests/test_installer_unix.py, tests/test_installer_windows.py, tests/test_update_surface.py, tests/test_measured_doc.py).
+
 ## [1.2.8] - 2026-12-13
 
 ### Added

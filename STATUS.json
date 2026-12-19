@@ -5342,6 +5342,17 @@
       },
       "detail": "I made the stdio client wait briefly for a child whose stdin closed, so a server that exits before answering the handshake is reported with its exit code and stderr instead of a bare broken-pipe error, and a dead server skips the legacy handshake that would only write to a corpse.",
       "gate": "tests/test_protocol_surface.py grades the death notice and the stderr reason."
+    },
+    {
+      "id": "cua-driver-computer-use-and-skill",
+      "title": "Hermes-style cua-driver computer_use backend, starter skill, installers and vision warnings",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "e1d2adc",
+        "expect": "untagged"
+      },
+      "detail": "I replaced the DIY desktop automation code in tools/computer_use.py with a stdlib MCP JSON-RPC client driving the pinned cua-driver v0.76.3 binary across macOS, Windows, and Linux, added the shipped starter skill skills/computer-use/SKILL.md, added the tinycmdr computer-use CLI verb and text-only model vision warnings, and updated all three OS installers and docs.",
+      "gate": "tests/test_delivery_surface.py, tests/test_console_window.py, tests/test_config_example.py, tests/test_authority_surface.py, tests/test_installer_unix.py, tests/test_installer_windows.py and tests/test_update_surface.py grade these invariants."
     }
   ]
 }
