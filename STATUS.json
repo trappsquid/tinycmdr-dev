@@ -5364,6 +5364,17 @@
       },
       "detail": "I added hosts and to <host> <message> fleet verbs across shell, CLI, chat, and web surfaces plus web.trusted_lan_cidrs, cut revolving token overhead across computer_use, stripped-reasoning compaction accounting, and mid-run spill/runway deltas, fixed Windows console window flashes across tinycmdr-supervise.py, _spawn_replacement, tools/process.py, tools/toolsmith.py, and tools/computer_use.py, and fixed tool, security, SSRF, patch, and agent-loop edge cases.",
       "gate": "tests/test_console_window.py, tests/test_security_surface.py, tests/test_web_boundary.py, tests/test_tool_load_surface.py, tests/test_byte_surface.py, tests/test_verbs.py, tests/test_guard_battery.py, tests/test_envelope.py and tests/test_plan_surface.py grade these invariants."
+    },
+    {
+      "id": "malformed-tool-markup-warmup-ttl-cohort-claim-and-approval-details",
+      "title": "mid-run malformed tool-call recovery, warmup envelope TTL, cohort campaign claiming, and detailed approval prompts",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "e85d4f5",
+        "expect": "untagged"
+      },
+      "detail": "I expanded text tool-call detection to catch [TOOL_CALLS], <|tool_call|>, partial <tool_call tags, and bare JSON calls naming an offered tool at any step of a run with in-place retries and visible exhaustion notes, shortened assumed envelope caching to WINDOW_MISS_TTL so 503 warmup probes recover promptly, added idle campaign claiming and composer draft restoration for cross-browser and cohort web UI dispatch, and included the exact fenced command, URL, or tool arguments in post-untrusted and local-network approval prompts without The bot phrasing.",
+      "gate": "tests/test_harness_surface.py, tests/test_stall.py, tests/test_endpoint_surface.py, tests/test_webui.py, tests/test_webui_page.py and tests/test_web_boundary.py grade these fixes."
     }
   ]
 }

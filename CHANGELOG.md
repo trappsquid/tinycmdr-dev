@@ -5,6 +5,13 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.11] - 2026-12-18
+
+### Fixed
+- **Mid-run malformed tool-call recovery and warmup window TTL:** I expanded `_TEXT_CALL_RX` and `_looks_like_text_tool_call` to catch `[TOOL_CALLS]`, `<|tool_call|>`, partial `<tool_call` tags, and bare JSON calls naming an offered tool at any step of a run (`calls >= 0`), retried them in place under `agent.nudge_retries` while dropping streamed raw-markup drafts and annotating exhausted turns with `_annotate_textcall`, and shortened `_envelope()` cache TTL on `assumed` / `config` fallbacks to `WINDOW_MISS_TTL` while excluding 5xx warmup responses from `_WINDOW_ANSWERED` (tests/test_harness_surface.py, tests/test_stall.py, tests/test_endpoint_surface.py).
+- **Cohort campaign continuation and composer draft preservation:** I added `POST /api/sessions` `op="claim"` (`web_claim_session`) to transfer an idle campaign to the active authenticated browser while still refusing with `409` if another browser owns a live run, wired the web UI to claim idle cross-browser campaigns automatically on dispatch, and restored the typed draft in the composer whenever a send or steer request fails (tests/test_webui.py, tests/test_webui_page.py).
+- **Informative post-untrusted and local-network approval prompts:** I updated `_web_confirm_host`, `_web_taint_refusal`, `_web_gate`, and `RunReporter.confirm` to include the exact fenced shell command, code, full URL, file preview, or tool arguments in every approval prompt, raised the prompt display limit so long commands are not truncated at 300 characters, and replaced the old "The bot wants to..." wording (tests/test_web_boundary.py).
+
 ## [1.2.10] - 2026-12-18
 
 ### Added
