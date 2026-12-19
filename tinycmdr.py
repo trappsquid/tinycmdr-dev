@@ -5089,9 +5089,10 @@ def _detect_window(base_url, headers, timeout=10):
     try:
         _resp = requests.get(base + "/models", headers=headers,
                              timeout=_probe_timeout(timeout))
-        _WINDOW_ANSWERED[root] = True
         if int(getattr(_resp, "status_code", 200) or 200) >= 500:
             _blip[0] = True
+        else:
+            _WINDOW_ANSWERED[root] = True
         models = (_resp.json().get("data") or [])
         entry = _pick_model(models, CONFIG["llm"]["model"])
         if entry is None:
@@ -5137,9 +5138,10 @@ def _detect_window(base_url, headers, timeout=10):
         try:
             _resp = requests.get(root + "/props", headers=headers,
                                  timeout=_probe_timeout(timeout))
-            _WINDOW_ANSWERED[root] = True
             if int(getattr(_resp, "status_code", 200) or 200) >= 500:
                 _blip[0] = True
+            else:
+                _WINDOW_ANSWERED[root] = True
             props = _resp.json()
             detected = ((props.get("default_generation_settings") or {})
                         .get("n_ctx") or props.get("n_ctx"))
@@ -5165,9 +5167,10 @@ def _detect_window(base_url, headers, timeout=10):
         try:
             _resp = requests.get(root + "/api/ps", headers=headers,
                                  timeout=_probe_timeout(timeout))
-            _WINDOW_ANSWERED[root] = True
             if int(getattr(_resp, "status_code", 200) or 200) >= 500:
                 _blip[0] = True
+            else:
+                _WINDOW_ANSWERED[root] = True
             ps = _resp.json()
             for entry in (ps.get("models") or []):
                 if isinstance(entry, dict) and entry.get("context_length"):
@@ -5191,9 +5194,10 @@ def _detect_window(base_url, headers, timeout=10):
         try:
             _resp = requests.get(root + "/get_server_info", headers=headers,
                                  timeout=_probe_timeout(timeout))
-            _WINDOW_ANSWERED[root] = True
             if int(getattr(_resp, "status_code", 200) or 200) >= 500:
                 _blip[0] = True
+            else:
+                _WINDOW_ANSWERED[root] = True
             info = _resp.json()
             if isinstance(info, dict):
                 detected = info.get("context_length") or info.get("max_req_input_len")
@@ -5217,9 +5221,10 @@ def _detect_window(base_url, headers, timeout=10):
             try:
                 _resp = requests.get(root + route, headers=headers,
                                      timeout=_probe_timeout(timeout))
-                _WINDOW_ANSWERED[root] = True
                 if int(getattr(_resp, "status_code", 200) or 200) >= 500:
                     _blip[0] = True
+                else:
+                    _WINDOW_ANSWERED[root] = True
                 body = _resp.json()
             except Exception as e:
                 if _is_blip_exc(e):
@@ -5286,7 +5291,8 @@ def _detect_window(base_url, headers, timeout=10):
         try:
             _resp = requests.get(base + "/models", headers=headers,
                                  timeout=_probe_timeout(timeout))
-            _WINDOW_ANSWERED[root] = True
+            if int(getattr(_resp, "status_code", 200) or 200) < 500:
+                _WINDOW_ANSWERED[root] = True
             models = (_resp.json().get("data") or [])
             entry = _pick_model(models, CONFIG["llm"]["model"])
             if entry is not None:
@@ -15222,7 +15228,17 @@ def _web_host_of_url(url):
         return ""
 
 
-def _web_confirm_host(host, ctx):
+def _confirm_fence(text, limit=800):
+    """Wrap a command, URL or argument payload in a scrubbed fenced block."""
+    body = scrub(str(text or "").strip())
+    if not body:
+        return ""
+    if len(body) > limit:
+        body = body[:limit] + "\n... (truncated)"
+    return "```\n%s\n```" % body
+
+
+def _web_confirm_host(host, ctx, detail=""):
     """(True, "") when the operator allows this address, else (False, why).
 
     The question goes through the one approval door - the same ask, the same four
@@ -15236,9 +15252,11 @@ def _web_confirm_host(host, ctx):
     door = (ctx or {}).get("confirm_cb")
     if not callable(door):
         return False, "no operator is reachable on this lane"
+    question = "reach %s, which is on this box's local network" % host
+    if detail:
+        question = "%s:\n%s" % (question, detail)
     try:
-        allowed = door("reach %s, which is on this box's local network" % host,
-                       subject=_web_lan_subject(host))
+        allowed = door(question, subject=_web_lan_subject(host))
     except TypeError:
         log.warning("web: this lane's confirmation door cannot scope a grant")
         return False, "this lane cannot ask for an address"
@@ -15325,7 +15343,7 @@ def _web_deny(subject, why):
             % (subject, why))
 
 
-def _web_taint_ask(action, ctx, state):
+def _web_taint_ask(action, ctx, state, detail=""):
     """One yes/no through the existing door, scoped to untrusted content."""
     session_key = (ctx or {}).get("session_key")
     if confirm_preapproved(session_key, "untrusted")[0]:
@@ -15335,6 +15353,8 @@ def _web_taint_ask(action, ctx, state):
         return _web_deny(action, "no operator is reachable on this lane")
     subject = "untrusted"
     question = ("after reading untrusted content, %s" % action)
+    if detail:
+        question = "%s:\n%s" % (question, detail)
     try:
         ok = door(question, subject=subject)
     except TypeError:
@@ -15369,12 +15389,18 @@ def _web_taint_refusal(name, args, ctx, state):
         return None
     if name in ("shell", "execute_code"):
         text = str((args or {}).get("command") or (args or {}).get("code") or "")
-        if (_WEB_EGRESS_RX.search(text) or _WEB_PERSIST_RX.search(text)
-                or _WEB_CREDENTIAL_RX.search(text)
-                or _WEB_PROTECTED_PATH_RX.search(text)):
-            return _web_taint_ask(
-                "run a command that can reach the network or change how this box "
-                "starts", ctx, state)
+        reasons = []
+        if _WEB_EGRESS_RX.search(text):
+            reasons.append("network egress")
+        if _WEB_PERSIST_RX.search(text):
+            reasons.append("startup/persistence")
+        if _WEB_CREDENTIAL_RX.search(text):
+            reasons.append("credentials/environment")
+        if _WEB_PROTECTED_PATH_RX.search(text):
+            reasons.append("protected path")
+        if reasons:
+            label = "run %s (%s)" % (name, ", ".join(reasons))
+            return _web_taint_ask(label, ctx, state, detail=_confirm_fence(text))
         return None
     if name in ("write_file", "edit_file"):
         path = str((args or {}).get("path") or "")
@@ -15390,11 +15416,22 @@ def _web_taint_refusal(name, args, ctx, state):
                 under_tools = False
         norm = "/" + str(real or path).replace("\\", "/").lstrip("/")
         if under_tools or _WEB_PROTECTED_PATH_RX.search(norm):
-            return _web_taint_ask("write %s" % (path or "a protected path"),
-                                  ctx, state)
+            preview = ""
+            if name == "edit_file":
+                preview = str((args or {}).get("new_string") or "")
+            else:
+                preview = str((args or {}).get("content") or "")
+            detail = _confirm_fence(preview, limit=500) if preview else ""
+            return _web_taint_ask("%s %s" % (name, path or "a protected path"),
+                                  ctx, state, detail=detail)
         return None
     if tool_tier(name) != "read":
-        return _web_taint_ask("call %s" % name, ctx, state)
+        try:
+            arg_txt = json.dumps(args or {}, ensure_ascii=False, indent=2)
+        except Exception:                                    # noqa: BLE001
+            arg_txt = str(args or "")
+        detail = _confirm_fence(arg_txt, limit=600) if args else ""
+        return _web_taint_ask("call %s" % name, ctx, state, detail=detail)
     return None
 
 
@@ -15416,7 +15453,9 @@ def _web_gate(name, args, ctx):
                 return _web_deny("fetch %s" % _web_label(url),
                                  "more than two private destinations needed an answer "
                                  "in one call")
-            ok, why = _web_confirm_host(_web_host_of_url(url), ctx)
+            ok, why = _web_confirm_host(
+                _web_host_of_url(url), ctx,
+                detail="fetch_url:\n%s" % _confirm_fence(url))
             asks += 1
             if not ok:
                 return _web_deny("fetch %s" % _web_label(url), why)
@@ -15432,7 +15471,9 @@ def _web_gate(name, args, ctx):
                     return _web_deny("a command touching %s" % host,
                                      "more than two private hosts needed an answer in one "
                                      "call")
-                ok, why = _web_confirm_host(host, ctx)
+                ok, why = _web_confirm_host(
+                    host, ctx,
+                    detail="%s:\n%s" % (name, _confirm_fence(text)))
                 asks += 1
                 if not ok:
                     return _web_deny("a command touching %s" % host, why)
@@ -19339,6 +19380,15 @@ def _annotate_promise(answer, calls):
             f"not on a result: the run made {calls} tool call(s) and its last turn asked "
             "for none. Whatever it says it was about to do has not run yet — send "
             "`continue` to pick it up.")
+
+
+def _annotate_textcall(answer, calls):
+    """Say plainly that this answer ended with a malformed or text-only tool call."""
+    if not answer:
+        return answer
+    return (answer + "\n\n⚠️ **stopped short** — the model emitted a malformed or "
+            f"text-only tool call that could not be parsed (after {calls} completed "
+            "tool call(s)). Nothing in that last call ran — send `continue` to retry.")
 
 
 def _delete_custom_tool(args, ctx):
@@ -26292,23 +26342,31 @@ def _log_turn_facts(session_key, step, calls_in_run, prompt_tok, peak_prompt,
 
 
 
-# A tool call written as TEXT: a fenced json/python block, `<tool_call>`, the
-# predecessor harness's default_api shape, or a `print(default_api...)` transcription.
-# These reach the harness as prose with zero structured calls, and the generic promise
-# nudge does not name the mistake, so the retry names it.
+# A tool call written as TEXT: a fenced json/python block, `<tool_call>`, Mistral's
+# `[TOOL_CALLS]`, `<|tool_call|>`, the predecessor harness's default_api shape, or a
+# `print(default_api...)` transcription. These reach the harness as prose with zero
+# structured calls, and the generic promise nudge does not name the mistake, so the
+# retry names it.
 _TEXT_CALL_RX = re.compile(
-    r"(?i)(<tool_call>|</?tool_code>|default_api\s*[:(.\[]|call:\s*default_api)")
+    r"(?i)(<tool_call(?:\s|>|$)|</?tool_code>|\[TOOL_CALLS\]|"
+    r"<\|tool_call\|>|<\|tool_calls_section_begin\|>|<\|call\|>|"
+    r"default_api\s*[:(.\[]|call:\s*default_api)")
 _TEXT_FENCE_RX = re.compile(r"```(?:json|python|tool_code)?\s*(.*?)```",
                             re.S | re.I)
+_BARE_JSON_CALL_RX = re.compile(
+    r'\{\s*"name"\s*:\s*"([A-Za-z0-9_.\-]+)"[^}]{0,200}"(?:arguments|args)"\s*:',
+    re.S)
 
 
-def _looks_like_text_tool_call(text):
+def _looks_like_text_tool_call(text, tool_names=None):
     """A prose turn that wrote a TOOL CALL, not a code example.
 
     The old test treated every ```json/```python fence as a tool call. A model asked
     for a snippet was told three times that it "wrote a tool call as TEXT" and then
     stamped "stopped short". A generic fence now has to carry a tool-call shape
-    (`"name"` plus `"arguments"`/`"args"`) to count.
+    (`"name"` plus `"arguments"`/`"args"`) to count. When `tool_names` is given, a
+    bare (unfenced) JSON object naming an offered tool with `"arguments"`/`"args"`
+    also counts, including malformed/truncated payloads.
     """
     body = str(text or "")
     if _TEXT_CALL_RX.search(body):
@@ -26325,6 +26383,10 @@ def _looks_like_text_tool_call(text):
             return True
         if isinstance(parsed, dict) and str(parsed.get("name") or "").strip():
             return True
+    if tool_names:
+        for m in _BARE_JSON_CALL_RX.finditer(body):
+            if m.group(1) in tool_names:
+                return True
     return False
 
 MARK_COMPACT = ("[earlier investigation context removed to fit context "
@@ -28243,12 +28305,18 @@ class Agent:
                 self._envelope_caches.clear()
             elif (isinstance(cached, dict) and cached.get("key") == session_key
                     and cached.get("endpoint") == ep_root
-                    and now - cached.get("at", 0.0) <= WINDOW_TTL):
+                    and now - cached.get("at", 0.0) <= (
+                        WINDOW_MISS_TTL
+                        if cached.get("source") in ("assumed", "config")
+                        else WINDOW_TTL)):
                 _PROMPT_ENV.window = int(cached.get("window") or 0)
                 _PROMPT_ENV.source = str(cached.get("source") or "")
                 return cached
             hit = self._envelope_caches.get((session_key, ep_root))
-            if hit and now - hit.get("at", 0.0) <= WINDOW_TTL:
+            if (hit and now - hit.get("at", 0.0) <= (
+                    WINDOW_MISS_TTL
+                    if hit.get("source") in ("assumed", "config")
+                    else WINDOW_TTL)):
                 _PROMPT_ENV.window = int(hit.get("window") or 0)
                 _PROMPT_ENV.source = str(hit.get("source") or "")
                 return hit
@@ -30424,6 +30492,7 @@ class Agent:
             _last_narr = ""     # the previous turn's narration, for the restate guard
             _prompt_seen = 0    # usage["prompt"] as of the last logged turn
             _promise_used = 0        # the after-work promise nag, per-run budget
+            _textcall_used = 0       # malformed/text tool call retries, per-run budget
             _restated = 0       # how many turns in a row restated the same status
             _restate_note = None   # the nudge that goes in with the next tool results
             _restate_nudge = int(CONFIG["agent"].get("restate_nudge_after", 3) or 0)
@@ -30756,6 +30825,46 @@ class Agent:
                         # tool call at all, so a report that follows real work is never
                         # touched, and only once - see _INTENT_RX.
                         _promise = (reply.get("content") or "").strip()
+                        _offered_names = {
+                            str(((t.get("function") or {}).get("name") or "")).strip()
+                            for t in select_tool_schemas(session_key)
+                            if isinstance(t, dict)}
+                        _offered_names.discard("")
+                        # A malformed or text-only tool call (e.g. `[TOOL_CALLS]...` with
+                        # a missing quote, `<tool_call>`, `tool_code`, `default_api:...`,
+                        # or fenced/bare tool JSON) arrives as prose with zero structured
+                        # calls at ANY step of a run - not only when calls == 0. Recover
+                        # in place so a single syntax slip deep in a long session does
+                        # not silently end the run or ship raw markup to the operator.
+                        _textcall = _looks_like_text_tool_call(_promise, _offered_names)
+                        if (_textcall and _textcall_used < _nudge_cap and not spun
+                                and not _cut_pieces
+                                and steps < max_steps
+                                and (now_mono() - t0) < max_seconds):
+                            _textcall_used += 1
+                            if _delta_gate["streamed"] and narration_drop_cb:
+                                try:
+                                    narration_drop_cb()
+                                except Exception:
+                                    log.debug("narration_drop_cb failed", exc_info=True)
+                            messages.append({"role": "user", "content": (
+                                "SYSTEM: your last reply contained a malformed or "
+                                "text-only tool call (unparsed tool markup, code fence, "
+                                "tool_code, or default_api:...) - it did NOT run, and "
+                                "nothing happened. Reissue it now as a valid tool call "
+                                "through the tool interface with valid JSON arguments. "
+                                "No raw tool markup, no code fences.")})
+                            _note = ("the model emitted a malformed or text-only tool "
+                                     "call - asking it to reissue via the tool "
+                                     f"interface ({_textcall_used}/{_nudge_cap})")
+                            log.warning("[%s] %s", session_key, _note)
+                            if say_cb:
+                                try:
+                                    say_cb(_note)
+                                except Exception:
+                                    log.debug("textcall nudge notice failed",
+                                              exc_info=True)
+                            continue
                         _promised = bool(_INTENT_RX.search(_promise))
                         # The sibling a 9B produced twice in one afternoon: the whole
                         # reply is an action phrase with nothing behind it.
@@ -30766,18 +30875,12 @@ class Agent:
                         # values with nothing behind them (see _RESULT_CLAIM_RX).
                         _claimed = (not _promised and not _fragmented and calls == 0
                                     and _has_unbacked_result_claim(_promise, user_text))
-                        # A call written as TEXT (a fence, tool_code, default_api:...)
-                        # arrives as prose with zero structured calls: name the exact
-                        # mistake once instead of letting the generic nudge cover it.
-                        _textcall = (not _promised and not _fragmented and not _claimed
-                                     and calls == 0
-                                     and _looks_like_text_tool_call(_promise))
                         if (_no_call_used < _nudge_cap and calls == 0 and not spun
-                                and not _cut_pieces
+                                and not _cut_pieces and not _textcall
                                 and len(_promise) <= (_INTENT_MAX_CHARS if _promised
                                                       else _RESULT_CLAIM_MAX_CHARS)
                                 and not _promise.endswith("?")
-                                and (_promised or _fragmented or _claimed or _textcall)
+                                and (_promised or _fragmented or _claimed)
                                 and steps < max_steps
                                 and (now_mono() - t0) < max_seconds):
                             _no_call_used += 1
@@ -30785,12 +30888,6 @@ class Agent:
                             # that is the deliverable when the model then stops; the
                             # nudge after it is honest about what it said.
                             messages.append({"role": "user", "content": (
-                                "SYSTEM: your last reply wrote a tool call as TEXT (a "
-                                "code fence, tool_code, or default_api:...) - it did NOT "
-                                "run, and nothing happened. Call it again through the "
-                                "tool interface with arguments as JSON. No prose, no "
-                                "code fences."
-                                if _textcall else
                                 "SYSTEM: your last reply described what you are about to "
                                 "do and then stopped without making a single tool call, so "
                                 "nothing has happened yet. Make the first tool call NOW, "
@@ -30805,10 +30902,7 @@ class Agent:
                                 "those values did not come from this run, say so in one "
                                 "line instead.")})
                             _asked = "(%d/%d)" % (_no_call_used, _nudge_cap)
-                            _note = ("the model wrote a tool call as text - asking it "
-                                     "to use the interface " + _asked
-                                     if _textcall else
-                                     "the model described the work as under way with "
+                            _note = ("the model described the work as under way with "
                                      "no tool call - asking it to act " + _asked
                                      if _fragmented else
                                      "the model promised the work with no tool call - "
@@ -30835,7 +30929,7 @@ class Agent:
                         # _annotate_promise).
                         if (_promised and _promise_used < _nudge_cap and calls > 0
                                 and not spun
-                                and not _cut_pieces
+                                and not _cut_pieces and not _textcall
                                 and len(_promise) <= _INTENT_MAX_CHARS
                                 and not _promise.endswith("?")
                                 and steps < max_steps
@@ -31072,7 +31166,9 @@ class Agent:
                         # Asked to act once already and still ending on an intention: say
                         # so. A run that COMPLIED after the ask (wrote its report with what
                         # it had) is delivered exactly as written.
-                        if ((_promise_used >= _nudge_cap and _promised)
+                        if _textcall and _nudge_cap and _textcall_used >= _nudge_cap:
+                            answer = _annotate_textcall(answer, calls)
+                        elif ((_promise_used >= _nudge_cap and _promised)
                                 or (calls == 0 and _nudge_cap
                                     and (_no_call_used >= _nudge_cap
                                          or _promise_used >= _nudge_cap))):
@@ -33055,7 +33151,7 @@ class RunReporter:
         if not self.dest.has_human:
             return CONFIG["agent"].get("confirm_without_door", "decline") == "allow"
         subj = str(subject or "").strip()
-        shown = scrub(str(command or "").strip())[:120]
+        shown = scrub(" ".join(str(command or "").split()))[:160]
         ok_pre, why = confirm_preapproved(self.session_key, subj or None)
         if ok_pre:
             # The line names WHAT is running and WHY it was not asked again: a bare
@@ -33065,16 +33161,20 @@ class RunReporter:
                        f"✅ {why} - {'allowed: ' if subj else 'running: '}{shown}\n"
                        f"   (`tinycmdr approvals clear` asks again from now on)")
             return True
+        detail_body = scrub(str(command or "").strip())[:1100]
         if subj == "untrusted":
-            question = ("⚠️ The bot wants to %s. Allow it?\n"
+            body = re.sub(r"(?i)^after reading untrusted content[,:\s]+", "",
+                          detail_body).strip() or detail_body
+            question = ("⚠️ Approval required (after reading untrusted content). "
+                        "Allow it?\n"
+                        f"{body}\n"
                         "`session` = this conversation only · `always` = never ask again "
-                        "for actions after untrusted content (`tinycmdr approvals clear` to undo)"
-                        % str(command)[:300])
+                        "for actions after untrusted content (`tinycmdr approvals clear` to undo)")
         elif subj:
-            question = ("⚠️ The bot wants to %s. Allow it?\n"
+            question = ("⚠️ Approval required (local network access). Allow it?\n"
+                        f"{detail_body}\n"
                         "`session` = this conversation only · `always` = never ask again "
-                        "for this address (`tinycmdr approvals clear` to undo)"
-                        % str(command)[:300])
+                        "for this address (`tinycmdr approvals clear` to undo)")
         else:
             question = ("⚠️ This command matches a confirm-pattern. Allow it?\n"
                         f"```\n{str(command)[:800]}\n```\n"
@@ -36782,6 +36882,29 @@ def web_rename_session(key, title):
 
     return bool(_web_state(fn))
 
+
+def web_claim_session(key, client):
+    """Transfer an idle campaign's ownership to `client` so another authenticated
+    browser (e.g. a hub viewing a linked cohort box) can continue it. Refused while
+    another browser owns a live run in it."""
+    if not client:
+        return "client_required"
+    live = _web_active_run(key)
+    if live is not None:
+        owner = web_run_owner(live)
+        if owner and owner != client:
+            return "busy"
+
+    def fn(st):
+        for s in st["sessions"]:
+            if s.get("key") == key:
+                s["client"] = client
+                st["open"][client] = key
+                return True
+        return False
+
+    return "claimed" if _web_state(fn) else "missing"
+
 def web_delete_session(key):
     """Forget a conversation: the registry entry and every file that belongs to
     that key. Refused while a run is live in it - that run is still writing."""
@@ -39820,7 +39943,35 @@ async function openSession(key,quiet){
  if(my!==gen)return;
  if(!quiet)note('');
  await loadSessions();
+ const opened=sessions.filter(function(s){return s.key===key;})[0];
+ if(opened&&opened.owner==='other'){
+  if(opened.live){
+   note('this campaign is running in another browser (read-only until it finishes)',
+    ['New campaign',newConversation]);
+  }else if(!quiet){
+   note('this campaign started in another browser — send a message to continue it here',
+    ['Continue here',async function(){
+     const cl=await claimSession(key);
+     if(cl.ok){note('');}
+     else{note('could not continue here: '+(cl.error||cl.status));}
+    }]);
+  }
+ }
  await attach();
+}
+function restoreDraft(t){
+ if(!t||inp.value)return;
+ inp.value=t;localStorage.fb_draft=t;
+ inp.style.height='auto';
+ inp.style.height=Math.min(inp.scrollHeight||0,240)+'px';
+ inp.focus();
+}
+async function claimSession(key){
+ if(!key)return {ok:false,status:400,error:'no campaign selected'};
+ const {status:code,j}=await post('/api/sessions',{op:'claim',key:key});
+ if(code!==200||j.error){return {ok:false,status:code,error:j.error||String(code)};}
+ if(Array.isArray(j.sessions)){sessions=j.sessions;renderRail();}
+ return {ok:true};
 }
 async function newConversation(){
  const r=await fetch('/api/sessions',{method:'POST',headers:H(),
@@ -40029,11 +40180,18 @@ async function send(){
  if(t==='/new chat'||t==='/new'){return newConversation();}
  if(t==='/stop'||t==='stop'){return stop();}
  if(t.startsWith('/')){                       // agent command, answered inline
-  const {status:code,j}=await post('/api/run',{message:t,session:sessionKey});
+  const cur=sessions.filter(function(s){return s.key===sessionKey;})[0];
+  if(cur&&cur.owner==='other'&&!cur.live){await claimSession(sessionKey);}
+  let {status:code,j}=await post('/api/run',{message:t,session:sessionKey});
+  if(code===403&&String(j.error||'').indexOf('another browser')>=0){
+   const cl=await claimSession(sessionKey);
+   if(cl.ok){({status:code,j}=await post('/api/run',{message:t,session:sessionKey}));}
+  }
   // The server's restart replies (the /restart and /update handlers) end "reload
   // this page after that" - versionCheck honours that instead of leaving an
   // instruction the person has to remember.
   if(String(j.reply||'').indexOf('Restarting')>=0){wantReload=true;}
+  if(code!==200){restoreDraft(t);}
   localRun(code===200?'say':'error',j.reply||j.error||'(no reply)');
   return;
  }
@@ -40043,26 +40201,50 @@ async function send(){
    note('the run had just finished - sent as a new message');
    runId=null;busy(false);return start(t);
   }
-  if(code!==200){note('could not steer: '+(j.error||code));return;}
+  if(code!==200){restoreDraft(t);note('could not steer: '+(j.error||code));return;}
   note('');                                   // the server echoes it; never locally
   return;
  }
  return start(t);
 }
 async function start(t){
- const {status:code,j}=await post('/api/run',{message:t,session:sessionKey});
+ const cur=sessions.filter(function(s){return s.key===sessionKey;})[0];
+ if(cur&&cur.owner==='other'&&!cur.live){
+  const pre=await claimSession(sessionKey);
+  if(!pre.ok&&pre.status===409){
+   restoreDraft(t);
+   note('could not send: '+(pre.error||pre.status),['New campaign',newConversation]);
+   return;
+  }
+ }
+ let {status:code,j}=await post('/api/run',{message:t,session:sessionKey});
+ if(code===403&&String(j.error||'').indexOf('another browser')>=0){
+  const cl=await claimSession(sessionKey);
+  if(cl.ok){
+   ({status:code,j}=await post('/api/run',{message:t,session:sessionKey}));
+  }else if(cl.status===409){
+   restoreDraft(t);
+   note('could not send: '+(cl.error||cl.status),['New campaign',newConversation]);
+   return;
+  }
+ }
  if(code===401){
    // The server wants a token and this browser does not have the right one: ask again,
    // once, instead of printing "unauthorized" at somebody who was never told what to
    // type - and hand it over the boot's way, so the cookie is the login (the token is
    // never written to localStorage).
+   restoreDraft(t);
    token='';
    if(!askToken(true)){note('no token given - this install needs one (.env: TINYCMDR_WEB_TOKEN)');return;}
    if(await handOver()){note('token accepted - try that again');}
    else{note('that token was not accepted - check the TINYCMDR_WEB_TOKEN line in .env');}
    return;
  }
- if(code!==200||j.error){note('could not send: '+(j.error||code));return;}
+ if(code!==200||j.error){
+  restoreDraft(t);
+  note('could not send: '+(j.error||code));
+  return;
+ }
  if(j.immediate){localRun('say',j.reply);return;}
  runId=j.run_id;fails=0;busy(true);setStage('working','starting');
  note(j.steered?'a run was already going - that message went into it as a steer':'');
@@ -42616,6 +42798,25 @@ def run_webui():
                     made = web_new_session(client, (body.get("title") or "").strip()[:80])
                     log.info("web conversation %s created", made)
                     self._json({"key": made, "sessions": web_sessions(client)})
+                    return
+                if op == "claim":
+                    if not _web_key_ok(key) or web_entry(key) is None:
+                        self._json({"error": "no such campaign"}, 404)
+                        return
+                    verdict = web_claim_session(key, client)
+                    if verdict == "client_required":
+                        self._json({"error": "a browser client id is required to "
+                                             "claim a campaign"}, 400)
+                        return
+                    if verdict == "busy":
+                        self._json({"error": "a run is still going in that campaign "
+                                             "in another browser - wait for it to "
+                                             "finish"}, 409)
+                        return
+                    if verdict != "claimed":
+                        self._json({"error": "no such campaign"}, 404)
+                        return
+                    self._json({"claimed": key, "sessions": web_sessions(client, True)})
                     return
                 if op in ("rename", "delete", "open"):
                     if not _web_key_ok(key) or web_entry(key) is None:

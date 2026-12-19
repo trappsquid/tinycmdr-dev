@@ -199,6 +199,35 @@ What this suite guards, in order of what would hurt most:
                   fb.AGENT._endpoint_window(_base) == 131072 and len(_asked) == 2, _asked)
             check("...whereas a REAL answer is kept for the long TTL",
                   fb.AGENT._endpoint_window(_base) == 131072 and len(_asked) == 2, _asked)
+
+            # _envelope() must also expire an 'assumed' fallback after WINDOW_MISS_TTL
+            # rather than pinning an 8K budget for the full 5-minute WINDOW_TTL when an
+            # endpoint returns 503 model_loading during warmup.
+            _saved_mct = fb.CONFIG["llm"].get("max_context_tokens")
+            try:
+                fb.CONFIG["llm"]["max_context_tokens"] = "auto"
+                fb.AGENT._window_cache = {}
+                fb.AGENT._envelope_cache = None
+                fb.AGENT._envelope_caches.clear()
+                _env_calls = []
+                fb._detect_window = lambda url, headers=None: (_env_calls.append(url) or 0)
+                _e1 = fb.AGENT._envelope("warmup-sess", endpoint=_base)
+                check("a failed probe produces an assumed envelope",
+                      _e1.get("source") == "assumed" and len(_env_calls) == 1, (_e1, _env_calls))
+                fb._detect_window = lambda url, headers=None: (_env_calls.append(url) or 262144)
+                _e2 = fb.AGENT._envelope("warmup-sess", endpoint=_base)
+                check("...kept inside WINDOW_MISS_TTL",
+                      _e2.get("source") == "assumed" and len(_env_calls) == 1, (_e2, _env_calls))
+                _aged = fb.now_mono() - fb.WINDOW_MISS_TTL - 1
+                fb.AGENT._window_cache[_root] = (_aged, 0)
+                fb.AGENT._envelope_cache["at"] = _aged
+                fb.AGENT._envelope_caches[("warmup-sess", _root)]["at"] = _aged
+                _e3 = fb.AGENT._envelope("warmup-sess", endpoint=_base)
+                check("...and after WINDOW_MISS_TTL _envelope re-probes and adopts 262144",
+                      _e3.get("source") == "server" and _e3.get("window") == 262144
+                      and len(_env_calls) == 2, (_e3, _env_calls))
+            finally:
+                fb.CONFIG["llm"]["max_context_tokens"] = _saved_mct
         finally:
             fb._detect_window = real_detect_miss
             fb.AGENT._window_cache = real_cache if real_cache is not None else {}

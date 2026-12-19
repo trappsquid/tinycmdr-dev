@@ -83,6 +83,16 @@ produces on a real box.
                   "a fenced tool-call object is detected")
             check(_looks("print(default_api.shell(command='ls'))"),
                   "the default_api transcription is detected")
+            check(_looks('Clicking now.[TOOL_CALLS]computer_use[ARGS]{"action": "click", "delivery_mode": "foreground}'),
+                  "malformed Mistral [TOOL_CALLS] markup is detected")
+            check(_looks('<|tool_call|>{"name":"shell","arguments":{"command":"ls"}}'),
+                  "delimited <|tool_call|> markup is detected")
+            check(_looks('<tool_call name="shell">'),
+                  "partial or attributed <tool_call tag is detected")
+            check(_looks('{"name": "shell", "arguments": {"command": "ls"}', {"shell"}),
+                  "bare malformed JSON naming an offered tool is detected")
+            check(not _looks('{"name": "widget", "arguments": {"x": 1}}', {"shell"}),
+                  "bare JSON for a non-tool name is not flagged")
             check(not _looks('```python\nprint("hello")\n```'),
                   "a code example is not a tool call")
             check(not _looks("I will check the logs now."),

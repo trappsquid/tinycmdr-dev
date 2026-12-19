@@ -251,7 +251,8 @@ const legionAdds = [];                 // every add-remote POST body the page se
 const legionUpdates = [];              // every update-remote POST body the page sent
 const legionRemovals = [];             // every remove-remote POST body the page sent
 const legionOpens = [];                // every open POST body the page sent
-const sessionOpens = [];               // every conversation the page opened on the host
+const sessionOpens = [];
+const sessionClaims = [];               // every conversation the page opened on the host
 const navigations = [];                // every in-tab link followed
 const openedLinks = [];                // every link opened in a new tab (cmd/ctrl-click)
 const modelPosts = [];                 // every model switch the header control sent
@@ -405,6 +406,16 @@ function fetchShim(url, opts) {
       }
       if (body.op === 'open') { sessionOpens.push(body.key);
                                return jres({ open: body.key }); }
+      if (body.op === 'claim') {
+        if (scenario.claim_busy) {
+          return Promise.resolve({ ok: false, status: 409,
+            json: () => Promise.resolve({ error: 'a run is still going in that campaign in another browser - wait for it to finish' }) });
+        }
+        sessionClaims.push(body.key);
+        const s = sessions.find((x) => x.key === body.key);
+        if (s) { s.owner = 'mine'; }
+        return jres({ claimed: body.key, sessions: sessions });
+      }
       if (body.op === 'rename') { return jres({ ok: true, sessions: sessions }); }
       if (body.op === 'delete') { return jres({ deleted: body.key, sessions: [] }); }
       return jres({ error: 'unknown op' });
@@ -572,6 +583,15 @@ function fetchShim(url, opts) {
   }
   if (url.indexOf('/api/stop') === 0) { return jres({ stopping: true }); }
   if (url.indexOf('/api/run') === 0) {
+    if (scenario.run_error_status) {
+      return Promise.resolve({ ok: false, status: scenario.run_error_status,
+        json: () => Promise.resolve({ error: scenario.run_error_text || 'server error' }) });
+    }
+    const targetSess = sessions.find((x) => x.key === body.session);
+    if (targetSess && targetSess.owner === 'other') {
+      return Promise.resolve({ ok: false, status: 403,
+        json: () => Promise.resolve({ error: 'that campaign belongs to another browser on this host - you may read it in the shared view, not run in it' }) });
+    }
     // the real server answers a '/' command inline with a reply and starts no run -
     // the page's command path posts to the same route (its comment says so)
     if (body.message && body.message[0] === '/') {
@@ -832,6 +852,7 @@ async function main() {
     legionRemovals: legionRemovals,
     legionOpens: legionOpens,
     sessionOpens: sessionOpens,
+    sessionClaims: sessionClaims,
     navigations: navigations,
     openedLinks: openedLinks,
     groups: (byId.sessions ? byId.sessions.children : [])

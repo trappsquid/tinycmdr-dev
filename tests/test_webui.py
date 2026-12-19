@@ -1773,6 +1773,32 @@ def main():
     check(req("POST", "/api/sessions", CA,
               json.dumps({"op": "open", "key": key_a}).encode())[0] == 200,
           "the owner still opens its own conversation")
+    # Claiming an IDLE campaign transfers ownership so an operator viewing a cohort
+    # box from another browser can continue it; a campaign with a live run owned by
+    # another browser refuses claim with 409 so live approvals/steers stay isolated.
+    key_claim = _mk(CA, "A's claimable")
+    check(req("POST", "/api/sessions", TOK,
+              json.dumps({"op": "claim", "key": key_claim}).encode())[0] == 400,
+          "claim requires a browser client id")
+    _live_run = fb._web_new_run(key_claim)
+    _live_run.client = "suiteA"
+    _busy_claim = req("POST", "/api/sessions", CB,
+                      json.dumps({"op": "claim", "key": key_claim}).encode())
+    check(_busy_claim[0] == 409 and fb.web_owner_of(key_claim) == "suiteA",
+          "claim refuses with 409 while another browser owns a live run",
+          (_busy_claim[0], _busy_claim[1][:90]))
+    _live_run.done = True
+    _ok_claim = req("POST", "/api/sessions", CB,
+                    json.dumps({"op": "claim", "key": key_claim}).encode())
+    check(_ok_claim[0] == 200 and fb.web_owner_of(key_claim) == "suiteB",
+          "claim transfers an idle campaign to the requesting browser",
+          (_ok_claim[0], fb.web_owner_of(key_claim)))
+    _run_claimed = probe("POST", "/api/run", CB,
+                         json.dumps({"message": "/tinycmdr help",
+                                     "session": key_claim}).encode())
+    check(_run_claimed[0] == 200,
+          "...and that browser can now run in the claimed campaign",
+          (_run_claimed[0], _run_claimed[2][:90]))
     # ...and a caller with no client header - the installer's probe, curl, a script -
     # keeps driving the shared conversation exactly as before.
     _cli = probe("POST", "/api/run", TOK, json.dumps({"message": "/tinycmdr help"}).encode())

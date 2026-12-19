@@ -4911,6 +4911,42 @@ def test_audit_regressions_truncated_call_cache_footer_fork_and_poll():
         fb.CONFIG["agent"]["loop_dedupe_after"] = _saved_dedupe
         fb.CONFIG["agent"]["loop_stop_repeats"] = _saved_lstop
 
+    # Mid-run malformed [TOOL_CALLS] markup (calls > 0) retries once in place and
+    # recovers when the next turn issues a valid tool call, instead of silently ending
+    # the run with raw markup as the final answer.
+    _mid_probe = TMP / "midrun_malformed_probe.txt"
+    _mid_probe.write_text("midrun-ok\n", encoding="utf-8")
+    _saved_nr = fb.CONFIG["agent"].get("nudge_retries")
+    try:
+        fb.CONFIG["agent"]["nudge_retries"] = 2
+        _m_out, _m_calls, _m_pay = _scripted_run([
+            _call_reply("m1", args={"path": str(_mid_probe)}),
+            {"role": "assistant", "content": (
+                'Selecting .NET now.[TOOL_CALLS]read_file[ARGS]'
+                '{"path": "broken_missing_quote}')},
+            _call_reply("m2", args={"path": str(_mid_probe)}),
+            {"role": "assistant", "content": "Finished cleanly after retry."},
+        ])
+        check("mid-run malformed [TOOL_CALLS] retries in place and recovers",
+              "Finished cleanly after retry." in _m_out and len(_m_pay) == 4
+              and any("did NOT run" in str(m.get("content") or "")
+                      for m in _m_pay[2]),
+              (_m_out[:120], len(_m_pay)))
+
+        # Retry cap prevents loops and visibly annotates exhaustion while preserving raw text.
+        fb.CONFIG["agent"]["nudge_retries"] = 1
+        _e_raw = '[TOOL_CALLS]read_file[ARGS]{"path": "still_broken}'
+        _e_out, _, _e_pay = _scripted_run([
+            _call_reply("e1", args={"path": str(_mid_probe)}),
+            {"role": "assistant", "content": _e_raw},
+            {"role": "assistant", "content": _e_raw},
+        ])
+        check("exhausted malformed tool-call retries cap cleanly and annotate stopped short",
+              len(_e_pay) == 3 and "stopped short" in _e_out and _e_raw in _e_out,
+              (len(_e_pay), _e_out[:200]))
+    finally:
+        fb.CONFIG["agent"]["nudge_retries"] = _saved_nr
+
 
 def main():
     # The chat-only tests are skipped when this build has no chat layer at all.

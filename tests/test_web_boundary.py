@@ -534,6 +534,50 @@ check("first post-untrusted action asks once with stable subject='untrusted'",
       fb._web_gate("shell", {"command": "curl https://docs.example/1"}, _taint_sctx) is None
       and len(_taint_asks) == 1 and _taint_asks[0][1] == "untrusted",
       _taint_asks)
+check("post-untrusted approval prompt includes the exact shell command",
+      "curl https://docs.example/1" in _taint_asks[0][0], _taint_asks[0][0])
+
+# Verify LAN and untrusted approval prompts show the exact command/URL and drop "The bot".
+_det_asks = []
+def _capture_door(question, subject=None):
+    _det_asks.append((question, subject))
+    return False
+_det_ctx = _ctx("detail-check")
+_det_ctx["confirm_cb"] = _capture_door
+fb._web_gate("fetch_url", {"url": "http://10.20.30.47:8081/v1/models"}, _det_ctx)
+fb._web_gate("shell", {"command": "curl -s http://10.20.30.47:8081/v1/models"}, _det_ctx)
+check("LAN fetch_url approval shows the full URL",
+      len(_det_asks) >= 1 and "http://10.20.30.47:8081/v1/models" in _det_asks[0][0],
+      _det_asks[:1])
+check("LAN shell approval shows the exact shell command",
+      len(_det_asks) >= 2 and "curl -s http://10.20.30.47:8081/v1/models" in _det_asks[1][0],
+      _det_asks[1:2])
+
+class _PromptDest:
+    name = "test"
+    has_human = True
+    wait_outcome = "answered"
+    def __init__(self):
+        self.asked = []
+    def ask(self, question, options=None, wait=0, label=None, kind=""):
+        self.asked.append(question)
+        return "no"
+    def line(self, kind, text, src="main"):
+        return "ref"
+
+_pdest = _PromptDest()
+_prep = fb.RunReporter(_pdest, "prompt-fmt")
+_long_cmd = "curl -s https://example.com/" + ("x" * 350)
+_prep.confirm("after reading untrusted content, run shell (network egress):\n```\n"
+              + _long_cmd + "\n```", subject="untrusted")
+_prep.confirm("reach 10.20.30.47, which is on this box's local network:\nfetch_url:\n```\n"
+              "http://10.20.30.47:8081/v1/models\n```", subject="lan:10.20.30.47")
+check("RunReporter.confirm omits 'The bot' and preserves the full command on untrusted prompts",
+      len(_pdest.asked) == 2 and "The bot" not in _pdest.asked[0]
+      and _long_cmd in _pdest.asked[0], _pdest.asked[:1])
+check("RunReporter.confirm omits 'The bot' and shows the URL on LAN prompts",
+      len(_pdest.asked) == 2 and "The bot" not in _pdest.asked[1]
+      and "http://10.20.30.47:8081/v1/models" in _pdest.asked[1], _pdest.asked[1:2])
 fb._web_ingest("more untrusted text https://evil.example/b",
                "https://evil.example/b", "web", _taint_sctx, remote=True)
 check("subsequent different post-untrusted actions do not re-ask after session approval",

@@ -1274,6 +1274,45 @@ def main():
     check("storage" in (names[1] or ""),
           f"...and the row stays put ({names})")
 
+    # Opening a cohort/other-browser idle campaign and clicking DISPATCH claims it
+    # automatically and sends the message instead of failing with 403 and losing text.
+    res = run_page({
+        "conversations": [{"key": "web-other1", "title": "other box campaign",
+                           "owner": "other", "live": None}],
+        "runs": [[["final", "continued ok"]]],
+        "steps": [
+            {"kind": "polls", "n": 3},
+            {"kind": "call", "fn": "openSession", "args": ["web-other1"], "polls": 3},
+            {"kind": "message", "text": "continue from hub", "polls": 6},
+        ],
+    }, script)
+    check(not res["errors"],
+          f"auto-claim send on idle other-browser campaign runs clean ({res['errors'][:1]})")
+    check(res.get("sessionClaims") == ["web-other1"],
+          f"sending in an idle other-browser campaign claims it first ({res.get('sessionClaims')})")
+    check(any("continued ok" in (r.get("text") or "") for r in (res.get("rendered") or [])),
+          f"...and dispatches the message cleanly ({res.get('rendered')})")
+
+    # When send fails (e.g. 409 active run in another browser), the typed draft is
+    # restored in the composer instead of silently disappearing.
+    res = run_page({
+        "conversations": [{"key": "web-other2", "title": "busy other campaign",
+                           "owner": "other", "live": None}],
+        "claim_busy": True,
+        "runs": [],
+        "steps": [
+            {"kind": "polls", "n": 3},
+            {"kind": "call", "fn": "openSession", "args": ["web-other2"], "polls": 3},
+            {"kind": "message", "text": "do not lose my message", "polls": 4},
+        ],
+    }, script)
+    check(not res["errors"],
+          f"failed send draft-restore scenario runs clean ({res['errors'][:1]})")
+    check(res.get("composer") == "do not lose my message",
+          f"a failed send restores the typed text in the composer ({res.get('composer')!r})")
+    check("another browser" in ((res.get("note") or {}).get("text") or ""),
+          f"...and shows why it could not send ({res.get('note')!r})")
+
     print(f"\n{'FAILED: ' + str(len(FAILS)) if FAILS else 'all page renderer checks passed'}")
     return 1 if FAILS else 0
 
