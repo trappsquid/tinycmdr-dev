@@ -5353,6 +5353,17 @@
       },
       "detail": "I replaced the DIY desktop automation code in tools/computer_use.py with a stdlib MCP JSON-RPC client driving the pinned cua-driver v0.76.3 binary across macOS, Windows, and Linux, added the shipped starter skill skills/computer-use/SKILL.md, added the tinycmdr computer-use CLI verb and text-only model vision warnings, and updated all three OS installers and docs.",
       "gate": "tests/test_delivery_surface.py, tests/test_console_window.py, tests/test_config_example.py, tests/test_authority_surface.py, tests/test_installer_unix.py, tests/test_installer_windows.py and tests/test_update_surface.py grade these invariants."
+    },
+    {
+      "id": "fleet-verbs-token-security-and-win-console-fixes",
+      "title": "direct fleet verbs, revolving token trims, security and harness fixes, and Windows hidden-console inheritance",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "822d60c",
+        "expect": "untagged"
+      },
+      "detail": "I added hosts and to <host> <message> fleet verbs across shell, CLI, chat, and web surfaces plus web.trusted_lan_cidrs, cut revolving token overhead across computer_use, stripped-reasoning compaction accounting, and mid-run spill/runway deltas, fixed Windows console window flashes across tinycmdr-supervise.py, _spawn_replacement, tools/process.py, tools/toolsmith.py, and tools/computer_use.py, and fixed tool, security, SSRF, patch, and agent-loop edge cases.",
+      "gate": "tests/test_console_window.py, tests/test_security_surface.py, tests/test_web_boundary.py, tests/test_tool_load_surface.py, tests/test_byte_surface.py, tests/test_verbs.py, tests/test_guard_battery.py, tests/test_envelope.py and tests/test_plan_surface.py grade these invariants."
     }
   ]
 }

@@ -5,6 +5,18 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.10] - 2026-12-18
+
+### Added
+- **Direct fleet messaging verbs and trusted LAN CIDRs:** I added `hosts` and `to <host> <message>` across shell, CLI, chat, and web surfaces so I can list and message linked cohort boxes over A2A without spending a local model turn, added Mattermost `/usage` and CLI `/reasoning` parity, and added optional `web.trusted_lan_cidrs` to pre-approve configured homelab subnets while keeping loopback and link-local metadata gated (tests/test_verbs.py, tests/test_webui.py, tests/test_web_boundary.py, tests/test_config_example.py).
+
+### Changed
+- **Lower revolving token overhead and quieter daemon caches:** I trimmed verbose descriptions in `tools/computer_use.py`, `plan`, and the skills index header, excluded wire-stripped historical `reasoning_content` from `_conversation_token_est` so thinking models do not compact prematurely, switched mid-run spill diffing to a structural signature and milestone-gated runway deltas, reused a single `memory_scan()` inside `static_context_block`, throttled identical stream deltas in `_on_delta`, bounded five global caches, expanded `search_files` directory ignores (`venv`, `dist`, `build`, `target`, `.next`), aligned `_WEB_CREDENTIAL_RX` with `_SECRET_COMMAND_RX`, allowed benign `printenv <VAR>` reads, and collapsed blank-line inflation in the Telegram lane (tests/test_envelope.py, tests/test_safety_surface.py, tests/test_plan_surface.py, tests/test_spill_state_surface.py, tests/test_web_boundary.py).
+
+### Fixed
+- **Windows console window flashes under `--web` and restarts:** I switched `tinycmdr-supervise.py`, `_spawn_replacement`, `tools/process.py`, and `tools/toolsmith.py` to launch sibling `python.exe` with `CREATE_NO_WINDOW` and `STARTUPINFO(SW_HIDE)` (removing `DETACHED_PROCESS` from replacement restarts) and added `STARTUPINFO(SW_HIDE)` to every Windows spawn in `tools/computer_use.py` and `_verify_release_signature` so console children inherit a hidden console instead of flashing empty `cmd` windows (tests/test_console_window.py, tests/test_process_surface.py).
+- **Tool, security, and agent-loop edge cases:** I hard-refused `_secret_path` writes in `tool_write_file` with `shell_guard` on `./tools/*.py` and post-gate `_note_written` tracking, scanned every script in `_script_run_refusal` for `block` hits before returning `confirm`, scrubbed active-turn `reasoning_content` and `memory update` tags, unwrapped NAT64, 6to4, and Teredo IPv6 addresses in private-address checks, bounded `_download` scheme and size, fixed `tool_skill` `show`/`get`/`open`, negative `tail` in `tool_read_file`, `cwd` in `tool_build_project`, bounded `_run_delegate_batch` shutdown, `tools/patch.py` POSIX mode preservation and overlapping `replace_all`, explicit `_operator`/`_harness` message tagging, `/responses` `tool_choice` forwarding, thread-safe multi-key `_envelope_caches`, per-endpoint streaming fallback, and per-turn empty-retry and routed-URL tracking (tests/test_security_surface.py, tests/test_web_boundary.py, tests/test_tool_load_surface.py, tests/test_byte_surface.py, tests/test_guard_battery.py).
+
 ## [1.2.9] - 2026-12-18
 
 ### Added
