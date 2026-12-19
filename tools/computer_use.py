@@ -71,13 +71,11 @@ from typing import Any, Callable, Optional
 
 NAME = "computer_use"
 DESCRIPTION = (
-    "Drive the desktop via cua-driver: screenshots, mouse, keyboard, scroll, "
-    "drag on macOS, Windows, and Linux. Background-first (routes input to the "
-    "target window without stealing the cursor or focus; escalate to "
-    "coordinate or delivery_mode='foreground' only when `verdict` tells you "
-    "to). Workflow: action='capture' (mode='som' default gives screenshot + "
-    "numbered elements), act by `element` index, re-capture or pass "
-    "capture_after=true. Run action='doctor' if anything is refused."
+    "Desktop GUI control via cua-driver (macOS/Windows/Linux): capture, click, "
+    "drag, scroll, type, key, set_value, clipboard, focus_app, doctor. "
+    "Background-first; start with action='capture' (mode='som'), act by "
+    "element #N, escalate to coordinate or delivery_mode='foreground' only "
+    "when verdict says so."
 )
 SCHEMA = {
     "type": "object",
@@ -102,66 +100,40 @@ SCHEMA = {
                 "focus_app",
                 "doctor",
             ],
-            "description": (
-                "Which action to perform. `capture`, `list_apps`, "
-                "`list_windows`, `wait` and `doctor` are read-only. Use "
-                "`set_value` for select/popup menus and sliders."
-            ),
+            "description": "Action (capture/list_apps/list_windows/wait/doctor are read-only; set_value for menus/sliders).",
         },
         "mode": {
             "type": "string",
             "enum": ["som", "vision", "ax"],
-            "description": (
-                "Capture mode. `som` (default): screenshot + numbered "
-                "interactable element list. `vision`: plain screenshot. "
-                "`ax`: accessibility tree only (no image; works with "
-                "text-only models)."
-            ),
+            "description": "capture mode: som (default, image+#N), vision (image), ax (tree only, text models).",
         },
         "app": {
             "type": "string",
-            "description": (
-                "Optional app name or bundle ID (e.g. 'Safari'). Omitted = "
-                "frontmost window. app='screen' = composited full-screen grab "
-                "(image only, no elements). app='desktop' = OS desktop/shell "
-                "surface (wallpaper icons, taskbar/Dock) with elements."
-            ),
+            "description": "App name/bundle ID (omit=frontmost, 'screen'=full grab, 'desktop'=OS desktop).",
         },
         "pid": {
             "type": "integer",
-            "description": (
-                "Optional exact process id for action='capture' (pair with "
-                "window_id)."
-            ),
+            "description": "Exact PID for capture (with window_id).",
         },
         "window_id": {
             "type": "integer",
-            "description": (
-                "Optional exact native window id from list_windows for "
-                "action='capture' (pair with pid)."
-            ),
+            "description": "Exact native window ID from list_windows (with pid).",
         },
         "element": {
             "type": "integer",
-            "description": (
-                "1-based element index #N from the last capture. Strongly "
-                "preferred over raw coordinates."
-            ),
+            "description": "1-based element #N from last capture (preferred over coordinate).",
         },
         "coordinate": {
             "type": "array",
             "items": {"type": "integer"},
             "minItems": 2,
             "maxItems": 2,
-            "description": (
-                "Coordinates [x, y] (top-left origin). Use only when no "
-                "element index is available or verdict recommends 'px'."
-            ),
+            "description": "Fallback [x, y] (top-left origin).",
         },
         "button": {
             "type": "string",
             "enum": ["left", "right", "middle"],
-            "description": "Mouse button (default 'left').",
+            "description": "Mouse button (default left).",
         },
         "modifiers": {
             "type": "array",
@@ -172,23 +144,23 @@ SCHEMA = {
                     "win", "windows", "super", "meta",
                 ],
             },
-            "description": "Modifier keys held during the action.",
+            "description": "Held modifier keys.",
         },
-        "from_element": {"type": "integer", "description": "Source #N (drag)."},
-        "to_element": {"type": "integer", "description": "Target #N (drag)."},
+        "from_element": {"type": "integer", "description": "Drag source #N."},
+        "to_element": {"type": "integer", "description": "Drag target #N."},
         "from_coordinate": {
             "type": "array",
             "items": {"type": "integer"},
             "minItems": 2,
             "maxItems": 2,
-            "description": "Source [x, y] (drag).",
+            "description": "Drag source [x, y].",
         },
         "to_coordinate": {
             "type": "array",
             "items": {"type": "integer"},
             "minItems": 2,
             "maxItems": 2,
-            "description": "Target [x, y] (drag).",
+            "description": "Drag target [x, y].",
         },
         "direction": {
             "type": "string",
@@ -197,61 +169,40 @@ SCHEMA = {
         },
         "amount": {
             "type": "integer",
-            "description": "Scroll wheel ticks (default 3, max 50).",
+            "description": "Scroll ticks (default 3, max 50).",
         },
         "text": {
             "type": "string",
-            "description": (
-                "type: text to type. clipboard: text to copy (omit to read)."
-            ),
+            "description": "Text to type, or clipboard text to copy (omit to read).",
         },
         "keys": {
             "type": "string",
-            "description": (
-                "Key combo, e.g. 'cmd+s', 'ctrl+alt+t', 'return', 'escape', "
-                "'tab', 'cmd+-'. Use '+' to combine."
-            ),
+            "description": "Key combo with '+' (e.g. cmd+s, return, escape).",
         },
         "value": {
             "type": "string",
-            "description": (
-                "set_value: display label for dropdowns/popups or value for "
-                "sliders/text fields."
-            ),
+            "description": "set_value target label or value.",
         },
         "seconds": {
             "type": "number",
-            "description": "wait: seconds to pause (max 30).",
+            "description": "wait seconds (max 30).",
         },
         "raise_window": {
             "type": "boolean",
-            "description": (
-                "focus_app only: if true, brings the window to front. "
-                "Default false (background routing)."
-            ),
+            "description": "focus_app: bring window to front (default false).",
         },
         "delivery_mode": {
             "type": "string",
             "enum": ["background", "foreground"],
-            "description": (
-                "For input actions: 'background' (default, no focus steal) or "
-                "'foreground' (briefly fronts the window; use only when "
-                "`verdict` recommends escalating)."
-            ),
+            "description": "Input routing: background (default) or foreground (on verdict escalation).",
         },
         "bring_to_front": {
             "type": "boolean",
-            "description": (
-                "Only valid with delivery_mode='foreground'. Invokes "
-                "cua-driver's standalone bring_to_front before the input."
-            ),
+            "description": "With delivery_mode='foreground', call bring_to_front first.",
         },
         "capture_after": {
             "type": "boolean",
-            "description": (
-                "Take a follow-up capture after a successful action and "
-                "include it in the response."
-            ),
+            "description": "Return a follow-up capture after action.",
         },
     },
     "required": ["action"],
@@ -490,6 +441,23 @@ def blocked_text(text: str) -> str:
 # ----------------------------------------------------------- platform utils --
 def _windows_hide_flags() -> int:
     return _CREATE_NO_WINDOW if IS_WIN else 0
+
+
+def _windows_hide_kwargs(win_override: Optional[bool] = None) -> dict[str, Any]:
+    """Subprocess kwargs (CREATE_NO_WINDOW + STARTUPINFO SW_HIDE) on Windows."""
+    win = IS_WIN if win_override is None else bool(win_override)
+    if not win:
+        return {}
+    kw: dict[str, Any] = {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", _CREATE_NO_WINDOW),
+    }
+    si_cls = getattr(subprocess, "STARTUPINFO", None)
+    if si_cls is not None:
+        si = si_cls()
+        si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 1)
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        kw["startupinfo"] = si
+    return kw
 
 
 def _spawn_group(win_override: Optional[bool] = None) -> dict[str, Any]:
@@ -765,8 +733,8 @@ def _run_quiet(argv: list[str], *, timeout: float = 10.0,
             errors="replace",
             timeout=timeout,
             env=env,
-            creationflags=_windows_hide_flags(),
             check=False,
+            **_windows_hide_kwargs(),
         )
     except swallow:
         return None
@@ -809,9 +777,9 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=_windows_hide_flags(),
                 timeout=KILL_GRACE,
                 check=False,
+                **_windows_hide_kwargs(),
             )
         with contextlib.suppress(Exception):
             proc.kill()
@@ -2882,7 +2850,7 @@ def _clipboard_action(text: Optional[str]) -> str:
     if IS_WIN:
         p = subprocess.run(
             ["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value ([Console]::In.ReadToEnd())"],
-            input=text, text=True, timeout=5.0, creationflags=_windows_hide_flags(), check=False)
+            input=text, text=True, timeout=5.0, check=False, **_windows_hide_kwargs())
         return json.dumps({"ok": p.returncode == 0, "length": len(text)})
     for cmd in (["wl-copy"], ["xclip", "-i", "-selection", "clipboard"],
                 ["xsel", "--clipboard", "--input"]):

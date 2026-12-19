@@ -124,7 +124,8 @@
     "host": "127.0.0.1",
     "port": 8790,
     "a2a_policy": "full",
-    "private_cidrs": []
+    "private_cidrs": [],
+    "trusted_lan_cidrs": []
   },
   "search": {
     "_comment": "Web search for the web_search tool. `providers` is tried in order; each entry names its own endpoint (url) and the .env variable that holds its key (api_key_env). ONE provider ships - anysearch, which answers without a key. A `searxng` entry pointing at a box on your LAN is the only shape whose traffic stays on your network, and it is added with `tinycmdr search add <url>` (nothing that needs a key is shipped: a host should never hold an entry it was not asked for). `allow_cloud_egress` is ON by default - a box with providers configured wants to search, and a silent refusal reads as a broken tool; set it false to REFUSE every off-LAN provider, which also refuses fetch_url for a URL off this network. A searxng provider never needs the flag. The installers ask (--search-egress), setup asks, and .env can carry TINYCMDR_SEARCH_EGRESS / TINYCMDR_SEARCH_PROVIDERS instead.",

@@ -476,8 +476,9 @@ def test_the_identity_files_take_the_same_question():
             made.append(target)
             out = fb.tool_write_file({"path": str(target), "content": "WIPED"},
                                      {"confirm_cb": door})
+            want_prefix = "REFUSED" if name == ".env" else "DECLINED"
             check("write_file on the bot's own %s is gated" % name,
-                  str(out).startswith("DECLINED"), str(out)[:140])
+                  str(out).startswith(want_prefix), str(out)[:140])
             check("...and %s was not replaced" % name,
                   "original" in target.read_text(encoding="utf-8"))
             shell = fb._prompt_surface_write("printf x > %s" % name)

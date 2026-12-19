@@ -11,6 +11,8 @@ happens.
 import difflib
 import os
 import re
+import stat
+import threading
 from pathlib import Path
 
 NAME = "patch"
@@ -73,19 +75,33 @@ def _spans_ci(text, needle):
 
 
 def _spans_lines(lines, old_lines, skip_blanks):
-    """[(first_line, last_line)] windows matching old_lines per line, edges and
-    indentation ignored. skip_blanks also tolerates blank lines inside the
+    """[(first_line, last_line)] non-overlapping windows matching old_lines per line,
+    edges and indentation ignored. skip_blanks also tolerates blank lines inside the
     block (the window then spans first..last matched line)."""
     want = [ln.strip() for ln in old_lines]
     if skip_blanks:
         want = [w for w in want if w]
+        if not want:
+            return []
         comp = [(i, ln.strip()) for i, ln in enumerate(lines) if ln.strip()]
-        return [(comp[j][0], comp[j + len(want) - 1][0])
-                for j in range(len(comp) - len(want) + 1)
-                if [c[1] for c in comp[j:j + len(want)]] == want] if want else []
-    return [(i, i + len(want) - 1)
-            for i in range(len(lines) - len(want) + 1)
-            if [ln.strip() for ln in lines[i:i + len(want)]] == want] if want else []
+        out, j, n = [], 0, len(want)
+        while j <= len(comp) - n:
+            if [c[1] for c in comp[j:j + n]] == want:
+                out.append((comp[j][0], comp[j + n - 1][0]))
+                j += n
+            else:
+                j += 1
+        return out
+    if not want:
+        return []
+    out, i, n = [], 0, len(want)
+    while i <= len(lines) - n:
+        if [ln.strip() for ln in lines[i:i + n]] == want:
+            out.append((i, i + n - 1))
+            i += n
+        else:
+            i += 1
+    return out
 
 
 def run(args, ctx):
@@ -196,12 +212,27 @@ def _finish(path, raw, before, out, strategy, count, enc="utf-8", ctx=None):
         return ("ERROR: %s is %s, which cannot carry %s (new_string). Convert the file "
                 "first, or write it with write_file." % (path, enc, points))
     backup = path.with_name(path.name + ".bak")
+    tmp = path.with_name(f"{path.name}.tmp-patch.{os.getpid()}.{threading.get_ident()}")
     try:
+        orig_mode = None
+        if os.name != "nt":
+            try:
+                orig_mode = stat.S_IMODE(path.stat().st_mode)
+            except OSError:
+                orig_mode = None
         backup.write_bytes(raw)               # byte-identical, or it is no backup
-        tmp = path.with_name(path.name + ".tmp-patch")
         tmp.write_bytes(data)                 # bytes: no newline translation, no re-encode
+        if orig_mode is not None:
+            try:
+                os.chmod(tmp, orig_mode)
+            except OSError:
+                pass
         os.replace(tmp, path)
     except OSError as e:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         return f"ERROR writing {path}: {e} (backup: {backup.name})"
     rows = []
     for line in difflib.unified_diff(

@@ -77,12 +77,14 @@ second half:
             FAILS.append(what)
 
 
-    def run_patch(path, old_string, new_string):
-        proc = subprocess.run([sys.executable, str(PATCH),
-                               "path=" + str(path),
-                               "old_string=" + old_string,
-                               "new_string=" + new_string],
-                              capture_output=True, text=True, timeout=60)
+    def run_patch(path, old_string, new_string, replace_all=False):
+        argv = [sys.executable, str(PATCH),
+                "path=" + str(path),
+                "old_string=" + old_string,
+                "new_string=" + new_string]
+        if replace_all:
+            argv.append("replace_all=true")
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
@@ -153,6 +155,23 @@ second half:
                   "ERROR" in out and "anchor" in out, out[:160])
             check("...and the file with the blank run is untouched",
                   blanks.read_bytes() == b"one\n\n\ttwo\n", blanks.read_bytes())
+
+            # repeating-line replace_all must not corrupt overlapping windows
+            rep = work / "repeat.txt"
+            rep.write_bytes(b"  a\n  a\n  a\n")
+            run_patch(rep, "a\na", "b\nb", replace_all=True)
+            check("repeating-line replace_all skips overlapping spans cleanly",
+                  rep.read_bytes() == b"b\nb\n  a\n", rep.read_bytes())
+
+            if os.name != "nt":
+                import stat as _stat
+                exe = work / "run.sh"
+                exe.write_bytes(b"#!/bin/sh\necho old\n")
+                os.chmod(exe, 0o755)
+                run_patch(exe, "echo old", "echo new")
+                check("patch preserves POSIX execute bit on patched files",
+                      bool(_stat.S_IMODE(exe.stat().st_mode) & 0o111),
+                      oct(_stat.S_IMODE(exe.stat().st_mode)))
 
             if FAILS:
                 print("\n%d FAILED: %s" % (len(FAILS), "; ".join(FAILS)))

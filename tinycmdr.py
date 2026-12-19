@@ -549,6 +549,7 @@ DEFAULT_CONFIG = {
         # them. A cohort that a hub only ever asks questions should hold this.
         "a2a_policy": "full",
         "private_cidrs": [],
+        "trusted_lan_cidrs": [],
     },
     "search": {
         # PROVIDERS, in order: the first that answers wins. `kind` picks the adapter,
@@ -1502,7 +1503,7 @@ _KNOWN_CONFIG_KEYS = {
     }),
     "web": frozenset({
         "a2a_policy", "enabled", "host",
-        "port", "private_cidrs", "token",
+        "port", "private_cidrs", "token", "trusted_lan_cidrs",
     }),
     "search": frozenset({
         "allow_cloud_egress", "max_results", "providers",
@@ -2460,6 +2461,7 @@ _PRIVATE_OVERLAY_SUFFIXES = (
     ".wg", ".vpn", ".mesh", ".priv", ".intranet", ".corp",
 )
 _PRIVATE_CIDR_CACHE = {"raw": None, "nets": ()}
+_TRUSTED_LAN_CIDR_CACHE = {"raw": None, "nets": ()}
 
 
 def _configured_private_nets():
@@ -2477,6 +2479,58 @@ def _configured_private_nets():
     _PRIVATE_CIDR_CACHE["raw"] = raw
     _PRIVATE_CIDR_CACHE["nets"] = tuple(nets)
     return _PRIVATE_CIDR_CACHE["nets"]
+
+
+def _configured_trusted_lan_nets():
+    """Operator-declared trusted homelab CIDRs from web.trusted_lan_cidrs."""
+    raw = tuple(str(x).strip()
+                for x in ((CONFIG.get("web") or {}).get("trusted_lan_cidrs") or ())
+                if str(x or "").strip())
+    if _TRUSTED_LAN_CIDR_CACHE["raw"] == raw:
+        return _TRUSTED_LAN_CIDR_CACHE["nets"]
+    nets = []
+    for item in raw:
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+    _TRUSTED_LAN_CIDR_CACHE["raw"] = raw
+    _TRUSTED_LAN_CIDR_CACHE["nets"] = tuple(nets)
+    return _TRUSTED_LAN_CIDR_CACHE["nets"]
+
+
+def _addr_in_trusted_lan(addr):
+    """True when addr sits in web.trusted_lan_cidrs and is not link-local/loopback."""
+    nets = _configured_trusted_lan_nets()
+    if not nets:
+        return False
+    try:
+        ip = _unwrap_embedded_ipv4(ipaddress.ip_address(str(addr).split("%", 1)[0]))
+    except ValueError:
+        return False
+    if ip.is_link_local or ip.is_loopback or ip.is_unspecified:
+        return False
+    return any(ip in net for net in nets)
+
+
+def _host_in_trusted_lan(host):
+    """True when host (literal IP or DNS name) resolves solely into web.trusted_lan_cidrs."""
+    nets = _configured_trusted_lan_nets()
+    if not nets:
+        return False
+    h = str(host or "").strip().strip("[]")
+    if not h:
+        return False
+    try:
+        ipaddress.ip_address(h.split("%", 1)[0])
+        return _addr_in_trusted_lan(h)
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(h, None)
+    except OSError:
+        return False
+    return bool(infos) and all(_addr_in_trusted_lan(str(info[4][0])) for info in infos)
 
 
 def _endpoint_config_entry(url):
@@ -2537,6 +2591,8 @@ def _is_local_url(url):
     now = now_mono()
     if hit is None or now - hit[1] > WINDOW_TTL:
         hit = (_host_is_local(host), now)
+        if len(_LOCAL_URL_CACHE) >= 512:
+            _LOCAL_URL_CACHE.pop(next(iter(_LOCAL_URL_CACHE)), None)
         _LOCAL_URL_CACHE[host] = hit
     return hit[0]
 
@@ -2588,6 +2644,25 @@ def _host_is_local(host):
     return all(_addr_is_local(str(info[4][0])) for info in infos)
 
 
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+
+
+def _unwrap_embedded_ipv4(ip):
+    """Return the embedded IPv4 address for mapped/NAT64/6to4/Teredo IPv6, else ip."""
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return ip
+    if ip.ipv4_mapped:
+        return ip.ipv4_mapped
+    if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL:
+        return ipaddress.IPv4Address(ip.packed[-4:])
+    if ip.sixtofour:
+        return ip.sixtofour
+    if ip.teredo:
+        return ip.teredo[1]
+    return ip
+
+
 def _addr_is_local(addr):
     """One resolved address: loopback, or an RFC 1918 / ULA / link-local range.
 
@@ -2596,16 +2671,14 @@ def _addr_is_local(addr):
     IPv6 link-local outside exactly `fe80` as REMOTE. That direction is the safe one - a
     local endpoint is withheld, never an off-LAN one sent - but an address is not its
     first characters. A zone id (`fe80::1%en0`, what Windows getaddrinfo returns) is
-    stripped first, and a mapped IPv4 is judged as that IPv4, the way the connection is
-    (BUG-27).
+    stripped first, and a mapped/NAT64/6to4/Teredo IPv4 is judged as that IPv4.
     """
     try:
         ip = ipaddress.ip_address(str(addr).split("%", 1)[0])
     except ValueError:
         return False
-    if getattr(ip, "ipv4_mapped", None):
-        ip = ip.ipv4_mapped
-    if ip.is_loopback or ip.is_link_local:
+    ip = _unwrap_embedded_ipv4(ip)
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
         return True
     # The ranges by their octets, not by network literals: RFC 1918 for IPv4, ULA
     # (fc00::/7) for IPv6. Deliberately NOT ipaddress's is_private - that taxonomy also
@@ -4080,15 +4153,16 @@ def _join_user_messages(a, b):
 def _operator_user(m):
     """True when a `user` message is one the OPERATOR wrote, not one the harness inserted.
 
-    The harness speaks as `user` too - the volatile state block, the carry banner,
-    tool-image notes, steering and nudge lines all begin with "[" or "SYSTEM:" - and
-    only the operator's own message marks the completed/in-flight boundary for the
-    reasoning policy (the trailing state block would otherwise make every tool round
-    look completed). Content that is not a string (the operator's own upload: rich
-    content parts) is operator-authored by construction.
+    Harness-authored `user` turns carry `_harness: True`, and operator-authored turns carry
+    `_operator: True` (both stripped before wire serialization). Untouched legacy dicts and
+    fixtures fall back to the prefix heuristic (`[` or `SYSTEM:`).
     """
     if not isinstance(m, dict) or m.get("role") != "user":
         return False
+    if m.get("_harness"):
+        return False
+    if m.get("_operator"):
+        return True
     content = m.get("content")
     if not isinstance(content, str):
         return True
@@ -4156,6 +4230,9 @@ def _messages_for_wire(messages, url):
     out = []
     changed = False
     for i, m in enumerate(messages):
+        if isinstance(m, dict) and any(str(k).startswith("_") for k in m):
+            m = {k: v for k, v in m.items() if not str(k).startswith("_")}
+            changed = True
         if isinstance(m, dict) and m.get("reasoning_content"):
             if not replay:
                 m = {k: v for k, v in m.items() if k != "reasoning_content"}
@@ -4321,6 +4398,8 @@ def _normalize_assistant_message(msg):
             if isinstance(_alt, (str, list)) and _alt:
                 msg["reasoning_content"] = _delta_text(_alt)
                 break
+    if isinstance(msg.get("reasoning_content"), str) and msg["reasoning_content"]:
+        msg["reasoning_content"] = scrub(msg["reasoning_content"])
     calls = msg.get("tool_calls")
     if not calls:
         legacy = msg.pop("function_call", None)
@@ -4853,7 +4932,7 @@ def _stream_chat(resp, cancel_event=None, idle_seconds=120, on_delta=None,
             pass
     msg = {"role": "assistant", "content": final_text}
     if reasoning:
-        msg["reasoning_content"] = "".join(reasoning)
+        msg["reasoning_content"] = scrub("".join(reasoning))
     if calls:
         _repair_doubled_calls(list(calls.values()))
         # Insertion order, not sorted(): the keys are heterogeneous now (an index, an
@@ -5403,6 +5482,8 @@ def _slots_probe_lock(root):
     with _SLOTS_CACHE_LOCK:
         lock = _SLOTS_PROBE_LOCKS.get(root)
         if lock is None:
+            if len(_SLOTS_PROBE_LOCKS) >= 128:
+                _SLOTS_PROBE_LOCKS.pop(next(iter(_SLOTS_PROBE_LOCKS)), None)
             lock = _SLOTS_PROBE_LOCKS[root] = threading.Lock()
         return lock
 
@@ -6661,6 +6742,12 @@ _SPILL_INDEX_ROWS = 12
 _SPILL_INDEX_CHARS = 2400
 
 
+def _spill_index_sig(session=None):
+    """Structural key for mid-run spill diffing (ignores relative minute age)."""
+    return tuple((e.get("id"), e.get("path"), e.get("chars"))
+                 for e in _spill_rows(session))
+
+
 def spill_index_block(session=None):
     """The index of THIS session's spills (newest last), or "" when there are none."""
     rows = _spill_rows(session)
@@ -6882,6 +6969,8 @@ def _patterns(kind):
                             "that itself repeats) - a match can stall the run; "
                             "rewrite it: %s", kind, pat[:100])
             made.append(re.compile(pat, re.IGNORECASE))
+        if len(_PATTERN_CACHE) >= 64:
+            _PATTERN_CACHE.pop(next(iter(_PATTERN_CACHE)), None)
         _PATTERN_CACHE[key] = got = made
     return got
 
@@ -11889,10 +11978,17 @@ def tool_shell(args, ctx):
     # One builder for both launch paths (this blocking one, and _shell_autobg via
     # ctx["shell_argv"]): the Windows UTF-8 lever and shell_strict_mode live in it.
     shell_argv = _shell_argv(command)
+    _cwd = None
+    if args.get("cwd"):
+        _cwd_p = _tool_path(str(args["cwd"]))
+        if not _cwd_p.is_dir():
+            return f"ERROR: cwd {_cwd_p} is not a directory."
+        _cwd = str(_cwd_p)
     try:
         scan_t0 = time.time()
+        _cwd_kw = {"cwd": _cwd} if _cwd else {}
         rc, stdout, stderr, timeout_hit = run_capture(
-            shell_argv, timeout, cancel=(ctx or {}).get("cancel_event"))
+            shell_argv, timeout, cancel=(ctx or {}).get("cancel_event"), **_cwd_kw)
         if cost_risk:
             charge_scan(ctx, time.time() - scan_t0)
         out = ""
@@ -13521,6 +13617,7 @@ def _script_run_refusal(command, subject, ctx):
     than stopping at the first benign file.
     """
     paths = _wrapped_script_files(command, (ctx or {}).get("session_key"))
+    first_confirm = None
     for path in paths:
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -13533,6 +13630,10 @@ def _script_run_refusal(command, subject, ctx):
         kind, why, line = risk
         if kind == "block":
             return _blocked_answer(why)
+        if first_confirm is None:
+            first_confirm = (why, path, line)
+    if first_confirm is not None:
+        why, path, line = first_confirm
         return endpoint_gate(subject, "%s - in %s: %s" % (why, path, line[:120]),
                              (ctx or {}).get("confirm_cb"))
     return None
@@ -14427,6 +14528,7 @@ def tool_search_files(args, ctx):
             # host and run, so a capped result is reproducible and has a stable next slice.
             dirnames[:] = sorted(d for d in dirnames if d not in
                                  (".git", "node_modules", "__pycache__", ".venv",
+                                  "venv", "dist", "build", "target", ".next",
                                   ".ssh", ".aws", ".gnupg"))
             for fn in sorted(filenames):
                 full = Path(dirpath) / fn
@@ -14661,8 +14763,9 @@ _WEB_PROTECTED_PATH_RX = re.compile(
     r"Startup[\\/]|CurrentVersion[\\/]Run")
 _WEB_CREDENTIAL_RX = re.compile(
     r"(?i)(?:\.env\b|\.ssh\b|id_rsa|id_ed25519|id_ecdsa|authorized_keys|"
-    r"known_hosts|\.netrc|\.git-credentials|credentials|secrets?|passwords?|"
-    r"keychain|\.pem\b|\.key\b|\.p12\b|\.pfx\b|shadow\b|/etc/passwd|config\.json|"
+    r"known_hosts|\.netrc|\.git-credentials|"
+    r"credentials\.json\b|secrets?\.(?:json|txt)\b|passwords?\.(?:txt|json)\b|"
+    r"keychain|\.pem\b|\.key\b|\.p12\b|\.pfx\b|/etc/shadow\b|config\.json|"
     r"printenv|(?<![/\\.\w-])env\b(?!\s+[A-Za-z_][A-Za-z0-9_]*=)|"
     r"/proc/[^\s]*/environ|find-(?:generic|internet)-password|"
     r"Get-ChildItem\s+env:|Get-Item\s+env:)")
@@ -14838,8 +14941,8 @@ def _addr_may_be_private(addr):
         ip = ipaddress.ip_address(str(addr).split("%", 1)[0])
     except ValueError:
         return True
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        ip = _unwrap_embedded_ipv4(ip)
     return bool(ip.is_private or ip.is_loopback or ip.is_link_local
                 or ip.is_unspecified or ip.is_reserved or ip.is_multicast
                 or ip in _CGNAT_NET
@@ -15107,6 +15210,8 @@ def _web_lan_subject(host):
 
 def _web_host_approved(host, session_key=None):
     """True when the operator already allowed this address, here or for ever."""
+    if _host_in_trusted_lan(host):
+        return True
     return confirm_preapproved(session_key, _web_lan_subject(host))[0]
 
 
@@ -15379,7 +15484,9 @@ _BENIGN_ENV_NAMES = (
 _BENIGN_ENV_READ_RX = re.compile(
     r"os\.environ\s*(?:\.get\(\s*(['\"])(%s)\1\s*(?:,[^)]*)?\)"
     r"|\[\s*(['\"])(%s)\3\s*\])"
-    % ("|".join(_BENIGN_ENV_NAMES), "|".join(_BENIGN_ENV_NAMES)))
+    r"|(?:(?<=^)|(?<=[;&|\s]))printenv\s+(?:%s)(?=$|[\s;&|])"
+    % ("|".join(_BENIGN_ENV_NAMES), "|".join(_BENIGN_ENV_NAMES),
+       "|".join(_BENIGN_ENV_NAMES)))
 
 
 def _secret_path(path):
@@ -15642,7 +15749,11 @@ def tool_read_file(args, ctx):
         # Bounded on purpose: read_text() on a big file put 2-3x its size in RAM (the
         # string, then splitlines() as a second copy). a bot account died at its 32 GiB cgroup
         # cap doing forensics on exactly this box's logs (2026-09-19).
-        want_tail = bool(int(args.get("tail") or 0))
+        tail_req = int(args.get("tail") or 0)
+        if tail_req < 0:
+            return (f"ERROR: tail must be a positive line count (got {tail_req}). "
+                    f"Use tail=N for the last N lines, or offset=0 for the start.")
+        want_tail = bool(tail_req)
         offset_req = int(args.get("offset") or 0)
         if offset_req < 0:
             # The schema says "start line (0-based)". A negative one silently read from
@@ -15656,11 +15767,12 @@ def tool_read_file(args, ctx):
         # whole file - `offset=10, limit=2` of a 28.6 MiB file answered with lines
         # 432238-432239 under a header claiming 10-12.
         text, cut, cap_note = _read_capped(path, from_end=want_tail, strict=True)
-        _receipt_record(path, text, ctx)
+        if not cut:
+            _receipt_record(path, text, ctx)
     except Exception as e:
         return f"ERROR reading {path}: {e}"
     lines = text.splitlines()
-    tail = int(args.get("tail") or 0)
+    tail = tail_req
     if tail:
         selected = lines[-tail:]
         # A cut read's `len(lines)` is the window covered, NOT the file's line count.
@@ -15808,6 +15920,9 @@ def tools_dir_verdict(path=None):
 @serialized_by_path
 def tool_write_file(args, ctx):
     path = _tool_path(args["path"])
+    if _secret_path(path):
+        return ("REFUSED: %s is a credential file. The model may not write "
+                "secrets; the operator sets them with the token/config doors." % path)
     _content = args.get("content") or ""
     refusal = confirm_gate(_content, "write_file %s" % path, ctx)
     if refusal:
@@ -15815,16 +15930,25 @@ def tool_write_file(args, ctx):
     refusal = _script_write_gate(path, _content, "write_file %s" % path, ctx)
     if refusal:
         return refusal
-    _note_written(path, ctx)
     refusal = _surface_write_gate(path, "write_file", ctx)
     if refusal:
         return refusal
     refusal = _tools_dir_write_gate(path, ctx)
     if refusal:
         return refusal
+    try:
+        if (Path(path).expanduser().resolve(strict=False).parent
+                == Path(REGISTRY.tools_dir).resolve()
+                and Path(path).suffix.lower() == ".py"):
+            refusal = shell_guard(_content, ctx, subject="write_file %s" % path)
+            if refusal:
+                return refusal
+    except (OSError, RuntimeError):
+        pass
     refusal = _protected_write_gate(path, "write_file", ctx)
     if refusal:
         return refusal
+    _note_written(path, ctx)
     # A write that reached here through the confirm tier was APPROVED by the operator: say
     # so, because the model cannot see the question and the operator wants to read that it
     # was asked (drive, 2026-09-23: a `.cmd` payload matched confirm_patterns and the run
@@ -15856,18 +15980,17 @@ def tool_write_file(args, ctx):
             _p = _p.parent
         path.parent.mkdir(parents=True, exist_ok=True)
         backup = None
+        if path.exists() and not path.is_file():
+            # A device, FIFO or socket: the atomic replace below swaps the directory
+            # entry, which would REPLACE the node, and an in-place write/append could
+            # block for ever on a FIFO. Loud, and the shell can still write into it.
+            return (f"ERROR: {path} exists and is not a regular file (device, FIFO "
+                    f"or socket); write_file writes regular files - use the shell "
+                    f"(e.g. `... > {path.name}`) if you mean to write into it.")
         if args.get("append"):
             with path.open("a", encoding="utf-8", newline="") as f:
                 f.write(args["content"])
         else:
-            if path.exists() and not path.is_file():
-                # A device, FIFO or socket: the atomic replace below swaps the directory
-                # entry, which would REPLACE the node, and the old in-place write could
-                # block for ever on a FIFO (A-2026-10-08-107). Loud, and the shell can
-                # still write into it deliberately.
-                return (f"ERROR: {path} exists and is not a regular file (device, FIFO "
-                        f"or socket); write_file replaces regular files - use the shell "
-                        f"(e.g. `... > {path.name}`) if you mean to write into it.")
             if path.exists() and not args.get("no_backup"):
                 backup = _keep_backup(path)
             # Atomic replace, like edit_file: open("w") truncated the destination before a
@@ -15880,7 +16003,8 @@ def tool_write_file(args, ctx):
         _changes_capture(path, "write_file", ctx, _before, _existed)
         # A landed write ends any no-op streak on this path (the edit tool's guard).
         _edit_noop_clear(path, ctx)
-        _receipt_record(path, _content, ctx)
+        if not args.get("append"):
+            _receipt_record(path, _content, ctx)
         note = verify_note(path)
         # MEASURED 2026-09-25 on a Windows install: an LF-only .ps1, .cmd and .bat all
         # RAN (including a .cmd with an if/else block and a goto/label), so the flat "it will
@@ -17422,13 +17546,20 @@ def tool_memory(args, ctx):
         if body is not None and len(str(body)) > cap:
             return ("ERROR: that body is %d chars and the per-concept limit is %d."
                     % (len(str(body)), cap))
+        raw_tags = args.get("tags")
+        if isinstance(raw_tags, str):
+            upd_tags = scrub(raw_tags)
+        elif isinstance(raw_tags, (list, tuple)):
+            upd_tags = [scrub(t) if isinstance(t, str) else t for t in raw_tags]
+        else:
+            upd_tags = raw_tags
         try:
             out = memory_update_concept(
                 c["id"], body=None if body is None else scrub(str(body)),
                 title=" ".join(scrub(str(args.get("title") or "")).split()) or None,
                 description=(" ".join(scrub(str(args.get("description") or "")).split())
                              if args.get("description") is not None else None),
-                tags=args.get("tags"), stale_after=args.get("stale_after"), actor=actor)
+                tags=upd_tags, stale_after=args.get("stale_after"), actor=actor)
         except ValueError as e:
             return "ERROR: %s" % e
         memory_index_update()
@@ -19946,20 +20077,44 @@ def _run_delegate_batch(items, context, ctx, capabilities="read"):
     log.info("delegating %d task(s) with %d worker(s), capabilities=%s "
              "(endpoint slots: %s)", len(clean), workers, capabilities, slots)
     results = [None] * len(clean)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    _def_to = float(CONFIG["agent"].get("subagent_timeout_seconds") or 900)
+    _max_item_to = max(
+        (float(it.get("timeout_seconds") or _def_to) for it in clean),
+        default=_def_to)
+    _waves = max(1, (len(clean) + workers - 1) // workers)
+    _batch_to = max(60.0, _max_item_to * _waves + 30.0)
+    pool = ThreadPoolExecutor(max_workers=workers)
+    _timed_out = False
+    try:
         futs = {pool.submit(_run_delegate_one, str(it.get("task")), context,
                             it.get("model"), it.get("timeout_seconds"), ctx,
                             capabilities): i
                 for i, it in enumerate(clean)}
-        for fut in as_completed(futs):
-            i = futs[fut]
-            try:
-                results[i] = fut.result()
-            except OperatorStop:
-                results[i] = "STOPPED by the operator: this sub-agent was aborted."
-            except Exception as e:          # noqa: BLE001 - one child must not sink the batch
-                results[i] = ("ERROR: sub-agent %d crashed: %s: %s"
-                              % (i + 1, type(e).__name__, e))
+        try:
+            for fut in as_completed(futs, timeout=_batch_to):
+                i = futs[fut]
+                try:
+                    results[i] = fut.result()
+                except OperatorStop:
+                    results[i] = "STOPPED by the operator: this sub-agent was aborted."
+                except Exception as e:          # noqa: BLE001 - one child must not sink the batch
+                    results[i] = ("ERROR: sub-agent %d crashed: %s: %s"
+                                  % (i + 1, type(e).__name__, e))
+        except TimeoutError:
+            _timed_out = True
+            for fut, i in futs.items():
+                if results[i] is None:
+                    if fut.done():
+                        try:
+                            results[i] = fut.result()
+                        except Exception as e:   # noqa: BLE001
+                            results[i] = ("ERROR: sub-agent %d crashed: %s: %s"
+                                          % (i + 1, type(e).__name__, e))
+                    else:
+                        results[i] = ("ERROR: sub-agent %d timed out after %ds."
+                                      % (i + 1, int(_batch_to)))
+    finally:
+        pool.shutdown(wait=not _timed_out, cancel_futures=_timed_out)
     rendered = []
     for i, (it, res) in enumerate(zip(clean, results)):
         label = str(it.get("name") or "").strip() or ("task %d" % (i + 1))
@@ -20360,7 +20515,7 @@ def _exit_code_of(text):
     return int(m.group(1)) if m else None
 
 
-def _run_capture_tool(command, timeout, ctx):
+def _run_capture_tool(command, timeout, ctx, cwd=None):
     """Run a command through the ONE shell door, blocking to its exit.
 
     `wait=True` is load-bearing: a check that outlived agent.auto_background_seconds
@@ -20371,14 +20526,17 @@ def _run_capture_tool(command, timeout, ctx):
         seconds = max(1, int(timeout))
     except (TypeError, ValueError):
         seconds = int(CONFIG["agent"].get("shell_timeout") or 300)
-    return tool_shell({"command": command, "timeout": seconds, "wait": True,
-                       "raw": True,
-                       # The summary tools need the CAUSE lines, and the shell's normal cap
-                       # keeps head+tail: on a 10-failure run the tenth FAIL line sat in the
-                       # dropped middle, so `run_tests` could not keep every failing test
-                       # name (its own acceptance rule). A larger raw window here is the
-                       # input to a bounded summary, not what reaches the model.
-                       "_output_limit": 200000}, ctx or {})
+    call_args = {"command": command, "timeout": seconds, "wait": True,
+                 "raw": True,
+                 # The summary tools need the CAUSE lines, and the shell's normal cap
+                 # keeps head+tail: on a 10-failure run the tenth FAIL line sat in the
+                 # dropped middle, so `run_tests` could not keep every failing test
+                 # name (its own acceptance rule). A larger raw window here is the
+                 # input to a bounded summary, not what reaches the model.
+                 "_output_limit": 200000}
+    if cwd:
+        call_args["cwd"] = str(cwd)
+    return tool_shell(call_args, ctx or {})
 
 
 # Lines that name the cause in the output of the test/build runners a coding run meets.
@@ -20935,9 +21093,8 @@ def tool_build_project(args, ctx):
         return (f"ERROR: build_project could not recognize a build in {root}. Pass "
                 f"`command` (e.g. \"pyinstaller --onefile app.py\") or `kind` "
                 f"(python, cargo, dotnet, node, go).")
-    full = f'cd "{root}" && {command}'
     t0 = time.time()
-    out = _run_capture_tool(full, args.get("timeout"), ctx)
+    out = _run_capture_tool(command, args.get("timeout"), ctx, cwd=root)
     rc = _exit_code_of(out)
     seconds = time.time() - t0
     if rc is None:
@@ -21118,7 +21275,7 @@ def tool_skill(args, ctx):
         return ('ERROR: read needs a skill `name` - `skill {"action": "list"}` names '
                 'the runbooks this session can see.')
     sdir = match[0]["dir"]
-    if action == "read":
+    if action in ("read", "show", "get", "open"):
         text = _read_text_any(sdir / "SKILL.md")
         # A prose runbook transfers as text; the tools it names do not. Handed over
         # without that, a dropped-in runbook written for another harness reads as
@@ -21764,15 +21921,22 @@ def _schema(description, properties, required):
 # run stopped, so the job sat until the operator replied. The abstract rule ("permission
 # for the job") did not land - the tool description and doctrine now NAME the pattern.
 
-_ASK_LOCKS = {}
+_ASK_LOCKS = weakref.WeakValueDictionary()
+_ASK_LOCKS_RECENT = deque(maxlen=256)
 _ASK_LOCKS_GUARD = threading.Lock()
 _ASK_ANSWERED = {}              # session key -> {"answer", "at"} for the run's own history
 _ASK_PENDING = {}               # session key -> the question a run is parked on
 
 
 def _ask_lock(session_key):
+    k = session_key or ""
     with _ASK_LOCKS_GUARD:
-        return _ASK_LOCKS.setdefault(session_key or "", threading.RLock())
+        lk = _ASK_LOCKS.get(k)
+        if lk is None:
+            lk = threading.RLock()
+            _ASK_LOCKS[k] = lk
+        _ASK_LOCKS_RECENT.append(lk)
+        return lk
 
 
 def _ask_wait_cap():
@@ -22330,8 +22494,7 @@ CORE_TOOLS = {
     "plan": {
         "fn": tool_plan,
         "schema": _schema(
-            "Track run plan (set/show/doing/done/blocked/drop/note/clear); "
-            "revise or drop steps instead of appending.",
+            "Track run plan; revise or drop steps instead of appending.",
             {"action": {"type": "string",
                         "enum": ["set", "show", "doing", "done", "blocked", "drop",
                                  "note", "clear"]},
@@ -24317,6 +24480,8 @@ def note_schema_transition(session_key, schemas):
         key = session_key or ""
         with _WIRE_TOOLS_LOCK:
             before = _WIRE_TOOLS_LAST.get(key)
+            if len(_WIRE_TOOLS_LAST) >= 512 and key not in _WIRE_TOOLS_LAST:
+                _WIRE_TOOLS_LAST.pop(next(iter(_WIRE_TOOLS_LAST)), None)
             _WIRE_TOOLS_LAST[key] = names
         if before is None:
             return                       # the session's first request: nothing has drifted
@@ -24926,16 +25091,14 @@ def static_context_block(compact=False):
         # prompt unflagged for as long as that lasted (A-2026-10-08-142). The render is
         # bounded by the concept cap; index.md stays the mutation-written browse copy for
         # humans and the other consumers.
-        index = memory_index_render()
-        if compact and len(index) > 0:
-            # Small windows get titles: the descriptions are one `memory list` away, and
-            # keeping every concept named beats a head-cut (C-2026-12-06-41).
-            index = memory_index_render(compact=True)
+        concepts = memory_scan()
+        index = memory_index_render(concepts=concepts, compact=compact)
         if len(index) > cap:
             # A read path never rewrites the bundle (the notes.md lesson). Prefer a
             # compact title index that keeps EVERY concept over a head-cut that silently
             # drops whole sections; fall back to the cut only when even titles overflow.
-            compact_render = memory_index_render(compact=True)
+            compact_render = (index if compact
+                              else memory_index_render(concepts=concepts, compact=True))
             _total_n = len(re.findall(r"(?m)^\* \[", index))
             _key = (len(index), cap, _total_n)
             if len(compact_render) <= cap:
@@ -25042,15 +25205,18 @@ def volatile_context(state_marker=True, session_key=None, atlas=False, shell=Fal
             calls_now = int(st.get("calls") or 0)
             max_steps = max(1, int(CONFIG["agent"].get("max_steps") or 40))
             pct = int(100 * calls_now / max_steps)
-            bucket = max((pct // 25) * 25 if pct >= 50 else 0, (calls_now // 5) * 5)
+            bucket = 90 if pct >= 90 else (pct // 25) * 25
             drift_due = bool(st.get("plan") and not st.get("derived")
-                             and int(st.get("calls_since_plan") or 0)
-                             >= int(CONFIG["agent"].get("plan_drift_after") or 8))
+                             and (calls_now - int(st.get("progress_at") or 0)
+                                  >= int(CONFIG["agent"].get("plan_drift_after") or 8)
+                                  or int(st.get("nudges") or 0)
+                                  != int(st.get("_last_nudges_shown") or 0)))
             if (cur_plan != st.get("_last_plan_shown", "")
                     or bucket != int(st.get("_last_runway_bucket") or 0)
                     or drift_due):
                 st["_last_plan_shown"] = cur_plan
                 st["_last_runway_bucket"] = bucket
+                st["_last_nudges_shown"] = int(st.get("nudges") or 0)
                 run = run_block(session_key)
                 if run:
                     parts.append(run)
@@ -25058,10 +25224,12 @@ def volatile_context(state_marker=True, session_key=None, atlas=False, shell=Fal
     if spill:
         if not mid_run:
             parts.append(spill)
-        elif st is None or spill != st.get("_last_spill_shown", ""):
-            if st is not None:
-                st["_last_spill_shown"] = spill
-            parts.append(spill)
+        else:
+            spill_sig = _spill_index_sig(session_key)
+            if st is None or spill_sig != st.get("_last_spill_sig"):
+                if st is not None:
+                    st["_last_spill_sig"] = spill_sig
+                parts.append(spill)
     _jobs = settled_jobs_block()
     if _jobs:
         parts.append(_jobs)
@@ -25540,13 +25708,9 @@ def build_system_prompt(subagent=False, compact=False):
                     kept.append(r)
                 rows = kept + ["... +%d more skills (`skill` action=list names them)"
                                % (len(names) - len(kept))]
-        skills_block = ("\nProse skills installed (runbooks of local procedures "
-                        "and hard-won warnings — read the relevant one with the "
-                        "`skill` tool BEFORE working in its domain; a skill is a "
-                        "runbook, not a tool, so an inventory asked for TOOLS names "
-                        "tools only, never skill names). If a skill's globs match the "
-                        "path or command you are about to touch, read that runbook "
-                        "first:\n" + "\n".join(rows) + "\n")
+        skills_block = ("\nProse skills installed (a skill is a runbook, not a tool — "
+                        "read via `skill` before working in its domain or matching globs):\n"
+                        + "\n".join(rows) + "\n")
     # Measured 2026-09-29: a 108-chapter rewrite made 24 model calls in one step and
     # generated 22,544 tokens to produce a 93-character reply, and a 39,011-word job still
     # took ~11 min per 1,400-word part. The tempting prompt line - "prose belongs in a
@@ -26806,7 +26970,8 @@ def _responses_escalation_url(url, body):
     return _responses_sibling_url(url)
 
 
-def responses_payload(model, messages, tools=None, max_output_tokens=None, stream=False):
+def responses_payload(model, messages, tools=None, max_output_tokens=None,
+                      stream=False, tool_choice=None):
     """A chat message history as an OpenAI Responses API request body.
 
     The Responses wire is not a renamed chat payload: `messages` becomes `input`, a
@@ -26894,6 +27059,8 @@ def responses_payload(model, messages, tools=None, max_output_tokens=None, strea
              "parameters": ((t.get("function") or {}).get("parameters")
                             if isinstance(t, dict) else None) or {}}
             for t in tools if isinstance(t, dict)]
+        if tool_choice:
+            payload["tool_choice"] = tool_choice
     if max_output_tokens:
         payload["max_output_tokens"] = int(max_output_tokens)
     if stream:
@@ -27663,6 +27830,8 @@ class Agent:
         self.histories = {}          # session_key -> list[message]
         self.locks = {}
         self._locks_guard = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._envelope_caches = {}   # (session_key, ep_root) -> env dict
         # session_key -> model name (via /model), reloaded from state.json so
         # a restart doesn't silently drop every conversation back to the
         # config default. _OverrideMap, not dict: _save_overrides merges only the
@@ -27922,11 +28091,11 @@ class Agent:
                                  prior_unfinished=_unfinished, question_consume=True)
             if st is not None:
                 st["_last_plan_shown"] = plan_render(session_key)
-                st["_last_spill_shown"] = spill_index_block(session_key)
+                st["_last_spill_sig"] = _spill_index_sig(session_key)
                 st["_last_mint_shown"] = mint_offer_line(session_key)
                 st["_last_runway_bucket"] = 0
             if v:
-                out.insert(len(out) - 1, {"role": "user", "content": v})
+                out.insert(len(out) - 1, {"role": "user", "content": v, "_harness": True})
             return attach_tool_images(out, session_key)
 
         if volatile_context is _ORIG_VOLATILE_CONTEXT:
@@ -27945,26 +28114,22 @@ class Agent:
         if out and out[-1].get("role") == "user":
             if str(out[-1].get("content") or "").startswith(_STATE_PREFIX):
                 return out
-            out.insert(len(out) - 1, {"role": "user", "content": v})
+            out.insert(len(out) - 1, {"role": "user", "content": v, "_harness": True})
             return attach_tool_images(out, session_key)
-        return attach_tool_images(out + [{"role": "user", "content": v}],
+        return attach_tool_images(out + [{"role": "user", "content": v, "_harness": True}],
                                   session_key)
 
-    def _conversation_token_est(self, messages):
+    def _conversation_token_est(self, messages, url=None):
         """Tokens the CONVERSATION costs: every message the budget may shrink.
 
-        The budget is window - static - reply, and `static` already counts the system
-        prompt + tool schemas, so messages[0] MUST NOT be counted again here. The old
-        `_messages_token_est(messages)` summed it, which over-counted every payload by
-        the whole system prompt (3,012 tokens measured) and made the budget mean
-        something other than what `static` described. Each message is counted as the
-        JSON the wire carries - the roles, keys and separators are real prompt tokens -
-        so this total is what the endpoint reads for this part of the request. The
-        system prompt is never dropped (compaction and force-shrink both refuse to
-        touch messages[0]), which is exactly why it belongs in `static` and not here.
+        Counts what the wire actually carries for this endpoint (excluding system
+        messages[0] and any historical reasoning_content that _messages_for_wire drops),
+        so stored thinking traces that will not ride the request do not trigger
+        premature deep compactions.
         """
+        wire_msgs = _messages_for_wire(messages, url or CONFIG["llm"]["base_url"])
         total = 0
-        for i, m in enumerate(messages):
+        for i, m in enumerate(wire_msgs):
             if i == 0 and m.get("role") == "system":
                 continue
             total += est_tokens(json.dumps(m))
@@ -27994,25 +28159,31 @@ class Agent:
         everything lives in one {server_root: (at, value)} map from here on."""
         now = now_mono()
         primary_root = _endpoint_root(CONFIG["llm"]["base_url"])
-        cache = getattr(self, "_window_cache", None)
-        if not isinstance(cache, dict):
-            # Set from outside this method: it is the primary endpoint's number. Adopt it
-            # as fresh (a 0.0 timestamp means "just stubbed"), so it is trusted now and
-            # still expires on the same TTL.
-            at = getattr(self, "_window_at", 0.0) or now
-            cache = ({primary_root: (at, cache)} if isinstance(cache, int) else {})
-            self._window_cache = cache
         root = _endpoint_root(url or CONFIG["llm"]["base_url"])
-        hit = cache.get(root)
-        if hit is not None:
-            # An empty answer expires fast: it means "ask again", not "no window".
-            _ttl = WINDOW_TTL if hit[1] else WINDOW_MISS_TTL
-            if now - hit[0] <= _ttl:
-                self._window_at = hit[0]
-                return hit[1]
+        with self._cache_lock:
+            cache = getattr(self, "_window_cache", None)
+            if not isinstance(cache, dict):
+                # Set from outside this method: it is the primary endpoint's number. Adopt it
+                # as fresh (a 0.0 timestamp means "just stubbed"), so it is trusted now and
+                # still expires on the same TTL.
+                at = getattr(self, "_window_at", 0.0) or now
+                cache = ({primary_root: (at, cache)} if isinstance(cache, int) else {})
+                self._window_cache = cache
+            hit = cache.get(root)
+            if hit is not None:
+                # An empty answer expires fast: it means "ask again", not "no window".
+                _ttl = WINDOW_TTL if hit[1] else WINDOW_MISS_TTL
+                if now - hit[0] <= _ttl:
+                    self._window_at = hit[0]
+                    return hit[1]
         value = _detect_window(url or CONFIG["llm"]["base_url"], self.headers)
-        cache[root] = (now, value)
-        self._window_at = now
+        with self._cache_lock:
+            cache = getattr(self, "_window_cache", None)
+            if not isinstance(cache, dict):
+                cache = {}
+                self._window_cache = cache
+            cache[root] = (now, value)
+            self._window_at = now
         return value
 
     def _prompt_profile(self, probe=True):
@@ -28066,13 +28237,21 @@ class Agent:
         base = str(endpoint or CONFIG["llm"]["base_url"])
         ep_root = _endpoint_root(base)
         now = now_mono()
-        cached = getattr(self, "_envelope_cache", None)
-        if (cached and cached.get("key") == session_key
-                and cached.get("endpoint") == ep_root
-                and now - cached.get("at", 0.0) <= WINDOW_TTL):
-            _PROMPT_ENV.window = int(cached.get("window") or 0)
-            _PROMPT_ENV.source = str(cached.get("source") or "")
-            return cached
+        with self._cache_lock:
+            cached = getattr(self, "_envelope_cache", None)
+            if cached is None:
+                self._envelope_caches.clear()
+            elif (isinstance(cached, dict) and cached.get("key") == session_key
+                    and cached.get("endpoint") == ep_root
+                    and now - cached.get("at", 0.0) <= WINDOW_TTL):
+                _PROMPT_ENV.window = int(cached.get("window") or 0)
+                _PROMPT_ENV.source = str(cached.get("source") or "")
+                return cached
+            hit = self._envelope_caches.get((session_key, ep_root))
+            if hit and now - hit.get("at", 0.0) <= WINDOW_TTL:
+                _PROMPT_ENV.window = int(hit.get("window") or 0)
+                _PROMPT_ENV.source = str(hit.get("source") or "")
+                return hit
         pinned = _context_window_override()
         if pinned:
             log.info("context: llm.context_window pins the window to %d", pinned)
@@ -28253,8 +28432,12 @@ class Agent:
                "answered": True if detected else _WINDOW_ANSWERED.get(ep_root),
                "window_profile": window_profile}
         env["_thread"] = threading.get_ident()   # whose answer this is: see _active_env
-        self._envelope_cache = env
-        self._window_at = now      # the same metadata read: one TTL, not two
+        with self._cache_lock:
+            self._envelope_cache = env
+            self._envelope_caches[(session_key, ep_root)] = env
+            if len(self._envelope_caches) > 64:
+                self._envelope_caches.pop(next(iter(self._envelope_caches)), None)
+            self._window_at = now      # the same metadata read: one TTL, not two
         # What THIS thread is building for: see _active_env.
         _PROMPT_ENV.window = int(window or 0)
         _PROMPT_ENV.source = str(source or "")
@@ -28835,8 +29018,11 @@ class Agent:
                          first[0])
         last_err = None
         fatal_notes = []
-        stream_on = bool(CONFIG["llm"].get("stream", True))
+        stream_cfg = bool(CONFIG["llm"].get("stream", True))
+        if usage is not None:
+            usage["last_escalated"] = False
         for url, ep_model, headers in endpoints:
+            stream_on = stream_cfg
             if url != self.llm_url:
                 # Visible in the log so "did that model switch take effect?"
                 # is answerable without guessing.
@@ -28881,7 +29067,8 @@ class Agent:
                 payload = responses_payload(
                     ep_model, _messages_for_wire(ep_messages, url),
                     tools=_wire_tools, max_output_tokens=cap or None,
-                    stream=bool(stream_on and url not in _STREAM_UNSUPPORTED))
+                    stream=bool(stream_on and url not in _STREAM_UNSUPPORTED),
+                    tool_choice=tool_choice)
                 cap_field = "max_output_tokens"
             else:
                 payload = {
@@ -29525,6 +29712,7 @@ class Agent:
                         escalated = True
                         if usage is not None:
                             usage["escalated"] = True
+                            usage["last_escalated"] = True
                         continue
                     elif not escalated:
                         # No larger call fits the budget. Saying nothing would look like
@@ -30020,6 +30208,8 @@ class Agent:
                          "content": system_prompt or build_system_prompt(
                              compact=self._prompt_profile())}]
             messages += hist
+            if messages and messages[-1].get("role") == "user":
+                messages[-1] = {**messages[-1], "_operator": True}
             # Carried tool results ride immediately before the CURRENT operator
             # request, not at index 1: at index 1 they changed the whole conversation
             # prefix on every run, and the endpoint re-read all of it. Here the older
@@ -30028,9 +30218,11 @@ class Agent:
             if _carried:
                 _at = next((i for i in range(len(messages) - 1, 0, -1)
                             if _operator_user(messages[i])), len(messages))
-                messages.insert(_at, {"role": "user", "content": _carried})
+                messages.insert(_at, {"role": "user", "content": _carried,
+                                      "_harness": True})
             if rich_content is not None:
-                messages[-1] = {"role": "user", "content": rich_content}
+                messages[-1] = {"role": "user", "content": rich_content,
+                                "_operator": True}
             ctx = {"shell": lambda c, **kw: tool_shell({"command": c, **kw}, ctx),
                    # A drop-in tool that starts its OWN process needs two things the shell
                    # tool already had: the box's real shell (measured 2026-09-25: `process`
@@ -30101,7 +30293,8 @@ class Agent:
                               "note": interim_cb, "narration": narration_cb,
                               "drop": narration_drop_cb,
                               "tool_done": progress_done_cb}}
-            _delta_gate = {"t": 0.0, "streamed": False, "reasoned": False}
+            _delta_gate = {"t": 0.0, "streamed": False, "reasoned": False,
+                           "last_r": "", "last_c": ""}
             _dropped_answers = []   # composed answers saved for lanes with no say_cb
 
             def _on_delta(st):
@@ -30112,22 +30305,27 @@ class Agent:
                 the operator can read the plan - and stop or steer it - while it is
                 being written rather than after it has run.
                 """
-                if st.get("reasoning_text") and reasoning_cb:
+                r_txt = st.get("reasoning_text")
+                if r_txt and reasoning_cb and (r_txt != _delta_gate["last_r"]
+                                               or st.get("final")):
                     # The model's private reasoning, streamed to the lanes that want
                     # it (`shows_reasoning`). It is where a MAX-thinking box spends
                     # the first 3-30 seconds, and no lane used to see any of it.
                     first_r = not _delta_gate["reasoned"]
                     _delta_gate["reasoned"] = True
+                    _delta_gate["last_r"] = r_txt
                     try:
-                        reasoning_cb(st["reasoning_text"], first_r)
+                        reasoning_cb(r_txt, first_r)
                     except Exception:
                         log.debug("reasoning_cb failed", exc_info=True)
-                if st.get("content"):
+                c_txt = st.get("content")
+                if c_txt and (c_txt != _delta_gate["last_c"] or st.get("final")):
                     first = not _delta_gate["streamed"]
                     _delta_gate["streamed"] = True
+                    _delta_gate["last_c"] = c_txt
                     if narration_cb:
                         try:
-                            narration_cb(st["content"], bool(st.get("final")), first)
+                            narration_cb(c_txt, bool(st.get("final")), first)
                         except Exception:
                             log.debug("narration_cb failed", exc_info=True)
                 if not progress_cb:
@@ -30197,7 +30395,7 @@ class Agent:
             _changes_clear(session_key)
             for _k in ("changes", "done_ok", "done_fail", "done_challenged",
                        "tests_last", "shell_mutations",
-                       "_last_plan_shown", "_last_spill_shown",
+                       "_last_plan_shown", "_last_spill_sig",
                        "_last_mint_shown", "_last_runway_bucket"):
                 _run.pop(_k, None)
             # Generated on the host, never shipped in a package. One stat per run once the
@@ -30291,6 +30489,9 @@ class Agent:
                                              atlas=want_facts, shell=want_facts)
                     try:
                         _delta_gate["streamed"] = False
+                        _delta_gate["reasoned"] = False
+                        _delta_gate["last_r"] = ""
+                        _delta_gate["last_c"] = ""
                         reply = self._chat(
                             self._payload(messages, session_key=session_key,
                                           atlas=want_facts, shell=want_facts),
@@ -30298,7 +30499,7 @@ class Agent:
                                            cancel_event=cancel_event,
                                            on_delta=_on_delta,
                                            session_key=session_key)
-                        _surface_model_notices(CONFIG["llm"].get("base_url"), say_cb)
+                        _surface_model_notices(_routed_endpoint_url(model), say_cb)
                     except OperatorStop as e:
                         status = "cancelled"
                         log.info("[%s] stopped by the operator during the model call: %s",
@@ -30322,6 +30523,9 @@ class Agent:
                                 usage.get("context_retries", 0) + 1)
                         try:
                             _delta_gate["streamed"] = False
+                            _delta_gate["reasoned"] = False
+                            _delta_gate["last_r"] = ""
+                            _delta_gate["last_c"] = ""
                             reply = self._chat(
                                 self._payload(messages, session_key=session_key,
                                               atlas=want_facts, shell=want_facts),
@@ -30329,7 +30533,7 @@ class Agent:
                                 cancel_event=cancel_event,
                                 on_delta=_on_delta,
                                 session_key=session_key)
-                            _surface_model_notices(CONFIG["llm"].get("base_url"), say_cb)
+                            _surface_model_notices(_routed_endpoint_url(model), say_cb)
                         except Exception as e2:
                             status = ("infra" if isinstance(e2, InfraError)
                                       else "error")
@@ -30661,16 +30865,16 @@ class Agent:
                             # reasoning-model failure modes: the tokens went
                             # into reasoning_content, not the answer
                             fr = usage.get("finish_reason", "")
-                            last_rc = usage.get("last_reasoning_chars")
-                            rchars = (last_rc if last_rc
-                                      else usage.get("reasoning_chars", 0))
+                            rchars = int(usage.get("last_reasoning_chars") or 0)
+                            last_esc = bool(usage.get("last_escalated"))
                             log.warning("[%s] empty content (finish=%s, "
                                         "reasoning=%d chars on final call, "
                                         "escalated=%s)",
-                                        session_key, fr, rchars,
-                                        bool(usage.get("escalated")))
-                            if (not usage.get("empty_retry")
-                                    and messages and messages[-1] is reply):
+                                        session_key, fr, rchars, last_esc)
+                            _can_empty_retry = (
+                                not usage.get("turn_empty_retry")
+                                and messages and messages[-1] is reply)
+                            if _can_empty_retry:
                                 # A degenerate generation, not a finished task: a
                                 # reasoning model can end its own turn right after
                                 # starting to think (finish_reason=stop, so the
@@ -30685,12 +30889,14 @@ class Agent:
                                 # the same silence again, and an empty assistant
                                 # message is what strict providers reject outright.
                                 usage["empty_retry"] = True
+                                usage["turn_empty_retry"] = True
                                 log.warning("[%s] empty answer (finish=%s, %d chars "
                                             "of reasoning) - retrying this turn "
                                             "once", session_key, fr, rchars)
                                 messages.pop()
                                 messages.append({
                                     "role": "user",
+                                    "_harness": True,
                                     "content": (
                                         "SYSTEM: your previous turn came back "
                                         "EMPTY. The stream ended with no answer "
@@ -30702,7 +30908,7 @@ class Agent:
                             if fr == "length" and rchars:
                                 tried = (" even after retrying with a "
                                          "larger max_tokens"
-                                         if usage.get("escalated") else "")
+                                         if last_esc else "")
                                 answer = (
                                     f"⚠️ No answer: the model spent the "
                                     f"whole output budget thinking "
@@ -30712,7 +30918,7 @@ class Agent:
                                     f"in config.json. Send anything to "
                                     f"continue.")
                             elif rchars:
-                                twice = (" twice" if usage.get("empty_retry")
+                                twice = (" twice" if usage.get("turn_empty_retry")
                                          else "")
                                 answer = (
                                     f"⚠️ No answer: the model ended its "
@@ -30942,6 +31148,7 @@ class Agent:
                     # content trimmed — dump-verified 2026-09-10), and a
                     # duplicated assistant turn is the shape that teaches a
                     # model to repeat itself.
+                    usage["turn_empty_retry"] = False
                     for _i, _tc in enumerate(tool_calls):
                         if not _tc.get("id"):
                             _tc["id"] = _mint_tool_call_id("call")
@@ -31142,7 +31349,7 @@ class Agent:
                             log.info("[%s] the endpoint serves %s request(s) at once - "
                                      "running %d of %d delegated subtask(s) now and the "
                                      "rest after, instead of queueing them all",
-                                     session_key, endpoint_slots(self.llm_url) or "?",
+                                     session_key, endpoint_slots(_routed_endpoint_url(model)) or "?",
                                      _workers, len(tool_calls))
                         ex = ThreadPoolExecutor(max_workers=_workers)
                         _batch_timed_out = False
@@ -31576,7 +31783,7 @@ class Agent:
                                 _win = 0
                             _final = _wrapup_cap(
                                 _final, _win,
-                                decode_rate(getattr(self, "llm_url", None)),
+                                decode_rate(_routed_endpoint_url(model)),
                                 _call_seconds())
                             # The tools block STAYS and tool_choice=none forbids the
                             # call: removing the schemas moved the static half, so the
@@ -38106,6 +38313,10 @@ _HELP_ROWS = (
      1, 1),
     ("Change how I work", "approvals", "approvals",
      "view, grant (session/30m/always/unrestricted) or clear approvals", 1, 1),
+    ("Your fleet", "hosts", "hosts",
+     "list linked cohort boxes configured in agent.a2a_remotes", 1, 1),
+    ("Your fleet", "to", "to <host> <message>",
+     "send a task directly to another cohort box without a local LLM turn", 1, 1),
     ("Fix and maintain", "status", "status",
      "this host: model, context, limits, uptime", 1, 1),
     ("Fix and maintain", "doctor", "doctor",
@@ -45103,6 +45314,11 @@ class MattermostDispatcher:
         # Measured 2026-09-24: this lane dispatched /new /stop /restart /model /status /undo
         # and nothing else, so `/tinycmdr update` - the command the fleet is updated with -
         # fell through to the model as ordinary text.
+        if low == "/usage":
+            u = AGENT.last_usage.get(session_key) or {}
+            self._post(channel_id, post_root,
+                       fmt_usage(u) if u.get("calls") else "No model calls in this session yet.")
+            return
         _v = low[1:].split()[0] if low.startswith("/") and len(low) > 1 else ""
         if _v in _CHAT_VERB_SET:
             _line = stripped[1:]
@@ -46515,34 +46731,26 @@ class TelegramClient:
 
 
     def __init__(self, token, http_timeout=None):
-
         self._base = "%s/bot%s/" % (TG_API, token)
 
         # The file download rides its own prefix ("/file/bot<token>/<path>"): built
         # here, beside the call base, so the token lives in one place in this class.
         self._file_base = "%s/file/bot%s/" % (TG_API, token)
-
         if http_timeout is None:
 
             # telegram.http_timeout bounds every non-poll call; the long poll has its own
             # (A-158). Read HERE, where the client is built, so the one-argument
             # constructor stays - every caller and every test stub keeps working.
-
             try:
-
                 http_timeout = float((CONFIG.get("telegram") or {}).get(
                     "http_timeout", TG_HTTP_TIMEOUT) or TG_HTTP_TIMEOUT)
-
             except (TypeError, ValueError):
-
                 http_timeout = TG_HTTP_TIMEOUT
-
         self.http_timeout = http_timeout
 
 
 
     def call(self, method, http_timeout=None, **payload):
-
         """One Bot API call, honouring a 429's own wait.
 
         Telegram flood control answers ok:false with `parameters.retry_after`;
@@ -46551,39 +46759,22 @@ class TelegramClient:
         telegram.retry_after_max, is the whole fix: a second 429 is the lane's
         to report, not to spin on.
         """
-
         attempts = 0
-
         while True:
-
             r = requests.post(self._base + method, json=payload,
-
                               timeout=http_timeout or self.http_timeout)
-
             try:
-
                 data = r.json()
-
             except Exception:
-
                 raise RuntimeError("%s: HTTP %s and no JSON" % (method, r.status_code))
-
             if data.get("ok"):
-
                 return data.get("result")
-
             wait = _tg_retry_after(data)
-
             if wait and attempts < 1:
-
                 attempts += 1
-
                 log.warning("telegram: %s rate-limited; waiting %ss then retrying once",
-
                             method, int(wait))
-
                 time.sleep(wait)
-
                 continue
 
             # The API's own error_code (falling back to the HTTP status) rides in the
@@ -46597,84 +46788,56 @@ class TelegramClient:
 
 
     def me(self):
-
         """getMe as a dict. A 200 with a null result (a misbehaving proxy) is not a
         crash and not a username: {} lets the caller name the lane "@unknown" instead of
         printing "connected as @None" (A-2026-10-05-154)."""
-
         me = self.call("getMe")
-
         return me if isinstance(me, dict) else {}
 
 
 
     def send(self, chat_id, text, buttons=None, reply_to=None):
-
         """Send, splitting a long body without breaking a tag; buttons ride the last piece."""
-
         pieces = tg_html_split(text)
-
         sent = []
-
         for i, piece in enumerate(pieces):
-
             payload = {"chat_id": chat_id, "text": piece or "(empty)",
-
                        "parse_mode": "HTML", "disable_web_page_preview": True}
-
             if i == 0 and reply_to:
-
                 payload["reply_to_message_id"] = reply_to
-
             if buttons and i == len(pieces) - 1:
-
                 payload["reply_markup"] = {"inline_keyboard": buttons}
-
             sent.append(self.call("sendMessage", **payload))
-
         return sent
 
 
 
     def edit(self, chat_id, message_id, text, buttons=None):
-
         if len(text) > TG_MAX:
 
             # A raw character cut left a tag open and Telegram 400'd the edit, so the
             # live message froze for the rest of the run (A-2026-10-05-151). Cut
             # outside every tag/entity, close what is still open, then mark it short.
             text = tg_html_split(text, TG_MAX - 3)[0] + "..."
-
         payload = {"chat_id": chat_id, "message_id": message_id, "text": text,
-
                    "parse_mode": "HTML", "disable_web_page_preview": True}
-
         if buttons:
-
             payload["reply_markup"] = {"inline_keyboard": buttons}
-
         try:
-
             return self.call("editMessageText", **payload)
-
         except RuntimeError as exc:
-
             if "not modified" in str(exc).lower():
-
                 return None                    # the same text twice is not an error
-
             raise
 
 
 
     def typing(self, chat_id):
-
         return self.call("sendChatAction", chat_id=chat_id, action="typing")
 
 
 
     def send_file(self, chat_id, path, note="", reply_to=None):
-
         """Upload a local file into the chat: ONE multipart POST, like every other call.
 
         `sendDocument` is the upload this lane needs - it carries any type and keeps the
@@ -46712,9 +46875,7 @@ class TelegramClient:
 
 
     def answer_callback(self, callback_id, text=""):
-
         return self.call("answerCallbackQuery", callback_query_id=callback_id,
-
                          text=text or None)
 
     def get_file(self, file_id):
@@ -46736,11 +46897,8 @@ class TelegramClient:
 
 
     def updates(self, offset):
-
         return self.call("getUpdates", http_timeout=TG_POLL_TIMEOUT + 20,
-
                          offset=offset, timeout=TG_POLL_TIMEOUT,
-
                          allowed_updates=["message", "callback_query"]) or []
 
 
@@ -46768,7 +46926,6 @@ class TelegramDestination(Destination):
 
 
     merge_tools = True
-
     shows_calls = True
 
     # This lane CAN ask: ask() posts the question with one button per option, turns the
@@ -46780,23 +46937,14 @@ class TelegramDestination(Destination):
 
 
     def __init__(self, client, chat_id, session_key="", reply_to=None):
-
         self.c = client
-
         self.chat_id = chat_id
-
         self.session_key = session_key
-
         self.reply_to = reply_to
-
         self.live_id = None
-
         self.lines = []                 # (kind, text) in the growing message
-
         self.status = ""
-
         self._edited = 0.0
-
         self._asking = {}               # question id -> wait state
 
 
@@ -46807,19 +46955,12 @@ class TelegramDestination(Destination):
 
         # Dropped lines are tombstones (None): filtered here, never renumbered away,
         # because the reporter and the ask row hold raw indices (see drop()).
-
         live = [ln for ln in self.lines if ln is not None]
-
         body = [self._mark(kind, text) for kind, text in live[-TG_LIVE_LINES:]]
-
         if len(live) > TG_LIVE_LINES:
-
             body.insert(0, "... %d earlier step(s)" % (len(live) - TG_LIVE_LINES))
-
         if self.status:
-
             body.append(tg_escape(self.status))
-
         return "\n".join(body) or tg_escape("working...")
 
 
@@ -46827,45 +46968,27 @@ class TelegramDestination(Destination):
     @staticmethod
 
     def _mark(kind, text):
-
         mark = {"tool": "\U0001F527 ", "tool_done": "\u2714 ", "tool_fail": "\u26a0\ufe0f ",
-
                 "ask": "\u2753 ", "checkin": "", "note": "", "narration": "",
-
                 "error": "\u26d4 ", "say": ""}.get(kind, "")
-
         return mark + tg_html(text)
 
 
 
     def _flush(self, force=False):
-
         """Write the growing message, at most once a second unless it must land."""
-
         now = time.time()
-
         if not force and (now - self._edited) < TG_EDIT_AFTER:
-
             return
-
         self._edited = now
-
         text = self._live_text()
-
         try:
-
             if self.live_id is None:
-
                 sent = self.c.send(self.chat_id, text)
-
                 if sent:
-
                     self.live_id = sent[0].get("message_id")
-
             else:
-
                 self.c.edit(self.chat_id, self.live_id, text)
-
         except Exception as exc:            # a failed edit must never kill the run
 
             # A failed EDIT (the message was deleted, a 400, a flood control) must not
@@ -46881,39 +47004,24 @@ class TelegramDestination(Destination):
     # -- the Destination contract ----------------------------------------
 
     def line(self, kind, text, src="main"):
-
         if kind == "final":
-
             self.answer(text)
-
             return ("tg-final", len(self.lines))
-
         self.lines.append((kind, str(text)))
-
         self._flush(force=kind in ("ask", "error"))
-
         return ("tg", len(self.lines) - 1)
 
 
 
     def update(self, ref, kind, text, src="main"):
-
         if kind == "status":
-
             self.status = str(text)
-
             self._flush()
-
             return ref
-
         if kind == "narration":
-
             self.lines.append(("narration", str(text)))
-
             self._flush()
-
             return ref
-
         if kind == "final":
 
             # The run is over. Clear the pinned status line, or the closing flush would
@@ -46922,26 +47030,19 @@ class TelegramDestination(Destination):
             # drop it and the growing message would end on a step that is not the last
             # (A-2026-10-05-153).
             self.status = ""
-
             self._flush(force=True)
-
             self.answer(text)
-
             return ref
-
         if kind == "error":
 
             # A failed run closes the same way: no pinned status, a forced last write.
             self.status = ""
-
             return self.line(kind, text, src)
-
         return self.line(kind, text, src)
 
 
 
     def drop(self, ref):
-
         """A draft that turned out to be the answer: drop the line, keep the text.
 
         The slot is TOMBSTONED, never popped: RunReporter (tool_ref, card_last,
@@ -46951,23 +47052,16 @@ class TelegramDestination(Destination):
         handles for exactly this reason). None is invisible to _live_text and reads as
         gone to every other reader.
         """
-
         try:
-
             _, idx = ref
-
             if 0 <= idx < len(self.lines):
-
                 self.lines[idx] = None
-
         except Exception:
-
             pass
 
 
 
     def answer(self, text):
-
         """The answer as its own message, so the chatter never buries it.
 
         Split as RAW markdown, then rendered: the cut never lands inside a fence, a
@@ -46975,19 +47069,12 @@ class TelegramDestination(Destination):
         code span or a link, and the escaping is applied per message, so no message
 
         carries a tag the split left open (A-2026-10-05-150)."""
-
         pieces = tg_render("\u2705 " + str(text))
-
         try:
-
             for i, piece in enumerate(pieces):
-
                 self.c.send(self.chat_id, piece,
-
                             reply_to=self.reply_to if i == 0 else None)
-
         except Exception as exc:
-
             log.error("telegram: the answer could not be posted (%s)", exc)
 
 
@@ -47017,7 +47104,6 @@ class TelegramDestination(Destination):
         return f"sent: {p.name} ({size:,} bytes) is now in this chat"
 
     def _open_question(self, question, options):
-
         """The row a question parks on. The ask() path and the ask_user door share
 
         this shape; `ev` is the name ask_operator waits on, so one Event serves both.
@@ -47025,81 +47111,49 @@ class TelegramDestination(Destination):
         None when a question is already open: a second question used to overwrite the
 
         first waiter's slot and leave it parked for its whole window (A-144)."""
-
         if self._asking:
-
             return None
-
         ev = threading.Event()
-
         row = {"ev": ev, "event": ev, "answer": None, "question": question,
-
                "options": [str(o) for o in (options or [])]}
-
         self._asking["q"] = row
-
         return row
 
 
 
     def _post_question(self, question, options, wait, label=None):
-
         """Post the question with one button per option, and turn the typing lamp on."""
-
         del wait, label
-
         body = "\u2753 " + tg_html(question)
-
         if options:
-
             body += "\n" + "\n".join(tg_escape("%d) %s" % (i + 1, o))
-
                                    for i, o in enumerate(options))
-
         buttons = [[{"text": str(o)[:60], "callback_data": "opt:%d" % (i + 1)}]
-
                    for i, o in enumerate(options or [])]
-
         row = self._asking.get("q")
-
         if row is not None:
 
             # Appended, not flushed: the question message must be the newest one in the
             # chat, so the live redraw waits for the next flush (or the resolution).
             self.lines.append(("ask", str(question)))
-
             row["ref"] = ("tg", len(self.lines) - 1)
-
         self.c.send(self.chat_id, body, buttons=buttons or None,
-
                     reply_to=self.reply_to)
-
         self.c.typing(self.chat_id)
 
 
 
     def _resolve_ask(self, row, outcome):
-
         """Rewrite the question's live line with what happened to it (A-148)."""
-
         ref = (row or {}).get("ref")
-
         if not ref:
-
             return
-
         try:
-
             idx = ref[1]
-
             kind, question = self.lines[idx]
-
             self.lines[idx] = (kind, "%s — %s" % (question.split(" — ")[0], outcome))
-
             self._flush(force=True)
-
         except Exception:                   # a missing line must never break an answer
-
             pass
 
 
@@ -47111,43 +47165,33 @@ class TelegramDestination(Destination):
     # Telegram while the chat, web and console lanes could all ask (A-141).
 
     def opener(self, question, options, wait, label=None):
-
         """The row the run parks on. ask_operator owns the waiting; this lane only
 
         has to release the event when the operator answers."""
-
         return self._open_question(question, options)
 
 
 
     def post(self, question, options, wait, label=None):
-
         """Draw the question; the wait belongs to ask_operator, so a /stop is seen."""
-
         self._post_question(question, options, wait, label)
 
 
 
     def post_done(self, text):
-
         """What happened to the question: answered, stopped or timed out."""
-
         self._resolve_ask(self._asking.get("q"), str(text))
-
         self.line("checkin", text)
 
 
 
     def close_question(self):
-
         """The question is over: nothing else typed at this chat is its answer."""
-
         self._asking.pop("q", None)
 
 
 
     def ask(self, question, options=None, wait=300.0, label=None, kind=""):
-
         """Post the question with the options as buttons, and wait for either a press
 
         or a typed line. Both land in the same slot: the reporter decides what counts
@@ -47161,66 +47205,40 @@ class TelegramDestination(Destination):
         question while one is open is refused rather than allowed to steal the answer
 
         (A-144)."""
-
         del kind                     # the button post carries no promise text to branch
         row = self._open_question(question, options)
-
         if row is None:
-
             return None
-
         wait = min(float(wait), _ask_wait_cap())
-
         try:
-
             self._post_question(question, options, wait, label)
-
         except Exception as exc:
-
             log.warning("telegram: the question could not be posted (%s)", exc)
-
             self._asking.pop("q", None)
-
             return None
-
         answered = row["ev"].wait(wait)
-
         self._resolve_ask(row, row["answer"] if answered else "no answer")
-
         self._asking.pop("q", None)
-
         if not answered:
-
             self.line("checkin", "no answer in %ds, carrying on without one"
-
                       % int(wait))
-
             return None
-
         return row["answer"]
 
 
 
     def reply_ask(self, text):
-
         """A typed answer to the open question."""
-
         row = self._asking.get("q")
-
         if row is None:
-
             return False
-
         row["answer"] = text
-
         row["ev"].set()
-
         return True
 
 
 
     def button_ask(self, data):
-
         """A button press: 'opt:<n>'. Answers with the option's own WORDS, the way
 
         every other lane's ask does; the confirm gate reads words, not a number, and
@@ -47228,54 +47246,33 @@ class TelegramDestination(Destination):
         an out-of-range press (a stale keyboard) is refused rather than inventing an
 
         answer (A-142/147)."""
-
         row = self._asking.get("q")
-
         if row is None:
-
             return False
-
         try:
-
             idx = int(str(data).split(":", 1)[1])
-
         except (IndexError, ValueError):
-
             return False
-
         opts = row.get("options") or []
-
         if not 1 <= idx <= len(opts):
-
             return False
-
         row["answer"] = opts[idx - 1]
-
         row["ev"].set()
-
         return True
 
     def stop_question(self):
-
         """Release a parked question as STOPPED, not timed out.
 
         A /stop must not sit out the question's whole window: the row is flagged (the
         harness reads `stopped` and tells the model to stop, not to guess) and released
         - the same release the Mattermost dispatcher's /stop performs for its channels.
         """
-
         row = self._asking.get("q")
-
         if row is None or row["ev"].is_set():
-
             return False
-
         row["answer"] = None
-
         row["stopped"] = True
-
         row["ev"].set()
-
         return True
 
 
@@ -47372,28 +47369,21 @@ class TelegramPoller:
 
 
     def __init__(self, client, allowed):
-
         self.c = client
-
         self.allowed = allowed
-
         self.submit = None              # set by run_telegram
-
         self.submit_command = None      # set by run_telegram
 
         # The lane's scheduler dispatcher (set by run_telegram): where a SCHEDULED
         # job's question rows live, so this lane's reader can claim the answer.
         self.scheduler = None
-
         self.live = {}                  # chat_id -> TelegramDestination
-
         self.cancel = {}                # chat_id -> the run's cancel event
 
         # chat_id -> set of a background task's cancel events (/bg). Kept beside the
         # live run's slot so /stop reaches everything this chat started, the way the
         # Mattermost dispatcher's cancel_events set does.
         self.bg = {}
-
         self._bg_lock = threading.Lock()
 
         # None, or the reason new work is held - the Mattermost dispatcher's /pause,
@@ -47412,9 +47402,7 @@ class TelegramPoller:
 
 
     def allowed_user(self, user):
-
         uid = str((user or {}).get("id") or "")
-
         return bool(uid) and uid in self.allowed
 
 
@@ -47431,7 +47419,6 @@ class TelegramPoller:
             log.warning("telegram: a reply could not be sent (%s)", exc)
 
     def _verb(self, chat_id, text, sender=""):
-
         """One command, answered where it stands. False = not a command this lane
         knows; True = answered; a STRING = the command asked for a run next (/retry),
         and the caller hands that string to the chat's worker, where every task goes.
@@ -47443,28 +47430,19 @@ class TelegramPoller:
         as a task and it answered "the operator is requesting a restart" while the bot
         kept running (2026-10-11).
         """
-
         words = text.split()
-
         if not words:                   # `/stop` on an empty line must not IndexError
-
             return False                # (A-159: the guard and the split were 20 lines apart)
 
         # `/help@MyBot` is the form Telegram itself writes into a group and a /cmd link;
         # the lane is DM-only, but a user who types it still wants help, not a task sent
         # to the model (A-160).
         verb = words[0].lower().split("@", 1)[0]
-
         arg = text.split(maxsplit=1)[1].strip() if len(words) > 1 else ""
-
         key = tg_session_key(chat_id)
-
         if verb in ("/start", "/help"):
-
             self.c.send(chat_id, TG_HELP)
-
             return True
-
         if verb == "/stop":
 
             # The Mattermost listener's /stop, word for word: every cancel event this
@@ -47473,35 +47451,20 @@ class TelegramPoller:
             # hold the run long after the operator asked it to stop (A-143's "my stop
             # was ignored").
             events = [self.cancel.get(chat_id)] + list(self.bg.get(chat_id, set()))
-
             runs = RUNS.by_channel(chat_id)
-
             live = [e for e in events if e is not None and not e.is_set()]
-
             live += [c for c in runs if not c.cancel_event.is_set()]
-
             dest = self.live.get(chat_id)
-
             if dest is not None:
-
                 dest.stop_question()
-
             for e in events:
-
                 if e is not None:
-
                     e.set()
-
             for c in runs:
-
                 c.cancel_event.set()
-
             if live:
-
                 self._say(chat_id, "🛑 Stopping now — nothing further will be executed.")
-
             elif runs or any(e is not None for e in events):
-
                 self._say(chat_id, "🛑 That run is already flagged to stop and will "
 
                                    "execute nothing further, but it has not unwound yet "
@@ -47509,299 +47472,170 @@ class TelegramPoller:
                                    "(`/status` for state). The stall watchdog abandons "
 
                                    "it if it stays quiet.")
-
             else:
-
                 self._say(chat_id, "Nothing is running right now.")
-
             return True
-
         if verb in ("/new", "/reset"):
-
             _new_line = new_session(key)
 
             # A FRESH conversation needs a fresh progress message: the live destination
             # kept the old run's steps on screen (A-172).
             live = self.live.get(chat_id)
-
             if live is not None:
-
                 live.lines = []
-
                 live.status = ""
-
                 live._flush(force=True)
-
             self._say(chat_id, "🔄 Session cleared. Fresh context.\n" + _new_line)
-
             return True
-
         if verb == "/usage":
-
             u = AGENT.last_usage.get(key)
-
             self._say(chat_id, fmt_usage(u) if u and u.get("calls")
-
                       else "nothing yet in this chat")
-
             return True
-
         if verb == "/status":
-
             self._say(chat_id, status_text(key, paused=self.paused))
-
             return True
-
         if verb == "/limits":
-
             self._say(chat_id, _limits_reply(" ".join(text.split()[1:])))
-
             return True
-
         if verb == "/version":
-
             self._say(chat_id, "tinycmdr v%s" % VERSION)
-
             return True
-
         if verb == "/model":
-
             self._say(chat_id, model_command(key, arg))
-
             return True
-
         if verb == "/reasoning":
-
             self._say(chat_id, reasoning_command(key, arg))
-
             return True
-
         if verb == "/plan":
-
             if arg.lower() in ("on", "off"):
-
                 mode = plan_mode_set(key, "plan" if arg.lower() == "on" else "execute")
-
                 if mode == "plan":
-
                     self._say(chat_id, "🧭 Plan mode ON — this machine is read-only: "
 
                                        "the agent investigates and records a plan, and "
 
                                        "nothing writes or runs until `/plan apply`.")
-
                 else:
-
                     self._say(chat_id, "🧭 Plan mode OFF — execution resumed.")
-
             elif arg.lower() in ("apply", "approve"):
-
                 plan_mode_set(key, "execute")
-
                 body = plan_render(key)
-
                 self._say(chat_id, "✅ Plan approved — execution mode is on."
-
                           + ("\n\n" + body if body else ""))
-
             else:
-
                 state = ("plan (read-only)" if plan_mode(key) == "plan" else "execute")
-
                 self._say(chat_id, "🧭 Mode: %s. Usage: `/plan on` (look, don't touch), "
 
                                    "`/plan apply` (approve and execute), `/plan off` "
 
                                    "(resume execution)." % state)
-
             return True
-
         if verb == "/fork":
-
             made = AGENT.fork(key, arg or None)
-
             if not made:
-
                 self._say(chat_id, "Nothing to fork yet - this session has no saved turns.")
-
             else:
-
                 self._say(chat_id, "🍴 Forked to `%s` - the original is untouched. "
 
                                    "`/tinycmdr resume %s` continues the copy."
-
                           % (made, made))
-
             return True
-
         if verb == "/undo":
-
             try:
-
                 n = int(arg) if arg else 1
-
             except ValueError:
-
                 n = 1
-
             removed = AGENT.undo(key, max(1, min(n, 50)))
-
             if removed:
-
                 self._say(chat_id, "↩️ Removed the last %d exchange(s) from this session."
-
                           % removed)
-
             else:
-
                 self._say(chat_id, "Nothing to undo.")
-
             return True
-
         if verb == "/retry":
-
             last = AGENT.pop_last_user(key)
-
             if last is None:
-
                 self._say(chat_id, "Nothing to retry.")
-
                 return True
-
             self._say(chat_id, "🔁 Retrying your last request...")
-
             if isinstance(last, str):
-
                 return last
-
             return "\n".join(p.get("text", "") for p in last if isinstance(p, dict))
-
         if verb == "/save":
-
             path, count = session_export(key)
-
             if not path:
-
                 self._say(chat_id, "This session is empty.")
-
                 return True
-
             self._say(chat_id, "💾 Session exported to `%s` (%d messages)." % (path, count))
-
             try:
 
                 # The path is on the host this chat cannot see: hand the file itself
                 # over, the one thing a phone can read.
                 self.c.send_file(chat_id, path, note="session export")
-
             except Exception as exc:                            # noqa: BLE001 - said, not raised
-
                 log.warning("telegram: the session export could not be attached (%s)", exc)
-
             return True
-
         if verb == "/bg":
-
             if not arg:
-
                 self._say(chat_id, "Usage: `/bg <task>`")
-
                 return True
-
             self._bg_task(chat_id, arg, sender)
-
             return True
-
         if verb == "/pause":
-
             if arg.lower() == "off":
-
                 self.paused = None
-
                 self._say(chat_id, "▶️ Resumed.")
-
             else:
-
                 self.paused = arg or "no reason given"
-
                 self._say(chat_id, "⏸️ Paused (%s). New tasks will be held — "
 
                                    "`/pause off` to resume." % self.paused)
-
             return True
-
         if verb == "/restart":
-
             force = arg.lower().startswith("force")
-
             runs = RUNS.by_channel(chat_id)
-
             ev = self.cancel.get(chat_id)
-
             running = (any(not c.cancel_event.is_set() for c in runs)
-
                        or (ev is not None and not ev.is_set()))
-
             if running and not force:
-
                 self._say(chat_id, "⚠️ A task is still running. `/stop` it first, or use "
 
                                    "`/restart force` to kill it and restart now.")
-
                 return True
-
             if force:
 
                 # "force" has to MEAN force: flag the live run so its in-flight calls
                 # are killed, then restart without waiting for it to unwind.
                 for c in runs:
-
                     c.cancel_event.set()
-
                 if ev is not None:
-
                     ev.set()
-
                 for e in list(self.bg.get(chat_id, set())):
-
                     e.set()
-
             self._say(chat_id, "♻️ Restarting — back in a few seconds, and I'll confirm "
 
                                "here when I'm up. Sessions and scheduled jobs survive; "
 
                                "config.json and tinycmdr.py changes are picked up.")
-
             perform_restart(chat_id, None, sender, lane="telegram")
-
             return True
 
         # `/tinycmdr <verb>` for the management verbs: one word per thing, every surface
         # (the Mattermost handler's door, verb for verb).
         if verb.startswith("/") and verb[1:] in _CHAT_VERB_SET:
-
             line = text[1:]
-
             out = verb_from_chat(line, key)
-
             self._say(chat_id, out)
-
             _upd = (line.strip().split()[:1] or [""])[0].lower() == "update"
-
             if (_upd and "VERSION " in str(out) and "->" in str(out)
-
                     and "already up to date" not in str(out)):
-
                 self._say(chat_id, "♻️ Restarting onto it now - back in a few seconds.")
-
                 perform_restart(chat_id, None, sender, lane="telegram")
-
             return True
-
         return False
 
     def _bg_task(self, chat_id, task, sender=""):
-
         """One background run for this chat - the Mattermost lane's /bg.
 
         Its own destination (its own growing message), its own cancel event registered
@@ -47809,77 +47643,44 @@ class TelegramPoller:
         every task uses. The session is one-shot, like the chat lane's background
         tasks: reset when it finishes, and the conversation's model is inherited.
         """
-
         key = "%s-bg-%d" % (tg_session_key(chat_id), int(time.time()))
-
         cancel = threading.Event()
-
         with self._bg_lock:
-
             self.bg.setdefault(chat_id, set()).add(cancel)
-
         inherited = AGENT.model_overrides.get(tg_session_key(chat_id))
-
         if inherited:
-
             AGENT.model_overrides[key] = inherited
-
         self._say(chat_id, "🧵 Background task started: %s" % task[:150])
 
         def _run():
-
             dest = TelegramDestination(self.c, chat_id, key)
-
             reporter = RunReporter(dest, key, label="🧵 Working…")
-
             try:
-
                 result = drive_run(key, task, reporter, cancel_event=cancel,
-
                                    channel_id=chat_id, ask_door=dest, lane="telegram")
-
                 if result:
-
                     dest.answer(result)
-
             except OperatorStop as exc:
-
                 dest.line("checkin", "stopped: %s" % exc)
-
             except Exception as exc:                            # noqa: BLE001 - reported
-
                 log.exception("telegram: the background task failed")
-
                 dest.line("error", "run failed: %s: %s" % (type(exc).__name__, exc))
-
             finally:
-
                 reporter.finish(ok=True)
-
                 with self._bg_lock:
-
                     evs = self.bg.get(chat_id)
-
                     if evs is not None:
-
                         evs.discard(cancel)
-
                         if not evs:
-
                             self.bg.pop(chat_id, None)
-
                 AGENT.reset(key)
-
                 AGENT.model_overrides.pop(key, None)
-
         threading.Thread(target=_run, daemon=True,
-
                          name="tg-bg-%s" % chat_id).start()
 
 
 
     def claim_scheduler_ask(self, chat_id, text):
-
         """A question a SCHEDULED job asked in this chat takes the reply.
 
         Two row shapes live here, both filed by the job's own lane dispatcher: a job's
@@ -47889,19 +47690,12 @@ class TelegramPoller:
         job's question could only time out - the operator's answer arrived as a NEW
         task (2026-10-11). One claim, the same receipt the chat lane sends.
         """
-
         disp = self.scheduler
-
         if disp is None:
-
             return False
-
         row = disp.pending_asks.pop(chat_id, None)
-
         if row is not None and row.get("ev") is not None and row["ev"].is_set():
-
             row = None
-
         if row is None:
 
             # A confirm row is NOT popped here: the ASKER pops it when its wait
@@ -47909,35 +47703,21 @@ class TelegramPoller:
             # it made the question come back unanswered (caught by the pair check,
             # 2026-10-11).
             row = disp.pending.get(chat_id)
-
             if row is None or (row.get("event") is not None
-
                                and row["event"].is_set()):
-
                 return False
-
         row["answer"] = _ask_record_choice(row, text) or text
-
         for _key in ("ev", "event"):
-
             _ev = row.get(_key)
-
             if _ev is not None:
-
                 _ev.set()
-
         log.info("telegram: answer handed to a parked scheduled job in %s", chat_id)
-
         said = " ".join(str(row["answer"]).split())
-
         self._say(chat_id, "✅ Got it: " + said[:160]
-
                   + ("..." if len(said) > 160 else "") + " — carrying on.")
-
         return True
 
     def steer(self, chat_id, text, sender=""):
-
         """Hand a mid-run message to the live run instead of queueing it behind.
 
         A chat's worker holds the chat for the whole run, so a message that only
@@ -47947,123 +47727,75 @@ class TelegramPoller:
         it by construction) is what the message goes into.
 
         """
-
         ctrl = RUNS.control(tg_session_key(chat_id))
-
         if ctrl is None:
-
             return False
-
         ctrl.steer(sender, text)
-
         log.info("telegram: steering from %s handed to the live run in %s",
-
                  sender or "?", chat_id)
-
         try:
-
             self.c.send(chat_id, "\U0001f4e8 Passing that into the run now \u2014 it picks "
 
                                  "it up on its next step.")
-
         except Exception as exc:            # noqa: BLE001 - the steer already landed
 
             # The message is already in the run: a failed RECEIPT (a 429 on this one
             # send) must not raise into handle(), where "one update failed" would blame
             # the update that actually worked (A-170).
-
             log.warning("telegram: the steer receipt could not be sent (%s)", exc)
-
         return True
 
 
 
     def handle(self, update):
-
         """One update. True when it was ours to handle."""
-
         cb = update.get("callback_query")
-
         if cb:
-
             user = cb.get("from") or {}
-
             chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
-
             if not chat_id:
 
                 # A press can lose its message (deleted, or a truncated update). That is
                 # not the user being disallowed, and it is not a reason a /stop in the
                 # chat should depend on (A-164).
-
                 log.warning("telegram: ignored a button press with no chat (from %s)",
-
                             user.get("id"))
-
                 return False
-
             if not self.allowed_user(user):
-
                 log.warning("telegram: ignored a button press from %s", user.get("id"))
-
                 return False
-
             try:
-
                 self.c.answer_callback(cb.get("id"))
-
             except Exception:
-
                 pass
-
             dest = self.live.get(chat_id)
-
             return bool(dest is not None and dest.button_ask(cb.get("data")))
-
         msg = update.get("message") or update.get("edited_message")
-
         if not msg:
-
             return False
-
         chat = msg.get("chat") or {}
-
         chat_id = chat.get("id")
-
         user = msg.get("from") or {}
 
         # Telegram always sends a string, but a malformed update with a number used to
         # die in `.strip()` and the sender got nothing at all (A-162).
         raw = msg.get("text")
-
         if raw is None:
-
             raw = msg.get("caption")
-
         text = str(raw).strip() if raw is not None else ""
-
         if not chat_id:
-
             return False
-
         if chat.get("type") != "private":
-
             log.info("telegram: ignored a message with chat.type=%r (DM only); it needs "
 
                      "a private chat", chat.get("type"))
-
             return False
-
         if not self.allowed_user(user):
-
             log.warning("telegram: ignored a message from %s (@%s) - not in "
 
                         "telegram.allowed_users", user.get("id"), user.get("username"))
-
             return False
-
         media = tg_media_of(msg)
-
         if not text and not media:
 
             # A sticker or a service message carries nothing this lane can use (a
@@ -48071,27 +47803,16 @@ class TelegramPoller:
             # below now); it used to vanish with no reply and no log line, which reads
             # as the bot being broken. Say so ONCE per chat - three photos used to draw
             # three identical replies (A-161).
-
             log.info("telegram: a message with no text or media from chat %s", chat_id)
-
             if chat_id not in self._no_text_told:
-
                 self._no_text_told[chat_id] = True
-
                 while len(self._no_text_told) > TG_NOTICE_MAX:      # bounded
-
                     self._no_text_told.pop(next(iter(self._no_text_told)), None)
-
                 try:
-
                     self.c.send(chat_id, "I can only read text here - describe it in words.")
-
                 except Exception:               # noqa: BLE001 - a reply must not kill the lane
-
                     pass
-
             return False
-
         mid = msg.get("message_id")
 
         # Telegram numbers message ids per chat, so the window is per chat and holds the
@@ -48102,19 +47823,12 @@ class TelegramPoller:
         # A verb is an ORDER, not a task, and it is idempotent: a redelivered `/stop`
         # (the offset replays after a restart) must bite again, while a redelivered task
         # must not run twice. The dedupe below therefore lets the verbs through (A-171).
-
         _cmdr = cmdr_strip(text)
-
         if _cmdr != text:
-
             text = _cmdr
-
         verb = text.split()[0].lower().split("@", 1)[0] if text.split() else ""
-
         if mid in seen and verb not in _TG_REDELIVER:
-
             return True
-
         seen.append(mid)
 
         # A verb is an order, not an answer. This used to try reply_ask FIRST, so a
@@ -48137,51 +47851,34 @@ class TelegramPoller:
         # live, exactly as the Mattermost worker reads its channel queue - the state
         # those commands touch (the session, the model, the plan) is the run's.
         if verb in _TG_FAST and self._verb(chat_id, text, sender):
-
             return True
-
         if verb in _TG_VERBS or (verb.startswith("/") and verb[1:] in _CHAT_VERB_SET):
-
             if self.submit_command is not None:
-
                 self.submit_command(chat_id, text, sender)
-
             else:
 
                 # No worker wiring (a bare poller): answer where it stands, and let a
                 # /retry's follow-up go through the ordinary task door.
                 follow = self._verb(chat_id, text, sender)
-
                 if isinstance(follow, str) and follow.strip() and self.submit is not None:
-
                     self.submit(chat_id, follow, None, None)
-
             return True
-
         dest = self.live.get(chat_id)
-
         if text and dest is not None and dest.reply_ask(text):
-
             return True
 
         # A scheduled job's question is the other open question in this chat; a slash
         # command above still goes to its command, the way the chat lane's asks read.
         if text and not text.startswith("/") and self.claim_scheduler_ask(chat_id, text):
-
             return True
 
         # ...and a pending in-chat model wizard takes the next plain message as its
         # answer - the same claim the two questions above make.
         if text and not text.startswith("/"):
-
             _wiz = _model_wizard_reply(tg_session_key(chat_id), text)
-
             if _wiz is not None:
-
                 self._say(chat_id, _wiz)
-
                 return True
-
         if self.paused is not None and not text.startswith("/pause"):
 
             # The Mattermost lane's pause, word for word: new work is held here, while
@@ -48189,37 +47886,26 @@ class TelegramPoller:
             self._say(chat_id, "⏸️ Paused (%s). New tasks will be held — `/pause off` to "
 
                                "resume." % self.paused)
-
             return True
-
         if text.startswith("/"):
 
             # The Mattermost lane refuses an unknown verb the same way: a slash command
             # is an order, and one this lane does not know is answered locally, never
             # sent to the model as a task.
             if cmdr_legacy_prefix(text):
-
                 self._say(chat_id, CMDR_MOVED)
-
             else:
-
                 self._say(chat_id, "Unknown command `%s`.%s Try /help. (Slash commands "
 
                                    "are handled locally; nothing was sent to the model.)"
-
                           % (text.split()[0], verb_hint(text.split()[0])))
-
             return True
 
         # A run is live for this chat: a plain message is a correction to it, not a
         # second task to queue behind it (a command above is still out-of-band).
-
         if text and self.steer(chat_id, text, sender):
-
             return True
-
         if self.submit is not None:
-
             self.submit(chat_id, text, mid, media)
         return True
 
@@ -48230,7 +47916,6 @@ class TelegramPoller:
 def tg_session_key(chat_id):
 
     """One conversation per Telegram chat, named so the corpus stays readable."""
-
     return "telegram-%s" % chat_id
 
 
@@ -48245,7 +47930,6 @@ class TelegramDispatcher:
     over a TelegramClient, so ONE job path carries the report in every lane. Text is
     converted with `tg_html` here because the Bot API is called with parse_mode=HTML.
     """
-
     name = "telegram"
 
     def __init__(self, client):
@@ -48336,7 +48020,6 @@ def run_telegram():
     door is used.
 
     """
-
     tg = CONFIG.get("telegram") or {}
 
     def _refuse(reason):
@@ -48349,77 +48032,51 @@ def run_telegram():
         """
         lane_down("telegram", reason)
         sys.exit(2)
-
     token = (tg.get("token") or "").strip()
-
     if not token:
-
         log.critical("no Telegram token: put TINYCMDR_TG_TOKEN=<bot token> in %s "
 
                      "(or telegram.token in config.json) and restart.", BASE_DIR / ".env")
-
         _refuse("no Telegram token configured")
-
     try:
-
         secret_check("TINYCMDR_TG_TOKEN", token)
-
     except ValueError as _problem:
-
         log.critical("the Telegram token in %s or in the environment is unusable: %s - "
 
                      "`tinycmdr token set TINYCMDR_TG_TOKEN`, then restart.",
-
                      ENV_FILE.name, _problem)
-
         _refuse("the Telegram token in %s or in the environment is unusable: %s"
                 % (ENV_FILE.name, _problem))
-
     allowed = {str(u).strip() for u in (tg.get("allowed_users") or []) if str(u).strip()}
-
     if not allowed:
-
         log.critical("telegram.allowed_users is empty, and this bot is deny-by-default: "
 
                      "it would ignore every DM. Put your numeric Telegram id there.")
-
         _refuse("telegram.allowed_users is empty (deny-by-default)")
-
     bad = sorted(a for a in allowed if not re.fullmatch(r"\d+", a))
-
     if bad:
 
         # The field takes NUMERIC ids and the check compares them as strings, so a
         # "@david" or a username can never match: the lane starts, looks alive, and
         # silently refuses every DM with only a per-message warning (A-174). A startup
         # error is the honest shape.
-
         log.critical("telegram.allowed_users has %s - Telegram ids are NUMERIC (message "
 
                      "@userinfobot for yours), and a username can never match. Fix it and "
 
                      "restart.", ", ".join(repr(b) for b in bad[:5]))
-
         _refuse("telegram.allowed_users has non-numeric id(s): %s"
-
                 % ", ".join(repr(b) for b in bad[:5]))
-
     client = TelegramClient(token)
-
     try:
-
         me = client.me()
-
     except requests.RequestException:
 
         # The HOST, not the token: api.telegram.org could not be reached at all (no wifi,
         # an ISP outage), which is exactly what main()'s lane retry backs off on. A token
         # the API REFUSED answered, so it is permanent and takes the exit-2 path below.
-
         raise
-
     except Exception as exc:
-
         if not _lane_error_permanent(exc):
 
             # A transport failure wearing a credential costume: a captive portal's HTML
@@ -48427,11 +48084,8 @@ def run_telegram():
             # to be reported as "the token was refused" + exit 2 - so the supervisor
             # restarted the box into the same portal for ever (A-176). Raising hands it to
             # the in-process retry, exactly like the unreachable case above.
-
             raise
-
         log.critical("telegram: the token was refused (%s)", exc)
-
         _refuse("the Telegram token was refused: %s" % exc)
 
     # The name the lane reports itself under. getMe can answer `result: null` (a proxy
@@ -48449,77 +48103,50 @@ def run_telegram():
     if CONFIG["agent"].get("announce_restart", True):
         announce_startup(_tg_disp)
     log.info("telegram: connected as @%s, %d allowed id(s), DM only",
-
              who, len(allowed))
 
 
 
     poller = TelegramPoller(client, allowed)
-
     poller.scheduler = _tg_disp
-
     queues, workers, locks = {}, {}, threading.Lock()
 
 
 
     def worker(chat_id):
-
         while True:
-
             try:
-
                 task = queues[chat_id].get(timeout=TG_IDLE_SECONDS)
-
             except queue.Empty:
 
                 # Nothing to do: this thread has outlived its run. Exit and let the
                 # next message spawn a fresh worker - one thread per chat this process
                 # ever heard from used to live for ever (Mattermost's worker gives up
                 # after the same kind of idle wait).
-
                 with locks:
-
                     if queues.get(chat_id) is not None and queues[chat_id].empty():
-
                         queues.pop(chat_id, None)
-
                         workers.pop(chat_id, None)
-
                         return
-
                 continue
-
             if task is None:
-
                 return
-
             if task.get("kind") == "cmd":
 
                 # A command queued behind a live run (submit_command): answered here, in
                 # order, so it cannot touch state the run is using. A /retry hands its
                 # task back and runs in this same slot.
                 try:
-
                     follow = poller._verb(chat_id, task["text"], task.get("sender") or "")
-
                 except Exception:
-
                     log.exception("telegram: a queued command failed")
-
                     follow = None
-
                 if not isinstance(follow, str) or not follow.strip():
-
                     continue
-
                 with locks:
-
                     cancel = threading.Event()
-
                     poller.cancel.setdefault(chat_id, cancel)
-
                 task = {"kind": "task", "text": follow, "msg_id": None,
-
                         "cancel": cancel, "media": None}
 
             # Adopt the event submit() already registered for this chat: /stop sets
@@ -48527,68 +48154,41 @@ def run_telegram():
             # that one, so minting a fresh event here silently dropped a stop that
 
             # landed between the message arriving and this run starting.
-
             text, msg_id, cancel = task["text"], task.get("msg_id"), task.get("cancel")
-
             media = task.get("media")
-
             rich = None
-
             if media:
 
                 # The download happens HERE, on the worker, not on the poll loop: a
                 # 20 MB document must not stall the lane's heartbeat. The notes go into
                 # the run's text exactly as the Mattermost lane's intake writes them.
                 try:
-
                     notes, images = tg_download_media(client, media)
-
                 except Exception as exc:
-
                     log.exception("telegram: the attachment download failed")
-
                     notes, images = ["[failed to download the attachment(s): %s]" % exc], []
-
                 if notes:
-
                     text = (text + "\n" if text.strip() else "") + "\n".join(notes)
-
                 if images:
-
                     rich = [{"type": "text", "text": text}]
-
                     for mime, b64 in images:
-
                         rich.append({"type": "image_url",
-
                                      "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}})
-
             key = tg_session_key(chat_id)
-
             dest = TelegramDestination(client, chat_id, key, reply_to=msg_id)
-
             with locks:
-
                 poller.live[chat_id] = dest
-
                 poller.cancel[chat_id] = cancel
-
             reporter = RunReporter(dest, key)
-
             try:
-
                 client.typing(chat_id)
-
                 answer = drive_run(key, text, reporter, rich_content=rich,
-
                                    cancel_event=cancel,
 
                                    # The chat id is this run's channel: it is what a
                                    # `schedule` job made here reports back to, and what
                                    # the watchdog names when it has to speak (A-200).
-
                                    channel_id=chat_id,
-
                                    lane="telegram",
 
                                    # The lane's own destination is the ask_user door:
@@ -48598,29 +48198,17 @@ def run_telegram():
                                    # ask_user reaches this chat instead of answering
 
                                    # "nothing in this run can reach a human" (A-141).
-
                                    ask_door=dest)
-
                 if answer:
-
                     dest.answer(answer)
-
             except OperatorStop as exc:
-
                 dest.line("checkin", "stopped: %s" % exc)
-
             except Exception as exc:                        # noqa: BLE001 - reported
-
                 log.exception("telegram: the run failed")
-
                 dest.line("error", "run failed: %s: %s" % (type(exc).__name__, exc))
-
             finally:
-
                 reporter.finish(ok=True)
-
                 with locks:
-
                     poller.live.pop(chat_id, None)
 
                     # The mailbox slot belongs to the run that is live. Clearing it
@@ -48629,69 +48217,46 @@ def run_telegram():
                     # "nothing is running" while the run kept going (A-167/168). The next
                     # run claims the slot for itself when it starts; only an empty queue
                     # lets it go.
-
                     if queues.get(chat_id) is None or queues[chat_id].empty():
-
                         poller.cancel.pop(chat_id, None)
 
 
 
     def submit(chat_id, text, msg_id, media=None):
-
         over = False
-
         with locks:
-
             q = queues.get(chat_id)
-
             if q is not None and q.qsize() >= TG_QUEUE_MAX:
 
                 # Six DMs typed in annoyance used to become six sequential full runs,
                 # each with its own growing message (A-169). The cap is per chat; the
                 # refusal is said in the chat, not swallowed.
                 over = True
-
             else:
-
                 if q is None:
-
                     q = queues[chat_id] = queue.Queue()
-
                     t = threading.Thread(target=worker, args=(chat_id,), daemon=True,
-
                                          name="tg-%s" % chat_id)
-
                     workers[chat_id] = t
-
                     t.start()
 
                 # A FRESH event per message, so a run that queues behind a stopped one
                 # does not inherit its stop; but the slot keeps the event of the run that
                 # is live (setdefault), so a /stop typed before the first run starts still
                 # bites (A-167/168).
-
                 cancel = threading.Event()
-
                 poller.cancel.setdefault(chat_id, cancel)
-
                 q.put({"kind": "task", "text": text, "msg_id": msg_id,
-
                        "cancel": cancel, "media": media})
-
         if over:
-
             try:
-
                 client.send(chat_id, "I'm already working through %d message(s) here - "
 
                                      "send this one when they are done." % TG_QUEUE_MAX)
-
             except Exception as e:                          # noqa: BLE001 - the cap holds
-
                 log.warning("telegram: could not say the queue is full: %s", e)
 
     def submit_command(chat_id, text, sender=""):
-
         """Answer a command in order with this chat's runs.
 
         Commands go through the chat's worker exactly as tasks do - one path, so a
@@ -48700,49 +48265,30 @@ def run_telegram():
         Mattermost worker reads its channel queue: the state a command writes (the
         session, the model, the plan) belongs to the run that is live.
         """
-
         over = False
-
         with locks:
-
             q = queues.get(chat_id)
-
             if q is not None and q.qsize() >= TG_QUEUE_MAX:
-
                 over = True
-
             else:
-
                 if q is None:
-
                     q = queues[chat_id] = queue.Queue()
-
                     t = threading.Thread(target=worker, args=(chat_id,), daemon=True,
-
                                          name="tg-%s" % chat_id)
-
                     workers[chat_id] = t
-
                     t.start()
-
                 q.put({"kind": "cmd", "text": text, "sender": sender})
-
         if over:
-
             try:
-
                 client.send(chat_id, "I'm already working through %d message(s) here - "
 
                                      "send this one when they are done." % TG_QUEUE_MAX)
-
             except Exception as e:                          # noqa: BLE001 - the cap holds
-
                 log.warning("telegram: could not say the queue is full: %s", e)
 
 
 
     poller.submit = submit
-
     poller.submit_command = submit_command
 
 
@@ -48752,44 +48298,28 @@ def run_telegram():
     # used to be delivered again and each DM launched a full run - the same order,
     # answered twice or three times. It is read here and written after every batch.
     try:
-
         offset = int((_state().get("telegram_offset") or 0))
-
     except (TypeError, ValueError):
-
         offset = 0
-
     _persisted_offset = offset
 
     def _remember_offset(nxt):
-
         """Record the next update_id to ask for, so a restart does not replay."""
-
         nonlocal _persisted_offset
-
         try:
-
             _state(lambda st: st.__setitem__("telegram_offset", int(nxt)))
-
             _persisted_offset = int(nxt)
-
         except Exception as e:                              # noqa: BLE001 - not fatal
-
             log.debug("telegram: could not persist the update offset: %s", e)
-
     _failing_since = None
     # The lane is not "up" until the API has ANSWERED a poll: lane_up before the loop
     # reported a lane that died on its first poll as up for the whole grace window
     # (A-178). `_heard` is that first-answer flag; a recovery re-uses the same call.
     _heard = False
     while True:
-
         try:
-
             updates = client.updates(offset)
-
         except Exception as exc:                            # noqa: BLE001 - retried
-
             if _lane_error_permanent(exc):
 
                 # A token revoked MID-RUN answered and said no; retrying it every 5s
@@ -48798,18 +48328,14 @@ def run_telegram():
                 log.critical("telegram: the token was refused mid-run (%s) - stopping "
 
                              "the lane; replace TINYCMDR_TG_TOKEN and restart", exc)
-
                 _refuse("the Telegram token was refused mid-run: %s" % _lane_reason(exc))
 
             # MONOTONIC: this window must not be broken by a wall-clock step (NTP, a VM
             # resume) - `now - _failing_since` going negative is read as "no time has
             # passed" and silences the report (A-182).
             now = time.monotonic()
-
             if _failing_since is None:
-
                 _failing_since = now
-
             elif lane_poll_failure_due(_failing_since, now):
 
                 # The loop retries for ever in silence: without this, health says the
@@ -48818,41 +48344,24 @@ def run_telegram():
                 # CLASS accumulates even though the transport's message varies per
                 # attempt (A-179/A-180), and the episode is reported once, not per
                 # window.
-
                 lane_heartbeat_stale("telegram",
                                      "poll failing for %d min: %s"
                                      % (int((now - _failing_since) / 60), exc))
-
                 _failing_since = now
-
             log.warning("telegram: poll failed (%s), retrying in 5s", exc)
-
             time.sleep(5)
-
             continue
-
         if not _heard or _failing_since is not None:
-
             lane_up("telegram", "connected as @%s" % who)
-
             _heard = True
-
             _failing_since = None
-
         for update in updates:
-
             offset = max(offset, int(update.get("update_id") or 0) + 1)
-
             try:
-
                 poller.handle(update)
-
             except Exception:                               # noqa: BLE001 - per update
-
                 log.exception("telegram: one update failed")
-
         if offset != _persisted_offset:
-
             _remember_offset(offset)
 
 
@@ -50587,6 +50096,11 @@ def _cli_command(text):
     if bare == "restart":
         print(dim("  `restart` runs in a shell on the host: `tinycmdr restart`"))
         return True
+    if bare in ("hosts", "to", "reasoning"):
+        out = verb_from_chat((bare + (" " + rest if rest else "")), _cli_key())
+        if out:
+            print(out)
+        return True
     if bare in VERBS:
         print(dim("  `%s` is a shell verb on this host: run `tinycmdr %s` there, "
                   "or `%s%s` from chat." % (bare, bare, CMDR, bare)))
@@ -51437,17 +50951,20 @@ def _spawn_replacement():
     .env would be masked by our stale copy: /restart would look like it ignored
     the edit. Strip the keys .env owns and let the child read the file itself.
     """
-    args = [sys.executable, str(BASE_DIR / "tinycmdr.py")]
+    args = [_console_python(), str(BASE_DIR / "tinycmdr.py")]
     env = dict(os.environ)
     for k in _env_file_keys():
         env.pop(k, None)
-    flags = 0
+    popen_kw = {}
     if os.name == "nt":
-        flags = (getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+        popen_kw = hidden_proc_kwargs()
+        popen_kw["creationflags"] = (
+            int(popen_kw.get("creationflags") or 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
     subprocess.Popen(args, cwd=str(BASE_DIR), close_fds=True, env=env,
-                     creationflags=flags, stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                     stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     **popen_kw)
     log.info("replacement process started: %s", " ".join(args))
 
 
@@ -51535,7 +51052,7 @@ def user_is_allowed(sender, user_id):
 
 VERBS = ("status", "doctor", "health", "model", "reasoning", "config", "setup", "logs", "proc",
          "restart", "update", "clean", "token", "version", "run", "help", "failures",
-         "approvals", "web", "search", "limits", "computer_use", "quit")
+         "approvals", "web", "search", "limits", "computer_use", "hosts", "to", "quit")
 
 def ensure_launcher_executable():
     """Give the folder's launcher its execute bit back after a pull or an adoption.
@@ -51748,6 +51265,8 @@ VERB_HELP = """tinycmdr <verb> — management, never a model call
   search test [q]    run one query through the chain and say what each provider answered
   computer-use [install|doctor|permissions|status]
                      manage the pinned cua-driver desktop backend for computer_use
+  hosts              list linked cohort boxes configured in agent.a2a_remotes
+  to <host> <msg>    send a message directly to a cohort box over A2A (no local LLM call)
   setup              interactive wizard: model, Mattermost, Telegram, the page, web search
   config get|set|unset <dotted.key> [value]
                      read or edit config.json (a read-back is printed; secrets refused)
@@ -53569,22 +53088,40 @@ def _update_asset():
     return "tinycmdr-linux.tar.gz"
 
 
+_UPDATE_DOWNLOAD_MAX = 256 * 1024 * 1024
+
+
 def _download(url, dest):
     """(ok, why). requests when it is there, urllib otherwise - both already present."""
+    parsed = urllib.parse.urlsplit(str(url or ""))
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False, "refused URL scheme %r (only http/https allowed)" % parsed.scheme
     try:
         import requests
         with requests.get(url, timeout=60, stream=True) as r:
             if r.status_code != 200:
                 return False, "HTTP %d" % r.status_code
+            total = 0
             with open(dest, "wb") as fh:
                 for chunk in r.iter_content(65536):
+                    total += len(chunk)
+                    if total > _UPDATE_DOWNLOAD_MAX:
+                        return False, "download exceeded %d bytes" % _UPDATE_DOWNLOAD_MAX
                     fh.write(chunk)
         return True, ""
     except Exception:                                    # noqa: BLE001 - urllib is the retry
         try:
-            import urllib.request
-            with urllib.request.urlopen(url, timeout=60) as resp, open(dest, "wb") as fh:
-                shutil.copyfileobj(resp, fh)
+            from urllib import request as _urlreq
+            with _urlreq.urlopen(url, timeout=60) as resp, open(dest, "wb") as fh:
+                total = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _UPDATE_DOWNLOAD_MAX:
+                        return False, "download exceeded %d bytes" % _UPDATE_DOWNLOAD_MAX
+                    fh.write(chunk)
             return True, ""
         except Exception as e2:                          # noqa: BLE001
             return False, "%s: %s" % (type(e2).__name__, e2)
@@ -53683,7 +53220,7 @@ def _verify_release_signature(sums_path, sig_path, pubkey):
             proc = subprocess.run(
                 [ssh, "-Y", "verify", "-f", str(allowed), "-I", "tinycmdr-release",
                  "-n", "tinycmdr-release", "-s", str(sig_path)],
-                stdin=sums, capture_output=True, timeout=30)
+                stdin=sums, capture_output=True, timeout=30, **hidden_proc_kwargs())
         out = (proc.stdout or b"") + (proc.stderr or b"")
         text = out.decode("utf-8", "replace").strip()
         if proc.returncode == 0:
@@ -55872,9 +55409,62 @@ def _verb_run(rest):
 # on purpose: the chat lane answers `/tinycmdr help` with its own list of commands (the
 # "**Commands**" block), which names the chat verbs a host-side help page cannot, and a
 # suite pins it.
+def _verb_hosts():
+    remotes = a2a_remotes_map()
+    if not remotes:
+        print("no linked cohort boxes configured (set agent.a2a_remotes or ADD COHORT in the page).")
+        return 0
+    for name, entry in sorted(remotes.items()):
+        url = str((entry or {}).get("url") or "?")
+        print("  %-16s %s" % (name, url))
+    return 0
+
+
+def _verb_to(rest):
+    if len(rest) < 2:
+        print("usage: tinycmdr to <host> <message>", file=sys.stderr)
+        return 2
+    remote = rest[0]
+    msg_text = " ".join(rest[1:]).strip()
+    if not msg_text:
+        print("usage: tinycmdr to <host> <message>", file=sys.stderr)
+        return 2
+    url, token, err = a2a_remote_target(remote)
+    if err:
+        print(err, file=sys.stderr)
+        return 1
+    timeout = float((CONFIG.get("agent") or {}).get("a2a_timeout") or 120)
+    body = {"jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+            "params": {"message": {"messageId": _a2a_id("msg"),
+                                   "role": "ROLE_USER",
+                                   "parts": [{"text": msg_text}]}}}
+    try:
+        status, data = a2a_post(url, token, body, timeout)
+    except Exception as e:                                       # noqa: BLE001
+        print("ERROR: %s" % e, file=sys.stderr)
+        return 1
+    if status == 401:
+        print("ERROR: %s answered 401 - check token_env for %s." % (url, remote),
+              file=sys.stderr)
+        return 1
+    if status != 200 or not isinstance(data, dict):
+        print("ERROR: %s answered %s" % (url, status), file=sys.stderr)
+        return 1
+    if data.get("error"):
+        print("ERROR: remote %s: %s"
+              % (remote, (data.get("error") or {}).get("message")),
+              file=sys.stderr)
+        return 1
+    task = data.get("result") or {}
+    parts = ((task.get("status") or {}).get("message") or {}).get("parts") or []
+    answer = "\n".join(str(p.get("text") or "") for p in parts if "text" in p).strip()
+    print("[%s] %s" % (remote, answer or "(no text answer)"))
+    return 0
+
+
 _CHAT_VERB_SET = frozenset(("status", "doctor", "health", "version", "proc",
                             "config", "limits", "model", "logs", "clean", "update",
-                            "reasoning", "approvals", "failures"))
+                            "reasoning", "approvals", "failures", "hosts", "to"))
 
 
 def verb_from_chat(argv_line, session_key=None):
@@ -56283,6 +55873,10 @@ def run_verb(argv, ask=False):
         return _verb_config(rest)
     if verb == "limits":
         return _verb_limits(rest)
+    if verb == "hosts":
+        return _verb_hosts()
+    if verb == "to":
+        return _verb_to(rest)
     if verb == "update":
         return _verb_update(rest, ask=ask)
     if verb == "clean":

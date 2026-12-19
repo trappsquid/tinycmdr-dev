@@ -109,6 +109,32 @@ def supervisor_lock():
         return True   # lock mechanics broken: never block on that
 
 
+def _console_python():
+    """Prefer console python.exe over GUI pythonw.exe on Windows so the bot carries a
+    hidden console that children and grandchildren inherit without flashing windows."""
+    exe = sys.executable
+    if os.name == "nt":
+        sibling = Path(exe).with_name("python.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return exe
+
+
+def _hidden_kwargs():
+    """Windows creationflags + STARTUPINFO(SW_HIDE) so python.exe opens no visible window."""
+    if os.name != "nt":
+        return {}
+    kw = {"creationflags": NO_WINDOW}
+    try:
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+        kw["startupinfo"] = si
+    except Exception:
+        pass
+    return kw
+
+
 def start_bot():
     """Launch the bot hidden, its stdout appended to logs/bot-stdout.log."""
     LOGS.mkdir(exist_ok=True)
@@ -125,10 +151,10 @@ def start_bot():
     fh.write("\n===== supervised start {} =====\n".format(
         time.strftime("%Y-%m-%d %H:%M:%S")))
     fh.flush()
-    proc = subprocess.Popen([sys.executable, str(BOT)] + list(CHILD_ARGS),
+    proc = subprocess.Popen([_console_python(), str(BOT)] + list(CHILD_ARGS),
                             cwd=str(BASE_DIR), stdout=fh, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, env=env,
-                            creationflags=NO_WINDOW)
+                            **_hidden_kwargs())
     log("started bot: pid %d%s" % (proc.pid, (" args=%s" % " ".join(CHILD_ARGS))
                                    if CHILD_ARGS else ""))
     return proc, fh

@@ -35,6 +35,15 @@ import tempfile
 from pathlib import Path
 
 
+def _console_python():
+    exe = sys.executable
+    if os.name == "nt":
+        sibling = Path(exe).with_name("python.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return exe
+
+
 def _hidden():
     """Popen kwargs that keep a console child from flashing a window.
 
@@ -287,7 +296,7 @@ def _load_check(target, ctx):
         # (soul.md, theme.toml from their shipped seeds) into the tree beside it - right
         # for a real start, and exactly the dirt a check against a fresh checkout must
         # not create (A-2026-10-11-05); the guard the suites use rides in explicitly.
-        proc = subprocess.run([sys.executable, tmp, str(app), str(target)],
+        proc = subprocess.run([_console_python(), tmp, str(app), str(target)],
                               capture_output=True, text=True,
                               timeout=120,
                               env=_scrubbed_env(ctx),

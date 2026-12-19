@@ -1837,6 +1837,44 @@ capability is told so instead of being guessed at.
     check("tools_dir_verdict() with no argument gives the shelf verdict, not a TypeError",
           isinstance(_vd, str) and "./tools/" in _vd and "drop-in file" in _vd, _vd)
 
+    # ---- tool_skill show/get/open aliases, read_file negative tail, _operator_user & responses tool_choice ----
+    _sk_dir = Path(tempfile.mkdtemp(prefix="fb-skill-alias-"))
+    _saved_skills = fb.SKILLS_DIR
+    try:
+        (_sk_dir / "demo-book").mkdir(parents=True)
+        (_sk_dir / "demo-book" / "SKILL.md").write_text(
+            "---\nname: demo-book\ndescription: Demo runbook\n---\n# Demo\nStep one.\n",
+            encoding="utf-8")
+        fb.SKILLS_DIR = _sk_dir
+        for _act in ("read", "show", "get", "open"):
+            _res = fb.tool_skill({"action": _act, "name": "demo-book"}, {})
+            check(f"tool_skill action={_act} returns the runbook body",
+                  isinstance(_res, str) and "Step one." in _res, _res)
+        _tf = _sk_dir / "sample.txt"
+        _tf.write_text("a\nb\nc\n", encoding="utf-8")
+        _neg = fb.tool_read_file({"path": str(_tf), "tail": -2}, {})
+        check("tool_read_file refuses negative tail",
+              isinstance(_neg, str) and _neg.startswith("ERROR:"), _neg)
+    finally:
+        fb.SKILLS_DIR = _saved_skills
+        shutil.rmtree(_sk_dir, ignore_errors=True)
+
+    _op_m = {"role": "user", "content": "[ERROR] disk full", "_operator": True}
+    _hn_m = {"role": "user", "content": "plain harness note", "_harness": True}
+    check("_operator_user honors explicit _operator and _harness flags",
+          fb._operator_user(_op_m) and not fb._operator_user(_hn_m))
+    _wired = fb._messages_for_wire([_op_m, {"role": "assistant", "content": "ok"}],
+                                   "http://127.0.0.1:8081/v1")
+    check("_messages_for_wire strips private underscore keys",
+          all(not any(k.startswith("_") for k in m) for m in _wired), _wired)
+    _rp = fb.responses_payload("m", [{"role": "user", "content": "hi"}],
+                               tools=[{"type": "function",
+                                       "function": {"name": "shell", "description": "s",
+                                                    "parameters": {}}}],
+                               tool_choice="none")
+    check("responses_payload forwards tool_choice='none'",
+          _rp.get("tool_choice") == "none", _rp)
+
     print()
     print("%d passed, %d failed" % (len(PASSES), len(FAILS)))
     sys.exit(1 if FAILS else 0)

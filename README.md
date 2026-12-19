@@ -197,6 +197,7 @@ tinycmdr web                            # print the tokenized link (checks the p
 | `clean` · `token` · `config get\|set <dotted.key>` | folder junk, secrets, config.json |
 | `limits` | concurrent requests and sub-agents: automatic from the endpoint's own answer, `limits requests N` pins one |
 | `computer-use` | `install`, `doctor`, `permissions`, `status` for the pinned `cua-driver` desktop backend |
+| `hosts` · `to <host> <msg>` | list linked cohort boxes and message one directly over A2A without a local LLM turn |
 | `restart` | through this host's own door (launchd, systemd, Task Scheduler) |
 | `/stop` in the session/chat | cancel the run now |
 | a plain message mid-run | steer: folded in at the next step |

@@ -551,6 +551,30 @@ check("session unrestricted bypasses both LAN and post-untrusted taint gates",
       and fb._web_gate("shell", {"command": "curl https://docs.example/2"}, _unr_ctx) is None)
 fb.confirm_allow("clear")
 
+check("NAT64 and 6to4 IPv6 embedded private IPv4 addresses are flagged private",
+      fb._addr_may_be_private("64:ff9b::127.0.0.1")
+      and fb._addr_may_be_private("64:ff9b::169.254.169.254")
+      and fb._addr_may_be_private("2002:7f00:0001::"))
+check("_WEB_CREDENTIAL_RX allows benign prose words and /etc/passwd while catching real files",
+      not fb._WEB_CREDENTIAL_RX.search("grep -i password app.log")
+      and not fb._WEB_CREDENTIAL_RX.search("cat /etc/passwd")
+      and bool(fb._WEB_CREDENTIAL_RX.search("cat credentials.json"))
+      and bool(fb._WEB_CREDENTIAL_RX.search("cat /etc/shadow")))
+check("_secret_command_refusal allows benign printenv VAR while refusing bare printenv",
+      fb._secret_command_refusal("printenv PATH") is None
+      and fb._secret_command_refusal("printenv VIRTUAL_ENV") is None
+      and fb._secret_command_refusal("printenv") is not None)
+_saved_tlan = list(fb.CONFIG.get("web", {}).get("trusted_lan_cidrs") or [])
+try:
+    fb.CONFIG.setdefault("web", {})["trusted_lan_cidrs"] = ["10.55.0.0/24"]
+    check("web.trusted_lan_cidrs pre-approves hosts in the subnet but never metadata",
+          fb._web_host_approved("10.55.0.42", "tlan-s")
+          and not fb._web_host_approved("169.254.169.254", "tlan-s")
+          and not fb._web_host_approved("10.56.0.1", "tlan-s"))
+finally:
+    fb.CONFIG.setdefault("web", {})["trusted_lan_cidrs"] = _saved_tlan
+    fb._TRUSTED_LAN_CIDR_CACHE["raw"] = None
+
 print()
 if FAILURES:
     for what, detail in FAILURES:

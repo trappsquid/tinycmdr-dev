@@ -419,6 +419,36 @@ def main():
     console_python_checks()
     execute_code_checks()
 
+    # Every Windows spawn path that runs console children or restarts the bot must prefer
+    # sibling python.exe (hidden console inheritance) and pass STARTUPINFO(SW_HIDE) alongside
+    # CREATE_NO_WINDOW (never DETACHED_PROCESS or bare creationflags without STARTUPINFO).
+    proc_src = SRC.read_text(encoding="utf-8")
+    check("tools/process.py spawns _WRAPPER with _console_python(), not bare sys.executable",
+          "def _console_python" in proc_src
+          and "[_console_python(), \"-c\", _WRAPPER" in proc_src
+          and "[sys.executable, \"-c\", _WRAPPER" not in proc_src)
+    ts_src = (BASE / "tools" / "toolsmith.py").read_text(encoding="utf-8")
+    check("tools/toolsmith.py runs _load_check under _console_python()",
+          "def _console_python" in ts_src
+          and "[_console_python(), tmp" in ts_src)
+    sup_src = (BASE / "tinycmdr-supervise.py").read_text(encoding="utf-8")
+    check("tinycmdr-supervise.py launches the bot with _console_python() and _hidden_kwargs()",
+          "def _console_python" in sup_src and "def _hidden_kwargs" in sup_src
+          and "[_console_python(), str(BOT)]" in sup_src
+          and "**_hidden_kwargs()" in sup_src)
+    cu_src = (BASE / "tools" / "computer_use.py").read_text(encoding="utf-8")
+    check("tools/computer_use.py uses _windows_hide_kwargs() with STARTUPINFO SW_HIDE",
+          "def _windows_hide_kwargs" in cu_src
+          and "**_windows_hide_kwargs()" in cu_src
+          and "creationflags=_windows_hide_flags()" not in cu_src)
+    app_src = (BASE / "tinycmdr.py").read_text(encoding="utf-8")
+    m_spawn = app_src.find("def _spawn_replacement():")
+    spawn_body = app_src[m_spawn:m_spawn + 1400] if m_spawn >= 0 else ""
+    check("_spawn_replacement uses _console_python() and hidden_proc_kwargs(), not DETACHED_PROCESS",
+          "_console_python()" in spawn_body
+          and "hidden_proc_kwargs()" in spawn_body
+          and "DETACHED_PROCESS" not in spawn_body, spawn_body[:260])
+
     windows_child_probe(wrapper)
     windows_default_probe()
 

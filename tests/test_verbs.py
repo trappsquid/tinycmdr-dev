@@ -2969,6 +2969,18 @@ def _body():
     check("H1: `tasks` is no longer a verb (the ledger was removed)",
           rc == 2 and "unknown verb" in err, (rc, err[:120]))
 
+    _saved_rem = dict(fb.CONFIG["agent"].get("a2a_remotes") or {})
+    try:
+        fb.CONFIG["agent"]["a2a_remotes"] = {"lab": {"url": "http://127.0.0.1:9999"}}
+        _h_out = fb.verb_from_chat("hosts", "verb-fleet")
+        check("fleet: `hosts` lists configured a2a_remotes in chat",
+              "lab" in _h_out and "127.0.0.1:9999" in _h_out, _h_out)
+        _to_usage = fb.verb_from_chat("to lab", "verb-fleet")
+        check("fleet: `to` without a message prints usage",
+              "usage:" in _to_usage.lower(), _to_usage)
+    finally:
+        fb.CONFIG["agent"]["a2a_remotes"] = _saved_rem
+
     print()
     _tail()
     return 1 if FAILS else 0

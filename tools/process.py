@@ -340,6 +340,17 @@ def _scrubbed_env():
     return out
 
 
+def _console_python():
+    """Prefer sibling python.exe over pythonw.exe on Windows so the wrapper carries a
+    hidden console that its child commands inherit without popping visible windows."""
+    exe = sys.executable
+    if os.name == "nt":
+        sibling = Path(exe).with_name("python.exe")
+        if sibling.is_file():
+            return str(sibling)
+    return exe
+
+
 def spawn_detached(jid, argv, shell, env=None):
     """Start a wrapped job WITHOUT touching the table. Returns (proc, log_path, spool).
 
@@ -360,7 +371,7 @@ def spawn_detached(jid, argv, shell, env=None):
     with open(log_path, "wb") as fout:
         _owner_only(log_path)
         proc = subprocess.Popen(
-            [sys.executable, "-c", _WRAPPER, json.dumps(argv),
+            [_console_python(), "-c", _WRAPPER, json.dumps(argv),
              "1" if shell else "0", str(spool), _HIDE_CHILD],
             stdout=fout, stderr=fout, stdin=subprocess.DEVNULL,
             cwd=str(BASE), env=child_env, **_hidden())
@@ -431,7 +442,7 @@ def spawn_probe(argv, shell, env=None):
         state["spool"] = ""
     child_env = _scrubbed_env() if env is None else env
     proc = subprocess.Popen(
-        [sys.executable, "-c", _WRAPPER, json.dumps(argv), "1" if shell else "0",
+        [_console_python(), "-c", _WRAPPER, json.dumps(argv), "1" if shell else "0",
          state["spool"] or "", _HIDE_CHILD],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL, cwd=str(BASE), env=child_env, **_hidden())

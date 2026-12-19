@@ -574,6 +574,57 @@ try:
     finally:
         fb.ENV_FILE = _tmp_env2
         fb._refresh_secrets()
+
+    # ---- write_file refuses _secret_path, active reasoning_content & memory update tags scrub,
+    #      and _script_run_refusal checks every script for block before returning confirm ----
+    _env_target = work / "sub-secret" / ".env"
+    _env_res = fb.tool_write_file({"path": str(_env_target), "content": "KEY=1\n"},
+                                  {"session_key": "sec-wf"})
+    check("tool_write_file hard-refuses _secret_path (.env)",
+          isinstance(_env_res, str) and _env_res.startswith("REFUSED")
+          and not _env_target.exists(), _env_res)
+
+    _ok_sh = work / "confirm_only.sh"
+    _bad_sh = work / "blocked_second.sh"
+    _ok_sh.write_text("reboot\n", encoding="utf-8")
+    _bad_sh.write_text("rm -rf /\n", encoding="utf-8")
+    _sctx = {"session_key": "sec-script-order", "confirm_cb": lambda *a, **kw: True}
+    fb._note_written(_ok_sh, _sctx)
+    fb._note_written(_bad_sh, _sctx)
+    _sref = fb._script_run_refusal(f"bash {_ok_sh} && bash {_bad_sh}", "shell", _sctx)
+    check("_script_run_refusal blocks when a later script holds a block-tier command",
+          isinstance(_sref, str) and "BLOCKED" in _sref.upper(), _sref)
+
+    _saved_sec = fb._SECRETS
+    try:
+        fb._SECRETS = fb._SecretSet(["SUPER_SECRET_TOKEN_98765"])
+        _nmsg = fb._normalize_assistant_message(
+            {"role": "assistant", "content": "ok",
+             "reasoning_content": "saw SUPER_SECRET_TOKEN_98765 here"})
+        check("_normalize_assistant_message scrubs active-turn reasoning_content",
+              "SUPER_SECRET_TOKEN_98765" not in (_nmsg.get("reasoning_content") or ""),
+              _nmsg.get("reasoning_content"))
+
+        _saved_mem = (fb.MEMORY_DIR, fb.MEMORY_INDEX, fb.MEMORY_LOG, fb.MEMORY_LOCK_FILE)
+        _mdir = work / "mem-tags"
+        try:
+            fb.MEMORY_DIR = _mdir
+            fb.MEMORY_INDEX = _mdir / "index.md"
+            fb.MEMORY_LOG = _mdir / "log.md"
+            fb.MEMORY_LOCK_FILE = _mdir / ".lock"
+            fb.tool_memory({"action": "add", "title": "Tag Scrub Fact",
+                            "body": "Body line", "tags": ["safe"]}, {})
+            _rows = fb.memory_scan()
+            _cid = _rows[0]["id"]
+            fb.tool_memory({"action": "update", "id": _cid,
+                            "tags": ["SUPER_SECRET_TOKEN_98765"]}, {})
+            _txt = (_mdir / f"{_cid}.md").read_text(encoding="utf-8")
+            check("tool_memory update scrubs secrets from tags",
+                  "SUPER_SECRET_TOKEN_98765" not in _txt, _txt)
+        finally:
+            fb.MEMORY_DIR, fb.MEMORY_INDEX, fb.MEMORY_LOG, fb.MEMORY_LOCK_FILE = _saved_mem
+    finally:
+        fb._SECRETS = _saved_sec
 finally:
     shutil.rmtree(work, ignore_errors=True)
 
