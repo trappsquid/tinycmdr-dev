@@ -5379,10 +5379,10 @@
     {
       "id": "auto-learn-curator-profile-writable-skills-and-tool-updates",
       "title": "background learning curator, bounded operator profile, session freeze-snapshots, writable skills, and rollback-backed tool updates",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "3322b68",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "I added memory/profile.md with hard character caps and session freeze-snapshots for KV cache stability, an asynchronous preemptible background learning curator triggered by preference signals, turn cadence, tool-heavy runs, and compaction eviction under a memory/skill allowlist with tool-update proposals, writable skill actions with usage tracking, and rollback-backed create_tool action=update.",
       "gate": "tests/test_memory_surface.py, tests/test_tool_load_surface.py, tests/test_config_example.py, tests/test_safety_surface.py and tests/test_envelope.py grade these features."
