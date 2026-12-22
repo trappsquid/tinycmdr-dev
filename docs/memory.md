@@ -29,6 +29,7 @@ frontmatter and makes progressive disclosure the shape of the corpus:
 ```
 memory/
   index.md      # frontmatter: okf_version "0.2" only; the progressive-disclosure list
+  profile.md    # bounded operator preferences and daily standing rules (profile_max_chars)
   log.md        # newest-first update history, ISO dates; rotates to log.md.1 at 64 KB
   log.md.1      # the one predecessor (absent until log.md reaches the bound)
   <slug>.md     # one concept per fact
@@ -92,6 +93,7 @@ grammar-constrained engine can emit them):
 | `read` | the concept verbatim, with its tier/staleness header |
 | `search` | title/description/tags/body substring hits |
 | `list` | the index (what the prompt carries) |
+| `profile` | read or update `memory/profile.md` (bounded operator preferences and daily standing rules, capped at `profile_max_chars` and refused rather than truncated) |
 
 Rules that are not negotiable in the handler: a body over `memory_concept_max_chars` is
 **refused, never truncated** (a half-fact rides every future prompt - the notes.md
@@ -107,13 +109,16 @@ ever.
 
 ## What the prompt carries
 
-`static_context_block()` (the cached system prompt, built once per run) carries
-the memory index, rendered from the concepts each time the prompt is built - so the
-time-based `(stale)` flag is never frozen at the last mutation (`index.md` is the
-mutation-written browse copy) - capped at `memory_index_max_chars`, with each entry's
-flags - `(stale)`, `(deprecated)`, `(unverified|machine-confirmed|human-reviewed)`. Concepts are read on
-demand with `memory {action: "read"}`. The index over budget is cut with a marker that
-names `memory action=list`; a read path never rewrites the bundle.
+`static_context_block()` carries two bounded views:
+
+- `memory/profile.md` (when non-empty), capped at `profile_max_chars` (`1,400` chars default, `900` in compact profile), so operator preferences and standing daily operational rules ride the prompt verbatim without spending a lookup turn.
+- the memory index, rendered from the concepts each time the prompt is built - so the time-based `(stale)` flag is never frozen at the last mutation (`index.md` is the mutation-written browse copy) - capped at `memory_index_max_chars`, with each entry's flags - `(stale)`, `(deprecated)`, `(unverified|machine-confirmed|human-reviewed)`. Concepts are read on demand with `memory {action: "read"}`. The index over budget is cut with a marker that names `memory action=list`; a read path never rewrites the bundle.
+
+Within a live conversation, `Agent` freezes the static prompt snapshot at session start so background writes to `memory/`, `memory/profile.md`, or `skills/` never bust the endpoint's KV prefix cache mid-session; any session-local saves ride as a compact delta in `volatile_context()`, and `/new` or compaction refreshes the frozen snapshot cleanly.
+
+## Background learning curator
+
+When `agent.auto_learn` is `true` (default), tinycmdr runs an asynchronous, preemptible background curator after preference or correction signals, every `auto_learn_turns` user turns, after tool-heavy runs (`auto_learn_tool_steps`), and on context slices evicted by compaction. The curator runs with a restricted toolset (`memory` and `skill` only), yields immediately if a new operator message arrives, updates `memory/profile.md`, OKF concepts, or on-demand `skills/` runbooks without bloating the revolving token budget, and surfaces executable custom-tool improvement ideas (`TOOL_PROPOSAL`) through the existing approval path rather than silently editing `tools/`.
 
 `notes.md` is legacy: still read (capped at `notes_max_chars`) and labelled as such, but
 no tool writes it. Retiring it is the operator's call.

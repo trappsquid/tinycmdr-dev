@@ -297,6 +297,48 @@ in a temp tree, no network and no Mattermost connection.
             fb.TOOLS_DIR, fb.REGISTRY = saved_dir, saved_reg
 
 
+    def test_create_tool_update_and_rollback():
+        """create_tool action=update reloads in place and rolls back cleanly on broken code."""
+        d = tool_files_dir("update-rollback")
+        saved_dir, saved_reg = fb.TOOLS_DIR, fb.REGISTRY
+        fb.TOOLS_DIR = d
+        fb.REGISTRY = type(fb.REGISTRY)(d)
+        try:
+            v1 = (
+                "NAME = 'updater_demo'\n"
+                "DESCRIPTION = 'v1 demo tool'\n"
+                "SCHEMA = {'type': 'object', 'properties': {}, 'required': []}\n"
+                "def run(args, ctx): return 'v1-ok'\n"
+            )
+            v2 = (
+                "NAME = 'updater_demo'\n"
+                "DESCRIPTION = 'v2 demo tool'\n"
+                "SCHEMA = {'type': 'object', 'properties': {}, 'required': []}\n"
+                "def run(args, ctx): return 'v2-ok'\n"
+            )
+            bad = "NAME = 'updater_demo'\nraise RuntimeError('broken update')\n"
+            r1 = fb.tool_create_tool({"name": "updater_demo", "code": v1}, {})
+            check("create_tool creates initial tool", r1.startswith("OK:"), r1)
+            check("v1 runs", fb.REGISTRY.custom["updater_demo"]["fn"]({}, {}) == "v1-ok")
+            r2 = fb.tool_create_tool({"action": "update", "name": "updater_demo", "code": v2}, {})
+            check("create_tool action=update succeeds", r2.startswith("OK:"), r2)
+            check("v2 is hot-loaded", fb.REGISTRY.custom["updater_demo"]["fn"]({}, {}) == "v2-ok")
+            r3 = fb.tool_create_tool({"action": "update", "name": "updater_demo", "code": bad}, {})
+            check("broken update is refused and reports rollback",
+                  r3.startswith("ERROR:") and "rolled back" in r3, r3)
+            check("...and v2 stays restored on disk and in REGISTRY",
+                  fb.REGISTRY.custom["updater_demo"]["fn"]({}, {}) == "v2-ok"
+                  and "v2-ok" in (d / "updater_demo.py").read_text(encoding="utf-8"),
+                  (d / "updater_demo.py").read_text(encoding="utf-8"))
+            rcore = fb.tool_create_tool({"action": "update", "name": "shell", "code": v2}, {})
+            check("updating a core tool is refused", rcore.startswith("ERROR:"), rcore)
+            rmiss = fb.tool_create_tool({"action": "update", "name": "missing_tool", "code": v2}, {})
+            check("updating a nonexistent tool points to action=new",
+                  rmiss.startswith("ERROR:") and "action='new'" in rmiss, rmiss)
+        finally:
+            fb.TOOLS_DIR, fb.REGISTRY = saved_dir, saved_reg
+
+
     def test_a_walk_of_the_tool_table_survives_a_registration():
         """A listing walks REGISTRY.custom while another lane's create_tool can add to it.
 
@@ -1432,6 +1474,45 @@ capability is told so instead of being guessed at.
               "unknown action" in out and "No skill named" not in out, out[:160])
         out = fb.tool_skill({"action": "search", "topic": "MATTERMOST TOKEN"}, {})
         check("an uppercase topic still finds its words", "Minting a token" in out, out[:120])
+
+        # ---- writable skills: create, update, usage tracking, always gate, deprecate ----
+        r_ro = fb.tool_skill({"action": "create", "name": "daily-backup", "body": "# Backup\nRun rsync."},
+                             {"capabilities": "read"})
+        check("read-only sub-agent cannot create skills", r_ro.startswith("ERROR:"), r_ro)
+        r_c = fb.tool_skill({"action": "create", "name": "daily-backup",
+                             "description": "Nightly backup workflow",
+                             "body": "# Daily Backup\nRun backup script and verify checksums."},
+                            {"session_key": "sk-write-1"})
+        check("skill create writes SKILL.md and indexes it",
+              r_c.startswith("OK:") and any(s["name"] == "daily-backup" for s in fb.skill_index()), r_c)
+        r_dup = fb.tool_skill({"action": "create", "name": "daily-backup", "body": "dup"}, {})
+        check("duplicate skill create points to action=update",
+              r_dup.startswith("ERROR:") and "update" in r_dup, r_dup)
+        r_read = fb.tool_skill({"action": "read", "name": "daily-backup"}, {})
+        check("reading the created skill returns its body and bumps usage",
+              "Daily Backup" in r_read and fb._skill_usage_load().get("daily-backup", {}).get("count") == 1,
+              (r_read[:120], fb._skill_usage_load()))
+        r_upd = fb.tool_skill({"action": "update", "name": "daily-backup",
+                               "body": "# Daily Backup\nRun backup script, verify checksums, prune old logs."},
+                              {"session_key": "sk-write-1"})
+        check("skill update edits SKILL.md in place",
+              r_upd.startswith("OK:") and "prune old logs" in fb.tool_skill({"action": "read", "name": "daily-backup"}, {}),
+              r_upd)
+        _saved_am = fb.CONFIG["agent"].get("approval_mode")
+        fb.CONFIG["agent"]["approval_mode"] = "auto"
+        try:
+            r_alw = fb.tool_skill({"action": "create", "name": "always-rule",
+                                   "body": "Always do X.", "always": True},
+                                  {"session_key": "sk-write-1", "confirm_cb": None})
+            check("always=True without a confirm door is declined and points to profile",
+                  not r_alw.startswith("OK:") and "profile" in r_alw, r_alw)
+        finally:
+            fb.CONFIG["agent"]["approval_mode"] = _saved_am
+        r_dep = fb.tool_skill({"action": "deprecate", "name": "daily-backup"},
+                              {"session_key": "sk-write-1"})
+        check("skill deprecate archives the skill out of skill_index",
+              r_dep.startswith("OK:") and all(s["name"] != "daily-backup" for s in fb.skill_index()),
+              r_dep)
     finally:
         fb.SKILLS_DIR = _keep_search
         shutil.rmtree(_tmp_search, ignore_errors=True)

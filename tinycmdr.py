@@ -799,6 +799,7 @@ DEFAULT_CONFIG = {
         "memory_index_max_chars": 3000,    # index.md carried in the same block (OKF)
         "memory_concept_max_chars": 6000,  # per-concept body cap, refused not truncated
         "memory_max_concepts": 400,        # past this, add refuses and names the way out
+        "profile_max_chars": 1400,         # bounded operator preferences and standing rules
         "ui_payload_max_chars": 4096,      # one A2UI card; the summary is what the model sees
         # The A2A client exists ONLY when this map is non-empty: {"<name>": {"url":
         # "http://box:8790", "token_env": "TINYCMDR_MM_TOKEN_BOX"}}. A box with no mesh
@@ -874,6 +875,12 @@ DEFAULT_CONFIG = {
         "remember_nudge": False,    # one line when a lookup answers a durable-fact question
         "remember_offer": True,     # ask save-or-dismiss after a run that re-derived facts
         "remember_offer_steps": 4,  # ... with at least this many hand-driven calls
+        "auto_learn": True,         # background post-turn and pre-compaction memory/skill curator
+        "auto_learn_turns": 6,      # periodic review cadence in completed user turns (0 = signal/compact only)
+        "auto_learn_tool_steps": 6, # tool-heavy run threshold for background review (0 = off)
+        "curator_model": "",        # optional model override for the background curator (empty = inherit)
+        "curator_max_seconds": 45,  # wall-clock cap for one background curator pass
+        "curator_announce": True,   # post a terse one-line notice when background curation saves something
         "memory_dup_overlap": 0.6,  # Jaccard body overlap at which add refuses a restatement
         "auto_continue": True,
         "auto_continue_max": 2,
@@ -1514,7 +1521,8 @@ _KNOWN_CONFIG_KEYS = {
         "approval_mode", "ask_question_ttl_hours", "ask_timeout_continues",
         "ask_user", "ask_user_wait_seconds", "atlas_enabled",
         "atlas_file", "atlas_max_chars", "auto_background_seconds",
-        "auto_continue", "auto_continue_max", "blocked_patterns",
+        "auto_continue", "auto_continue_max", "auto_learn",
+        "auto_learn_tool_steps", "auto_learn_turns", "blocked_patterns",
         "blocked_patterns_extra", "bot_name", "build_mode",
         "build_tools", "catch_up_max_minutes", "catch_up_seconds",
         "checkin_minutes", "checkin_note_chars", "checkin_note_min_seconds",
@@ -1525,6 +1533,7 @@ _KNOWN_CONFIG_KEYS = {
         "confirm_content_patterns", "confirm_content_patterns_extra", "confirm_deletes",
         "confirm_patterns", "confirm_patterns_extra", "confirm_without_door",
         "context_files", "context_files_max_chars", "core_tools",
+        "curator_announce", "curator_max_seconds", "curator_model",
         "debug_dump_dir", "digest_enabled", "digest_lines",
         "digest_min_chars", "disclosure_max", "done_gate",
         "endpoint_tools", "event_log", "expose_env", "fetch_max_chars",
@@ -1537,7 +1546,8 @@ _KNOWN_CONFIG_KEYS = {
         "mint_hint_after", "mint_offer", "mint_offer_steps",
         "notes_max_chars", "nudge_retries", "order_repeat_overlap",
         "plan_drift_after", "plan_enabled", "plan_from_request",
-        "plan_max_steps", "plan_requires_approval", "progress_updates",
+        "plan_max_steps", "plan_requires_approval", "profile_max_chars",
+        "progress_updates",
         "prune_idle_secs", "prune_suffix_tokens", "prune_superseded",
         "release_pubkey", "remember_nudge", "remember_offer",
         "remember_offer_steps", "restate_nudge_after", "restate_stop_after",
@@ -3241,7 +3251,7 @@ _WINDOW_BAND_KEYS = frozenset({
     "tool_carry", "tool_carry_chars",
     "history_exchanges", "digest_lines",
     "notes_max_chars", "memory_concept_max_chars", "memory_index_max_chars",
-    "skills_index_max_chars", "atlas_max_chars",
+    "profile_max_chars", "skills_index_max_chars", "atlas_max_chars",
     "tool_output_max_chars", "fetch_max_chars", "ui_payload_max_chars",
 })
 # The last band reported, only so the "band applies" line is not printed on every
@@ -7402,6 +7412,11 @@ def _capability_refusal(name, ctx):
     every handler; the ordinary approval tiers still run underneath it.
     """
     raw = (ctx or {}).get("capabilities")
+    _skey = str((ctx or {}).get("session_key") or "")
+    _allow = _SUB_TOOL_ALLOWLIST.get(_skey) if _skey else None
+    if _allow is not None and name not in _allow:
+        return ("REFUSED (curator tool allowlist): this background curator may only "
+                "call %s, not `%s`." % (", ".join(sorted(_allow)), name))
     cap = str(raw or "full").strip().lower()
     if cap not in _CAPABILITIES:
         cap = "read"
@@ -11087,7 +11102,7 @@ def remember_offer(session_key, reporter, source="main", trigger="lookup"):
     if not CONFIG["agent"].get("remember_offer", True) or source != "main":
         return ""
     st = run_state(session_key) or {}
-    if st.get("remembered") or st.get("remember_offer_done"):
+    if st.get("remembered") or st.get("remember_offer_done") or st.get("curator_scheduled"):
         return ""
     by = st.get("calls_by") or {}
     hand_total = sum(int(by.get(t) or 0) for t in MINT_HINT_TOOLS)
@@ -11155,6 +11170,7 @@ def offer_after_run(session_key, reporter, source="main"):
     """
     for fn in (lambda: remember_offer(session_key, reporter, source=source,
                                       trigger="lookup"),
+               lambda: curator_proposal_offer(session_key, reporter, source=source),
                lambda: mint_offer(session_key, reporter, source=source),
                lambda: remember_offer(session_key, reporter, source=source,
                                       trigger="event")):
@@ -16707,7 +16723,7 @@ _OKF_KEY_ORDER = ("type", "title", "description", "resource", "tags", "status",
                   "usage_window", "runtime", "parameters", "computation", "executor",
                   "attester")
 _OKF_BARE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./@+-]*$")
-_OKF_RESERVED = ("index", "log")
+_OKF_RESERVED = ("index", "log", "profile")
 # The vocabulary an add may name: anything else writes `type: 5` and opens an index
 # section `# 5` (measured 2026-10-05). Foreign files may still hold other types - the
 # read side tolerates them - but nothing this harness writes leaves the set.
@@ -17080,6 +17096,48 @@ def memory_index_update():
     atomic_write_text(MEMORY_INDEX, memory_index_render())
 
 
+def _memory_profile_path():
+    return MEMORY_DIR / "profile.md"
+
+
+def memory_profile_read():
+    """Return the bounded operator preferences and standing rules file, or ''."""
+    path = _memory_profile_path()
+    try:
+        if path.exists():
+            return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def memory_profile_write(body, actor=None):
+    """Write memory/profile.md with secret scrubbing and a hard character cap.
+
+    Refuses over-cap text rather than silently truncating, forcing consolidation so
+    the revolving prompt budget stays tight.
+    """
+    cap = mem_limit_chars("profile_max_chars", 1400)
+    clean = scrub(str(body or "").strip())
+    if len(clean) > cap:
+        raise ValueError(
+            "profile is %d chars and the limit is %d - merge or prune older rules "
+            "instead of appending." % (len(clean), cap))
+    path = _memory_profile_path()
+    MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+    who = actor or _memory_actor()
+    if not clean:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        _memory_log_append("Profile", "cleared by %s" % who)
+        return {"chars": 0, "cap": cap, "cleared": True}
+    atomic_write_text(path, clean + "\n")
+    _memory_log_append("Profile", "updated (%d/%d chars) by %s" % (len(clean), cap, who))
+    return {"chars": len(clean), "cap": cap, "cleared": False}
+
+
 def _memory_log_append(kind, text):
     """Prepend an entry under today's heading - newest first, per spec §9."""
     day = time.strftime("%Y-%m-%d")
@@ -17445,6 +17503,28 @@ def tool_memory(args, ctx):
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
     actor = _memory_actor()
     cap = mem_limit_chars("memory_concept_max_chars", 6000)
+    if action == "profile":
+        cap_prof = mem_limit_chars("profile_max_chars", 1400)
+        if args.get("body") is None:
+            cur = memory_profile_read()
+            if not cur:
+                return ("memory/profile.md is empty (0/%d chars). Pass `body` to store "
+                        "concise operator preferences and daily standing rules." % cap_prof)
+            return ("memory/profile.md (%d/%d chars)\n%s" % (len(cur), cap_prof, cur))
+        try:
+            res = memory_profile_write(args.get("body"), actor=actor)
+        except ValueError as e:
+            return "ERROR: %s" % e
+        _skey = (ctx or {}).get("session_key")
+        if _skey:
+            _note = ("profile cleared" if res["cleared"]
+                     else "profile updated (%d/%d chars)" % (res["chars"], res["cap"]))
+            AGENT.session_learned_note(_skey, _note)
+            curator_note_mutation(_skey, _note)
+        if res["cleared"]:
+            return "OK: cleared memory/profile.md."
+        return ("OK: updated memory/profile.md (%d/%d chars) - standing preferences "
+                "and rules ride future prompts automatically." % (res["chars"], res["cap"]))
     if action in ("list", "index", "view", ""):
         concepts = memory_scan()
         index = memory_index_render(concepts)
@@ -17669,7 +17749,7 @@ def tool_memory(args, ctx):
                 "operator's own act: only a `human:` entry reads as human-reviewed."
                 % (c["id"], actor, _okf_tier(fm)))
     return ("ERROR: action must be add, update, deprecate, forget, verify, read, "
-            "search or list.")
+            "search, list, or profile.")
 
 
 # A2UI - agent-driven UI, on the harness's rent terms
@@ -19443,24 +19523,77 @@ def _delete_custom_tool(args, ctx):
     with _CUSTOM_LOCK:
         for t in registered:
             REGISTRY.custom.pop(t, None)
+    AGENT.invalidate_session_prompt((ctx or {}).get("session_key"))
     return (f"OK: deleted tools/{path.name}"
             + (f", which registered the tool(s): {', '.join(registered)}. " if registered
                else ". ")
             + "It is out of this session's tool list and will not load on restart.")
 
 
+def _update_custom_tool(args, ctx):
+    """Safely update an existing custom tool in tools/, rolling back if reload fails."""
+    _name = str(args.get("name") or "").strip()
+    _code = str(args.get("code") or "")
+    if not _name:
+        m = (re.search(r"^[ \t]*#[ \t]*NAME:[ \t]*([A-Za-z0-9_]+)", _code, re.M)
+             or re.search(r"^[ \t]*NAME[ \t]*=[ \t]*[\"']([A-Za-z0-9_]+)[\"']", _code, re.M))
+        _name = m.group(1) if m else ""
+    name = re.sub(r"[^a-zA-Z0-9_]", "_", _name).strip("_").lower()
+    if not name:
+        return "ERROR: create_tool update needs `name` and `code`."
+    if name in CORE_TOOL_NAMES:
+        return f"ERROR: '{name}' is a core tool and cannot be updated via create_tool."
+    _owner = (REGISTRY.custom.get(name) or {}).get("source")
+    path = Path(_owner) if _owner else (TOOLS_DIR / f"{name}.py")
+    if not path.exists():
+        return (f"ERROR: no existing custom tool named '{name}' at tools/{path.name}. "
+                f"Use action='new' to create it.")
+    try:
+        _root = TOOLS_DIR.resolve()
+        _inside = _root == path.resolve() or _root in path.resolve().parents
+    except Exception:
+        _inside = False
+    if not _inside or path.suffix.lower() != ".py":
+        return f"ERROR: refusing to update {path} - only Python files inside tools/ are supported."
+    if not _code.strip():
+        return f"ERROR: create_tool update got no code for {name!r}."
+    refusal = shell_guard(_code, ctx, subject="create_tool update %s: " % name)
+    if refusal:
+        return refusal
+    refusal = confirm_gate(_code, "create_tool update %s" % name, ctx)
+    if refusal:
+        return refusal
+    prev_text = path.read_text(encoding="utf-8", errors="replace")
+    atomic_write_text(path, _code)
+    ok, err = REGISTRY.reload_tool(name)
+    if not ok or name not in REGISTRY.custom:
+        atomic_write_text(path, prev_text)
+        REGISTRY.reload_tool(name)
+        why = err if not ok else (f"updated file no longer registered {name!r}")
+        return (f"ERROR: updated tool failed to load and was rolled back to the previous "
+                f"working version: {why}")
+    reveal_tools((ctx or {}).get("session_key"), [name])
+    AGENT.invalidate_session_prompt((ctx or {}).get("session_key"))
+    _changes_capture(path, "create_tool", ctx, prev_text, existed=True)
+    return (f"OK: tool '{name}' updated and reloaded from tools/{path.name}."
+            + verify_note(path))
+
+
 def tool_create_tool(args, ctx):
-    """Write a new custom tool into tools/ and hot-load it; action=delete removes one."""
+    """Write or update a custom tool in tools/ and hot-load it; action=delete removes one."""
     # Validate the action FIRST: a `delete` (or a typo) used to be answered with the create
     # path's "no code" complaint, which names an argument the call did not need.
     action = str(args.get("action") or "").strip().lower()
     if action in ("", "new", "create"):
         action = "new"
+    if action in ("update", "edit", "patch"):
+        return _update_custom_tool(args, ctx)
     if action == "delete":
         return _delete_custom_tool(args, ctx)
     if action != "new":
         return (f"ERROR: unknown create_tool action {action!r}. The actions are new (the "
-                f"default: write and load a tool - needs `code` and `name`) and delete "
+                f"default: write and load a tool - needs `code` and `name`), update "
+                f"(replace an existing custom tool with rollback on error) and delete "
                 f"(remove a custom tool - needs `name`).")
     # `name` is derivable, and the run that derives it is the one that omits it (measured
     # 2026-09-25 driving a live install): the call carried `code` alone with the name in the file's
@@ -19538,6 +19671,7 @@ def tool_create_tool(args, ctx):
     # (measured 2026-09-24 on a Windows install: three `python -c "import biggest_dirs"` calls after
     # create_tool, and never the tool call). One reveal closes that loop.
     reveal_tools((ctx or {}).get("session_key"), [name])
+    AGENT.invalidate_session_prompt((ctx or {}).get("session_key"))
     _changes_capture(path, "create_tool", ctx, None, existed=False)
     return (f"OK: tool '{name}' created and loaded. It is now callable and in your tool "
             f"list for this session. "
@@ -20199,6 +20333,360 @@ def tool_delegate_task(args, ctx):
                 "(a batch sharing the top-level `context`).")
     return _run_delegate_one(task, context, args.get("model"),
                              args.get("timeout_seconds"), ctx, capabilities)
+
+
+# Background learning curator — asynchronous post-turn and pre-compaction memory/skill
+# curation with a restricted toolset (memory and skill only) and zero main-prompt rent.
+_CURATOR_ALLOWED_TOOLS = frozenset(("memory", "skill"))
+_CURATOR_LOCK = threading.Lock()
+_CURATOR_STATE = {}          # session_key -> {reviewed_turns, cancel, thread, proposals, pending_evicted}
+_CURATOR_MUTATIONS = {}      # cur_key -> list[str]
+_CURATOR_SIGNAL_RX = re.compile(
+    r"(?i)\b(?:"
+    r"always\s+(?:use|do|run|check|keep|put|save|prefer|send|format|reply|write|include|skip|avoid)|"
+    r"never\s+(?:use|do|run|touch|edit|delete|send|ask|suggest|assume|auto)|"
+    r"from\s+now\s+on|going\s+forward|in\s+the\s+future|"
+    r"(?:i|we)\s+prefer|my\s+(?:preference|default|workflow|style|rule|convention)|"
+    r"don'?t\s+(?:ever\s+)?(?:use|do|ask|add|put|include|wrap|touch|run|change)|"
+    r"stop\s+(?:doing|using|asking|adding|putting)|"
+    r"make\s+sure\s+you|next\s+time\b|every\s+time\b|"
+    r"remember\s+(?:that|to)\b|keep\s+in\s+mind\b|"
+    r"use\s+\S+\s+instead\s+of\b|instead\s+of\s+\S+,\s+use\b"
+    r")"
+)
+_CURATOR_PROPOSAL_RX = re.compile(r"(?im)^\s*TOOL_PROPOSAL\s*:\s*(.+?)\s*$")
+
+
+def _curator_entry(session_key, create=False):
+    key = str(session_key or "")
+    if not key:
+        return None
+    with _CURATOR_LOCK:
+        ent = _CURATOR_STATE.get(key)
+        if ent is None and create:
+            if len(_CURATOR_STATE) >= 64:
+                _CURATOR_STATE.pop(next(iter(_CURATOR_STATE)), None)
+            ent = {"reviewed_turns": 0, "cancel": None, "thread": None,
+                   "proposals": [], "pending_evicted": []}
+            _CURATOR_STATE[key] = ent
+        return ent
+
+
+def curator_note_mutation(cur_key, label):
+    """Record a mutation made during a curator pass so the parent session can log/announce it."""
+    key = str(cur_key or "")
+    text = " ".join(str(label or "").split())[:140]
+    if not key or not text:
+        return
+    with _CURATOR_LOCK:
+        bucket = _CURATOR_MUTATIONS.get(key)
+        if bucket is not None and text not in bucket:
+            bucket.append(text)
+
+
+def curator_queue_evicted(session_key, dropped):
+    """Stash messages just evicted by _compact() for the next background curator pass."""
+    key = str(session_key or "")
+    if not key or not dropped or key.startswith(("sub-", "cur-", "bg-", "sched-")):
+        return
+    if not CONFIG["agent"].get("auto_learn", True):
+        return
+    ent = _curator_entry(key, create=True)
+    with _CURATOR_LOCK:
+        buf = ent["pending_evicted"]
+        for m in dropped:
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant", "tool"):
+                buf.append(dict(m))
+        if len(buf) > 36:
+            del buf[:-36]
+
+
+def curator_cancel(session_key=None):
+    """Signal active background curator passes to yield immediately to operator work."""
+    with _CURATOR_LOCK:
+        if session_key:
+            targets = [_CURATOR_STATE.get(str(session_key))]
+        else:
+            targets = list(_CURATOR_STATE.values())
+        for ent in targets:
+            if ent and ent.get("cancel") is not None:
+                ent["cancel"].set()
+
+
+def curator_reset(session_key):
+    """Clear curator state for a session on /new."""
+    key = str(session_key or "")
+    if not key:
+        return
+    curator_cancel(key)
+    with _CURATOR_LOCK:
+        _CURATOR_STATE.pop(key, None)
+
+
+def curator_proposal_offer(session_key, reporter, source="main"):
+    """Surface one pending tool-update proposal from a background curator pass."""
+    if source != "main" or not session_key:
+        return ""
+    ent = _curator_entry(session_key)
+    if not ent:
+        return ""
+    with _CURATOR_LOCK:
+        if not ent["proposals"]:
+            return ""
+        prop = ent["proposals"].pop(0)
+    line = ("Tool update suggested: %s — reply with what you want changed and I will "
+            "review and apply it through the normal approval prompt." % prop)
+    try:
+        if reporter is not None:
+            reporter.say(line)
+        log.info("[%s] curator tool proposal posted: %s", session_key, prop)
+    except Exception:
+        log.debug("curator proposal offer failed", exc_info=True)
+    return line
+
+
+def _curator_user_turns(hist):
+    return sum(1 for m in (hist or [])
+               if isinstance(m, dict) and m.get("role") == "user"
+               and not str(m.get("content") or "").startswith(ELISION_MARKERS)
+               and not m.get("_harness"))
+
+
+def curator_should_run(session_key, user_text="", hist=None, compact_slice=None,
+                       source="main"):
+    """Decide whether a background curator pass is warranted, with zero LLM cost."""
+    if not CONFIG["agent"].get("auto_learn", True) or source != "main":
+        return False, ""
+    key = str(session_key or "")
+    if not key or key.startswith(("sub-", "cur-", "bg-", "sched-")):
+        return False, ""
+    ent = _curator_entry(key)
+    has_evicted = bool(compact_slice) or bool(ent and ent.get("pending_evicted"))
+    if has_evicted:
+        return True, "compaction"
+    if _CURATOR_SIGNAL_RX.search(str(user_text or "")):
+        return True, "signal"
+    st = run_state(key) or {}
+    tool_thresh = int(CONFIG["agent"].get("auto_learn_tool_steps") or 0)
+    if tool_thresh > 0 and int(st.get("calls") or 0) >= tool_thresh and not st.get("remembered"):
+        return True, "tool-heavy"
+    cadence = int(CONFIG["agent"].get("auto_learn_turns") or 0)
+    if cadence > 0:
+        turns = _curator_user_turns(hist)
+        reviewed = int((ent or {}).get("reviewed_turns") or 0)
+        if turns > 0 and (turns - reviewed) >= cadence:
+            return True, "cadence"
+    return False, ""
+
+
+def _curator_format_slice(messages, max_chars=5500):
+    """Render a compact, secret-scrubbed excerpt of recent or evicted conversation turns."""
+    lines = []
+    for m in (messages or []):
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        if role == "system":
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            content = " ".join(str(p.get("text") or "") for p in content
+                               if isinstance(p, dict) and p.get("type") == "text")
+        text = scrub(" ".join(str(content or "").split()))
+        if role == "user":
+            if text.startswith(ELISION_MARKERS):
+                continue
+            if text:
+                lines.append("OPERATOR: " + text[:600])
+        elif role == "assistant":
+            tcs = m.get("tool_calls") or []
+            if tcs:
+                names = [str((tc.get("function") or {}).get("name") or "?")
+                         for tc in tcs if isinstance(tc, dict)]
+                lines.append("ASSISTANT_TOOLS: " + ", ".join(names[:8]))
+            if text:
+                lines.append("ASSISTANT: " + text[:700])
+        elif role == "tool":
+            if text:
+                lines.append("TOOL_RESULT: " + text[:320])
+    joined = "\n".join(lines)
+    if len(joined) > max_chars:
+        joined = "...(older omitted)...\n" + joined[-max_chars:]
+    return joined
+
+
+def _curator_system_prompt():
+    cap = mem_limit_chars("profile_max_chars", 1400)
+    return (
+        "You are tinycmdr's background learning curator. Review the recent exchange or "
+        "evicted conversation slice and persist ONLY genuinely durable knowledge that "
+        "will help future sessions. Never store secrets, tokens, passwords, or transient "
+        "task progress.\n\n"
+        "Tools available: `memory` and `skill` only.\n"
+        "Where each kind of durable learning goes:\n"
+        "1. Operator preferences, communication style, corrections, or daily standing "
+        "rules -> `memory {\"action\": \"profile\", \"body\": \"...\"}`. Keep concise "
+        "markdown bullets strictly under %d chars total; merge or prune older bullets "
+        "when near the cap.\n"
+        "2. Durable machine/host/project facts, paths, ports, quirks, or decisions -> "
+        "`memory {\"action\": \"add\"|\"update\"|\"deprecate\", ...}`. Update or "
+        "supersede existing concepts instead of creating duplicates.\n"
+        "3. Reusable multi-step operational workflows -> `skill {\"action\": \"create\"|"
+        "\"update\", \"name\": \"<slug>\", \"description\": \"...\", \"body\": \"...\"}` "
+        "(on-demand runbooks only; never set always=true).\n"
+        "4. If an existing custom tool is broken or outdated, do NOT edit code; emit one "
+        "line `TOOL_PROPOSAL: <tool_name> - <concise change>` in your final text.\n"
+        "5. If nothing in the slice is worth saving for future sessions, call NO tools "
+        "and reply exactly: NOTHING_TO_SAVE." % cap
+    )
+
+
+def run_curator_pass(session_key, reason, messages_slice, reporter=None,
+                     cancel_event=None, model=None, hist_turns=None):
+    """Run one bounded curator pass synchronously; returns {reason, mutations, proposals, answer}."""
+    key = str(session_key or "")
+    cur_key = "cur-%d-%d" % (int(time.time()), next(_SUB_KEYS))
+    snippet = _curator_format_slice(messages_slice)
+    if not snippet.strip():
+        return {"reason": reason, "mutations": [], "proposals": [], "answer": "NOTHING_TO_SAVE"}
+    prof = memory_profile_read()
+    pcap = mem_limit_chars("profile_max_chars", 1400)
+    mem_idx = memory_index_render(compact=True)[:2000]
+    skills_list = [s for s in skill_index() if not s.get("hide")]
+    usage_map = _skill_usage_load()
+    sk_lines = []
+    for s in skills_list[:30]:
+        u = usage_map.get(s["name"], {})
+        used = (" (used %d, last %s)" % (int(u.get("count") or 0), u.get("last") or "?")) if u else ""
+        sk_lines.append("- %s%s: %s" % (s["name"], used, s["desc"][:90]))
+    sk_block = "\n".join(sk_lines)[:1200] or "(none)"
+    custom_tools = ", ".join(sorted(_custom_tools_snapshot()))[:600] or "(none)"
+    body = (
+        "Trigger: %s\n\n"
+        "Current memory/profile.md (%d/%d chars):\n%s\n\n"
+        "Current memory/ index (compact):\n%s\n\n"
+        "Installed skills:\n%s\n\n"
+        "Installed custom tools: %s\n\n"
+        "Conversation slice to review:\n%s"
+        % (reason, len(prof), pcap, prof or "(empty)", mem_idx, sk_block,
+           custom_tools, snippet)
+    )
+    _SUB_CAPS[cur_key] = "write"
+    _SUB_TOOL_ALLOWLIST[cur_key] = _CURATOR_ALLOWED_TOOLS
+    with _CURATOR_LOCK:
+        _CURATOR_MUTATIONS[cur_key] = []
+    chosen_model = (model
+                    or str(CONFIG["agent"].get("curator_model") or "").strip()
+                    or str(CONFIG["agent"].get("subagent_model") or "").strip()
+                    or AGENT.model_overrides.get(key))
+    if chosen_model:
+        AGENT.model_overrides[cur_key] = chosen_model
+    cur_url = _routed_endpoint_url(chosen_model)
+    cap_secs = float(CONFIG["agent"].get("curator_max_seconds") or 45)
+    answer = ""
+    mutations = []
+    proposals = []
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            return {"reason": reason, "mutations": [], "proposals": [], "answer": "CANCELLED"}
+        with _delegate_gate(cur_url, cancel_event):
+            if cancel_event is not None and cancel_event.is_set():
+                return {"reason": reason, "mutations": [], "proposals": [], "answer": "CANCELLED"}
+            answer = AGENT.run(
+                cur_key, body, depth=1, source="curator",
+                cancel_event=cancel_event,
+                system_prompt=_curator_system_prompt(),
+                max_seconds=cap_secs, max_steps=4, max_turns=5,
+                capabilities="write",
+            )
+    except Exception as e:                  # noqa: BLE001 - background learning never crashes main
+        log.debug("[%s] curator pass failed: %s", key, e)
+        answer = ""
+    finally:
+        with _CURATOR_LOCK:
+            mutations = list(_CURATOR_MUTATIONS.pop(cur_key, []))
+        AGENT.model_overrides.pop(cur_key, None)
+        AGENT.last_usage.pop(cur_key, None)
+        _SUB_CAPS.pop(cur_key, None)
+        _SUB_TOOL_ALLOWLIST.pop(cur_key, None)
+        AGENT.reset(cur_key)
+    for m in _CURATOR_PROPOSAL_RX.finditer(str(answer or "")):
+        prop = scrub(" ".join(m.group(1).split()))[:200]
+        if prop and prop not in proposals:
+            proposals.append(prop)
+    ent = _curator_entry(key, create=True)
+    with _CURATOR_LOCK:
+        if hist_turns is not None:
+            ent["reviewed_turns"] = max(int(ent.get("reviewed_turns") or 0), int(hist_turns))
+        for p in proposals:
+            if p not in ent["proposals"]:
+                ent["proposals"].append(p)
+        if len(ent["proposals"]) > 10:
+            del ent["proposals"][:-10]
+    for note in mutations:
+        AGENT.session_learned_note(key, note)
+    if mutations:
+        log.info("[%s] curator (%s) saved: %s", key, reason, "; ".join(mutations))
+    if proposals:
+        log.info("[%s] curator (%s) proposed tool updates: %s",
+                 key, reason, "; ".join(proposals))
+    if CONFIG["agent"].get("curator_announce", True) and reporter is not None:
+        bits = []
+        if mutations:
+            bits.append("Learned: " + "; ".join(mutations[:4]))
+        if proposals:
+            bits.append("Tool update suggested: " + proposals[0])
+        if bits:
+            try:
+                reporter.say(" | ".join(bits))
+            except Exception:
+                log.debug("curator announce failed", exc_info=True)
+    return {"reason": reason, "mutations": mutations, "proposals": proposals, "answer": answer}
+
+
+def schedule_curator(session_key, user_text="", hist=None, compact_slice=None,
+                     reporter=None, source="main", model=None):
+    """Trigger an asynchronous background curator pass when warranted; non-blocking."""
+    ok, reason = curator_should_run(
+        session_key, user_text=user_text, hist=hist,
+        compact_slice=compact_slice, source=source)
+    if not ok:
+        return False
+    key = str(session_key or "")
+    ent = _curator_entry(key, create=True)
+    evicted = list(compact_slice or [])
+    with _CURATOR_LOCK:
+        if ent["pending_evicted"]:
+            evicted = list(ent["pending_evicted"]) + evicted
+            ent["pending_evicted"].clear()
+        prev_cancel = ent.get("cancel")
+        if prev_cancel is not None:
+            prev_cancel.set()
+        cancel = threading.Event()
+        ent["cancel"] = cancel
+    tail = list((hist or [])[-12:])
+    messages_slice = evicted + tail if evicted else tail
+    hist_turns = _curator_user_turns(hist)
+    try:
+        run_state(key, create=True)["curator_scheduled"] = 1
+    except Exception:
+        pass
+
+    def _worker():
+        try:
+            run_curator_pass(
+                key, reason, messages_slice, reporter=reporter,
+                cancel_event=cancel, model=model, hist_turns=hist_turns,
+            )
+        except Exception:
+            log.debug("[%s] curator worker crashed", key, exc_info=True)
+
+    t = threading.Thread(target=_worker, name="curator-%s" % _session_stem(key)[:16],
+                         daemon=True)
+    with _CURATOR_LOCK:
+        ent["thread"] = t
+    t.start()
+    return True
 
 
 # Skills — prose runbooks; drop skill folders into ./skills/
@@ -21256,8 +21744,161 @@ def _skill_search(skills, match, name, topic, key):
     return "\n\n".join(out)
 
 
+_SKILL_USAGE_LOCK = threading.Lock()
+
+
+def _skill_usage_path():
+    return SKILLS_DIR / ".usage.json"
+
+
+def _skill_usage_load():
+    try:
+        p = _skill_usage_path()
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _skill_usage_bump(name):
+    label = str(name or "").strip()
+    if not label or not SKILLS_DIR.is_dir():
+        return
+    with _SKILL_USAGE_LOCK:
+        data = _skill_usage_load()
+        ent = data.get(label) if isinstance(data.get(label), dict) else {}
+        data[label] = {"count": int(ent.get("count") or 0) + 1,
+                       "last": time.strftime("%Y-%m-%d")}
+        if len(data) > 200:
+            for k in sorted(data, key=lambda x: str((data[x] or {}).get("last") or ""))[:-200]:
+                data.pop(k, None)
+        try:
+            atomic_write_text(_skill_usage_path(), json.dumps(data, indent=1, sort_keys=True) + "\n")
+        except OSError:
+            pass
+
+
+def _skill_slug(name):
+    s = re.sub(r"[^a-z0-9-]+", "-", str(name or "").strip().lower()).strip("-")
+    return s[:48]
+
+
+def _skill_invalidate_caches():
+    _SKILL_INDEX_CACHE["sig"] = None
+    _ALWAYS_SKILLS_CACHE["at"] = 0.0
+
+
+def _skill_render_doc(slug, description, body, globs=None, always=False):
+    lines = ["---", "name: %s" % _okf_emit(slug)]
+    if description:
+        lines.append("description: %s" % _okf_emit(description))
+    if globs:
+        clean_globs = [str(g).strip() for g in globs if str(g).strip()][:12]
+        if clean_globs:
+            lines.append("globs: %s" % _okf_emit(clean_globs))
+    if always:
+        lines.append("always: true")
+    lines.append("---")
+    return "\n".join(lines) + "\n\n" + body.strip() + "\n"
+
+
+def _skill_write(action, args, ctx, skills):
+    if (ctx or {}).get("capabilities") == "read":
+        return "ERROR: read-only sub-agent cannot modify skills."
+    raw_name = str(args.get("name") or "").strip()
+    slug = _skill_slug(raw_name)
+    if not slug:
+        return "ERROR: skill %s needs a valid `name` (lowercase slug)." % action
+    match = [s for s in skills if s["name"].lower() == raw_name.lower()
+             or s["dir"].name.lower() == slug]
+    key = (ctx or {}).get("session_key") or ""
+    if action == "deprecate":
+        if not match:
+            return "ERROR: no skill named %r to deprecate." % raw_name
+        if match[0].get("hide") and not _skill_granted(match[0], key):
+            return "ERROR: %r is an operator-only runbook and cannot be deprecated." % match[0]["name"]
+        sdir = match[0]["dir"]
+        try:
+            _root = SKILLS_DIR.resolve()
+            _inside = _root in sdir.resolve().parents
+        except Exception:
+            _inside = False
+        if not _inside:
+            return "ERROR: refusing to archive skill outside skills/."
+        arch_root = SKILLS_DIR / ".archived"
+        arch_root.mkdir(parents=True, exist_ok=True)
+        dest = arch_root / ("%s-%s" % (sdir.name, time.strftime("%Y%m%d-%H%M%S")))
+        shutil.move(str(sdir), str(dest))
+        _skill_invalidate_caches()
+        _memory_log_append("Skill", "deprecated %s (archived to .archived/%s)" % (match[0]["name"], dest.name))
+        AGENT.session_learned_note(key, "skill deprecated: %s" % match[0]["name"])
+        curator_note_mutation(key, "skill deprecated: %s" % match[0]["name"])
+        return "OK: deprecated skill '%s' (archived under skills/.archived/%s)." % (match[0]["name"], dest.name)
+    if action == "create" and match:
+        return ("ERROR: skill '%s' already exists - use action='update' to modify it."
+                % match[0]["name"])
+    if action == "update":
+        if not match:
+            return ("ERROR: no skill named %r to update - use action='create' to add it."
+                    % raw_name)
+        if match[0].get("hide") and not _skill_granted(match[0], key):
+            return "ERROR: %r is an operator-only runbook and cannot be modified." % match[0]["name"]
+    desc = scrub(" ".join(str(args.get("description") or "").split()))[:200]
+    body = scrub(str(args.get("body") or "").strip())
+    if action == "create" and not body:
+        return "ERROR: skill create needs `name` and `body`."
+    if action == "update":
+        old_raw = _read_text_any(match[0]["path"])
+        old_fm, old_body = okf_parse(old_raw)
+        if not body:
+            body = old_body.strip()
+        if not desc:
+            desc = str((old_fm or {}).get("description") or match[0].get("desc") or "").strip()
+        if args.get("globs") is None:
+            globs = match[0].get("globs") or []
+        else:
+            raw_g = args.get("globs")
+            globs = [raw_g] if isinstance(raw_g, str) else list(raw_g or [])
+        always = bool(match[0].get("always")) if args.get("always") is None else bool(args.get("always"))
+        slug = match[0]["dir"].name
+    else:
+        raw_g = args.get("globs")
+        globs = [raw_g] if isinstance(raw_g, str) else (list(raw_g) if isinstance(raw_g, (list, tuple)) else [])
+        always = bool(args.get("always"))
+        if not desc:
+            first_line = next((ln.strip("# -*") for ln in body.splitlines() if ln.strip()), slug)
+            desc = first_line[:160]
+    if len(body) > SKILL_READ_MAX:
+        return ("ERROR: skill body is %d chars and the cap is %d - keep runbooks concise."
+                % (len(body), SKILL_READ_MAX))
+    if always:
+        if str(key).startswith("cur-"):
+            return ("REFUSED: background curation cannot create always-active skills. "
+                    "Put standing rules in `memory {\"action\": \"profile\"}` or save "
+                    "this as an on-demand skill (always=false).")
+        refusal = endpoint_gate(
+            "skill %s %s (always: true): %s" % (action, slug, body[:120]),
+            "always_skill", (ctx or {}).get("confirm_cb"))
+        if refusal:
+            return (refusal + " Tip: put standing rules in `memory {\"action\": \"profile\"}` "
+                    "or save this as a normal on-demand skill (always=false).")
+    sdir = (match[0]["dir"] if action == "update" else (SKILLS_DIR / slug))
+    sdir.mkdir(parents=True, exist_ok=True)
+    doc = _skill_render_doc(slug, desc, body, globs=globs, always=always)
+    atomic_write_text(sdir / "SKILL.md", doc)
+    _skill_invalidate_caches()
+    _memory_log_append("Skill", "%sd %s (%d chars)" % (action, slug, len(body)))
+    AGENT.session_learned_note(key, "skill %sd: %s" % (action, slug))
+    curator_note_mutation(key, "skill %sd: %s" % (action, slug))
+    return ("OK: skill '%s' %sd at skills/%s/SKILL.md (%d chars)."
+            % (slug, action, slug, len(body)))
+
+
 def tool_skill(args, ctx):
-    """List, read, or search prose skills (SKILL.md runbooks)."""
+    """List, read, search, create, update, or deprecate prose skills (SKILL.md runbooks)."""
     # Lowercased on purpose: a capitalised verb (`Search`, `Read`) used to fall through
     # the dispatch into whatever branch sat last - the same class of dead end the
     # nameless-search fix below removes.
@@ -21304,13 +21945,15 @@ def tool_skill(args, ctx):
                 "OPERATOR names the runbook in an order. After the operator names it, it "
                 "is readable for the session; until then, this refusal is the whole "
                 "answer.")
+    if action in ("create", "update", "deprecate"):
+        return _skill_write(action, args, ctx, skills)
     if action not in ("list", "read", "show", "get", "open", "search"):
         # An unhandled verb used to fall into the search branch and answer
         # `No sections ... matched ''` from an empty topic; say the door instead.
         # Before the name-miss branch on purpose: a typo'd verb with a typo'd name is
         # answered with the verb, which is the part the call got wrong.
-        return (f"ERROR: unknown action {action!r} - use list, read or search, e.g. "
-                f'skill {{"action": "list"}}.')
+        return (f"ERROR: unknown action {action!r} - use list, read, search, create, "
+                f'update or deprecate, e.g. skill {{"action": "list"}}.')
     if name and not match:
         # A TOOL name asked for as a skill is a miss this harness now invites: the prompt
         # names the hidden tools, and the drive answered that by asking the skill tool for
@@ -21326,6 +21969,7 @@ def tool_skill(args, ctx):
                 'the runbooks this session can see.')
     sdir = match[0]["dir"]
     if action in ("read", "show", "get", "open"):
+        _skill_usage_bump(match[0]["name"])
         text = _read_text_any(sdir / "SKILL.md")
         # A prose runbook transfers as text; the tools it names do not. Handed over
         # without that, a dropped-in runbook written for another harness reads as
@@ -22530,15 +23174,15 @@ CORE_TOOLS = {
     "create_tool": {
         "fn": tool_create_tool,
         "schema": _schema(
-            "Create and load a reusable custom tool in tools/, or action=delete "
-            "with name. Defines NAME, DESCRIPTION, SCHEMA, run(args, ctx) -> str "
+            "Create, update (with rollback), or delete a custom tool in tools/. "
+            "Defines NAME, DESCRIPTION, SCHEMA, run(args, ctx) -> str "
             "(ctx has shell, config, cancel_event, send_file, report, ask_door, "
             "render_ui; see tools/README.md) and optional MUTATES = True.",
-            {"action": {"type": "string", "enum": ["new", "delete"],
-                        "description": "new (default) or delete"},
+            {"action": {"type": "string", "enum": ["new", "update", "delete"],
+                        "description": "new (default), update, or delete"},
              "name": {"type": "string", "description": "snake_case tool name"},
              "code": {"type": "string",
-                      "description": "Full Python source (new only)"}},
+                      "description": "Full Python source (new/update)"}},
             ["name"]),
     },
     "plan": {
@@ -22630,10 +23274,11 @@ CORE_TOOLS = {
         "fn": tool_memory,
         "schema": _schema(
             "Durable memory (memory/): add, update, deprecate, forget, verify, "
-            "read, search, list. Never store secrets.",
+            "read, search, list, or profile (standing user preferences/rules). "
+            "Never store secrets.",
             {"action": {"type": "string",
                         "enum": ["list", "read", "search", "add", "update",
-                                 "deprecate", "forget", "verify"]},
+                                 "deprecate", "forget", "verify", "profile"]},
              "id": {"type": "string"},
              "title": {"type": "string"},
              "body": {"type": "string"},
@@ -22699,17 +23344,20 @@ CORE_TOOLS = {
     "skill": {
         "fn": tool_skill,
         "schema": _schema(
-            "SKILL.md runbooks in ./skills/: list, read by name, or search by "
-            "topic. Read relevant skills before acting.",
-            {"action": {"type": "string", "enum": ["list", "read", "search"]},
+            "SKILL.md runbooks in ./skills/: list, read, search, create, update, "
+            "or deprecate. Read relevant skills before acting.",
+            {"action": {"type": "string",
+                        "enum": ["list", "read", "search", "create", "update",
+                                 "deprecate"]},
              "name": {"type": "string",
-                      "description": "Skill name (for read or scoped search)"},
-             "topic": {"type": "string",
-                       "description": "Search query"},
-             "section": {"type": "string",
-                         "description": "Regex section filter (read)"},
-             "offset": {"type": "integer",
-                        "description": "Pagination offset (read)"}},
+                      "description": "Skill name/slug"},
+             "topic": {"type": "string", "description": "Search query"},
+             "section": {"type": "string", "description": "Regex section (read)"},
+             "offset": {"type": "integer", "description": "Char offset (read)"},
+             "description": {"type": "string", "description": "1-line summary"},
+             "body": {"type": "string", "description": "Markdown body"},
+             "globs": {"type": "array", "items": {"type": "string"}},
+             "always": {"type": "boolean"}},
             ["action"]),
     },
 }
@@ -24473,6 +25121,7 @@ def visible_tool_names(session_key=None, disclose=None):
 # A delegated child's capability ceiling, recorded when it is minted (sub-<epoch>-<n> ->
 # "read" | "write" | "full"). See select_tool_schemas.
 _SUB_CAPS = {}
+_SUB_TOOL_ALLOWLIST = {}
 
 
 # Operator-facing doors a delegated sub-agent cannot use (no operator is attached to
@@ -24507,7 +25156,10 @@ def select_tool_schemas(session_key=None, disclose=None):
     capability ceiling allows it to call. `disclose` is the envelope's explicit decision
     for the window it is measuring; see visible_tool_names."""
     names = visible_tool_names(session_key, disclose)
-    if _SUB_CAPS.get(str(session_key or "")):
+    _allow = _SUB_TOOL_ALLOWLIST.get(str(session_key or ""))
+    if _allow is not None:
+        names = {n for n in names if n in _allow}
+    elif _SUB_CAPS.get(str(session_key or "")):
         names = {n for n in names if not _capability_filters_schemas(session_key, n)}
     return REGISTRY.schemas_for(names)
 
@@ -25131,6 +25783,19 @@ def static_context_block(compact=False):
         elif notes.strip():
             parts.append("Legacy notes.md (hand-kept before the memory bundle; no tool "
                          "writes it any more):\n" + notes)
+    _prof = memory_profile_read()
+    if _prof:
+        pcap = mem_limit_chars("profile_max_chars", 1400)
+        if compact:
+            pcap = min(pcap, 900)
+        if len(_prof) > pcap:
+            _pcut = _clip_at_line(_prof, pcap)
+            _prof = (_pcut + "\n<!-- memory/profile.md cut at %d of %d chars; "
+                     "memory {\"action\": \"profile\"} shows all of it -->"
+                     % (len(_pcut), len(_prof)))
+        parts.append("Operator preferences and standing rules (memory/profile.md; "
+                     "follow automatically unless the current order overrides them):\n"
+                     + _prof)
     if MEMORY_INDEX.exists():
         cap = mem_limit_chars("memory_index_max_chars", 3000)
         if compact:
@@ -25294,6 +25959,10 @@ def volatile_context(state_marker=True, session_key=None, atlas=False, shell=Fal
            if session_key else "")
     if _oq:
         parts.append(_oq)
+    if session_key and not mid_run:
+        _learned = AGENT.session_learned_block(session_key)
+        if _learned:
+            parts.append(_learned)
     mint_line = mint_offer_line(session_key) if session_key else ""
     if mint_line:
         if not mid_run:
@@ -27905,6 +28574,11 @@ class Agent:
         self.reasoning_overrides = _OverrideMap(_state().get("reasoning_overrides") or {})
         self.last_usage = {}         # session_key -> token/time stats of last run
         self.live_usage = {}         # session_key -> stats of the run IN PROGRESS
+        # Freeze-snapshot per session: keeps the cached system prompt byte-identical
+        # across turns even when background curation writes memory/profile/skills to
+        # disk. Refreshes on /new, compaction, or custom-tool mutations.
+        self._session_prompts = {}   # session_key -> (compact_bool, prompt_text)
+        self._session_learned = {}   # session_key -> list[str] of session-local updates
         self.llm_url = CONFIG["llm"]["base_url"].rstrip("/") + "/chat/completions"
         self.headers = {"Content-Type": "application/json",
                         "Authorization": f"Bearer {CONFIG['llm']['api_key']}"}
@@ -27920,6 +28594,64 @@ class Agent:
     def _session_path(self, key):
         safe = _session_stem(key)
         return SESSIONS_DIR / f"{safe}.json"
+
+    def _session_system_prompt(self, session_key, compact=False):
+        """Return this session's frozen system prompt snapshot, building once per session.
+
+        Freezing the prompt across turns preserves KV prefix caching when memory,
+        profile rules, or skills update on disk mid-session; /new and compaction drop
+        the snapshot so updates enter the next fresh prefix cleanly.
+        """
+        key = str(session_key or "")
+        if key:
+            with self._cache_lock:
+                snap = self._session_prompts.get(key)
+            if snap is not None and snap[0] == bool(compact):
+                return snap[1]
+        text = build_system_prompt(compact=compact)
+        if key:
+            with self._cache_lock:
+                if len(self._session_prompts) >= 64 and key not in self._session_prompts:
+                    self._session_prompts.pop(next(iter(self._session_prompts)), None)
+                self._session_prompts[key] = (bool(compact), text)
+        return text
+
+    def invalidate_session_prompt(self, session_key):
+        """Drop a session's frozen system prompt snapshot so the next run rebuilds it."""
+        key = str(session_key or "")
+        if not key:
+            return
+        with self._cache_lock:
+            self._session_prompts.pop(key, None)
+            self._session_learned.pop(key, None)
+
+    def session_learned_note(self, session_key, note):
+        """Record a concise memory/profile/skill mutation made during this session."""
+        key = str(session_key or "")
+        text = " ".join(str(note or "").split())[:180]
+        if not key or not text:
+            return
+        with self._cache_lock:
+            if len(self._session_learned) >= 64 and key not in self._session_learned:
+                self._session_learned.pop(next(iter(self._session_learned)), None)
+            items = self._session_learned.setdefault(key, [])
+            if text not in items:
+                items.append(text)
+            if len(items) > 12:
+                del items[:-12]
+
+    def session_learned_block(self, session_key):
+        """Compact delta of disk saves made while this session's prompt was frozen."""
+        key = str(session_key or "")
+        if not key:
+            return ""
+        with self._cache_lock:
+            items = list(self._session_learned.get(key) or [])
+        if not items:
+            return ""
+        return ("[HARNESS: durable updates saved earlier in this session "
+                "(persisted to disk; full prompt index refreshes on /new or compaction):]\n"
+                + "\n".join("- " + x for x in items))
 
     def fork(self, session_key, new_key=None):
         """Copy this conversation (with its sidecars) to a new session key.
@@ -28594,7 +29326,7 @@ class Agent:
         return base + "\n" + note
 
     def _drop_oldest_block(self, messages, marker, key=None, reason="compact",
-                           save=True):
+                           save=True, evicted_out=None):
         """Delete the oldest whole exchange (or the oldest step inside this turn).
 
         Returns None when there is nothing safe left to drop; otherwise the NET tokens
@@ -28659,6 +29391,8 @@ class Agent:
         dropped = messages[drop_start:drop_end]
         if not dropped:
             return None
+        if evicted_out is not None:
+            evicted_out.extend(dropped)
         # The copy precedes the cut, and it is exactly this span: the transcript must not
         # duplicate what stays live. `save=False` is for _fit_payload's per-request copy.
         if save:
@@ -28918,12 +29652,20 @@ class Agent:
         # design exists to avoid). `_drop_oldest_block` refuses once only
         # the newest exchange is left.
         total = self._conversation_token_est(messages)
+        _evicted = []
         while total > low:
             removed = self._drop_oldest_block(messages, MARK_COMPACT, key,
-                                              reason="compact")
+                                              reason="compact",
+                                              evicted_out=_evicted)
             if removed is None:
                 break
             total -= removed
+        if _evicted and key:
+            # Compaction already reset the prefix cache; drop the frozen system prompt
+            # snapshot so the next run picks up any memory/profile/skill updates for free,
+            # and queue the evicted slice for background curation after the reply lands.
+            self.invalidate_session_prompt(key)
+            curator_queue_evicted(key, _evicted)
         return messages
 
     def _force_shrink(self, messages, key=None, endpoint=None):
@@ -30130,10 +30872,18 @@ class Agent:
                 log.debug("remember nudge failed", exc_info=True)
         elif name == "memory" and ctx is not None \
                 and str((args or {}).get("action") or "") in ("add", "update",
-                                                              "deprecate", "forget"):
+                                                              "deprecate", "forget",
+                                                              "profile"):
             # the run saved something: the nudge has done its job
             try:
-                run_state(ctx.get("session_key"), create=True)["remembered"] = 1
+                _mact = str((args or {}).get("action") or "")
+                _mkey = ctx.get("session_key")
+                if _mact != "profile" or (args or {}).get("body") is not None:
+                    run_state(_mkey, create=True)["remembered"] = 1
+                    if _mact in ("add", "update", "deprecate") and not out.startswith(("ERROR", "REFUSED")):
+                        _mlabel = str((args or {}).get("title") or (args or {}).get("id") or _mact)
+                        AGENT.session_learned_note(_mkey, "memory %s: %s" % (_mact, _mlabel))
+                        curator_note_mutation(_mkey, "memory %s: %s" % (_mact, _mlabel))
             except Exception:
                 log.debug("remember flag failed", exc_info=True)
         # One hook for every tool, core and custom: a failed result whose signature
@@ -30176,7 +30926,7 @@ class Agent:
             reasoning_cb=None,
             ask_door=None, source="main", send_file_cb=None, render_ui_cb=None,
             lane=None,
-            system_prompt=None, max_seconds=None,
+            system_prompt=None, max_seconds=None, max_steps=None, max_turns=None,
             capabilities="full"):
         """Run the agent until a final answer or max_turns. Returns the answer.
         rich_content: optional OpenAI-style content list (text + images) that
@@ -30206,6 +30956,10 @@ class Agent:
         _stack = contextlib.ExitStack()
         _stack.callback(_run_lock.release)   # released after _RunSpan, as before
         with _stack, _RunSpan(session_key):
+            if source == "main":
+                # Yield any background curator pass immediately so an operator message
+                # never queues behind background reflection on a local GPU box.
+                curator_cancel()
             REGISTRY.note_provenance()  # once per process: tools/ provenance
             reset_scan_spend(session_key)   # a run starts with a fresh scan budget
             hist = self._history(session_key)
@@ -30273,8 +31027,8 @@ class Agent:
             # and a restart can no longer erase what was asked.
             self._save(session_key)
             messages = [{"role": "system",
-                         "content": system_prompt or build_system_prompt(
-                             compact=self._prompt_profile())}]
+                         "content": system_prompt or self._session_system_prompt(
+                             session_key, compact=self._prompt_profile())}]
             messages += hist
             if messages and messages[-1].get("role") == "user":
                 messages[-1] = {**messages[-1], "_operator": True}
@@ -30404,8 +31158,8 @@ class Agent:
                 _delta_gate["t"] = now
                 progress_cb("generating", stream_heartbeat(st))
 
-            max_turns = CONFIG["llm"]["max_turns"]
-            max_steps = CONFIG["agent"].get("max_steps", 40)
+            max_turns = int(max_turns) if max_turns is not None else CONFIG["llm"]["max_turns"]
+            max_steps = int(max_steps) if max_steps is not None else CONFIG["agent"].get("max_steps", 40)
             max_seconds = float(max_seconds
                                 or (CONFIG["agent"].get("max_minutes", 10) * 60))
             model = (self.model_overrides.get(session_key)
@@ -31987,7 +32741,7 @@ class Agent:
         dropped = self.model_overrides.pop(session_key, None)
         _sk_s = str(session_key or "")
         if dropped is not None and not (
-                _sk_s.startswith(("sub-", "bg-", "sched-"))
+                _sk_s.startswith(("sub-", "cur-", "bg-", "sched-"))
                 or "-bg-" in _sk_s or _sk_s.endswith("-bg")):
             _save_overrides()
         # A lock key was only ever set (self._lock), never removed, so every session key
@@ -32004,6 +32758,8 @@ class Agent:
         _carry_reset(session_key)
         _changes_clear(session_key)
         _run_state_reset(session_key)
+        self.invalidate_session_prompt(session_key)
+        curator_reset(session_key)
         # `session` = THIS conversation, so /new ends it: the allow-list is keyed by the
         # channel's session key (which /new keeps), so without this the fresh conversation
         # inherits approval for every confirm-tier command until a restart or
@@ -33548,6 +34304,19 @@ def drive_run(session_key, text, reporter, *, rich_content=None, depth=0,
         except BaseException as e:     # noqa: BLE001
             log.exception("[%s] run failed at the lane", session_key)
             answer = f"⚠️ Something broke on my side: {e}"
+        # Trigger asynchronous background curation (signal, cadence, tool-heavy, or
+        # pre-compaction flush) before post-run offers so remember_offer stands down
+        # when the curator is already handling durable memory.
+        try:
+            _last_status = (AGENT.last_usage.get(session_key) or {}).get("status")
+            if source == "main" and _last_status not in ("cancelled", "error"):
+                schedule_curator(
+                    session_key, user_text=text,
+                    hist=AGENT.histories.get(session_key),
+                    reporter=reporter, source=source,
+                )
+        except Exception:
+            log.debug("curator schedule failed", exc_info=True)
         # One offer per run, after the answer, from the harness: the operator is the only party
         # who knows whether a fact will be needed again (remember_offer - event-driven, and
         # dismissible) or whether a by-hand routine recurs (mint_offer). offer_after_run keeps

@@ -978,6 +978,166 @@ and the index and log a consumer browses.
               [c["title"] for c in fb.memory_scan()])
 
 
+    def test_profile_store_cap_scrub_and_prompt_injection():
+        """memory/profile.md stores bounded standing operator rules without polluting OKF concepts."""
+        _fresh()
+        saved_cap = fb.CONFIG["agent"].get("profile_max_chars")
+        fb.CONFIG["agent"]["profile_max_chars"] = 1400
+        try:
+            empty = _call_tool({"action": "profile"})
+            check("profile read reports empty when absent", "empty" in empty and "0/" in empty, empty)
+            ok = _call_tool({"action": "profile", "body": "- Prefer concise bullet points.\n- Always use uv."})
+            check("profile write succeeds", ok.startswith("OK:"), ok)
+            check("profile.md is excluded from memory_scan",
+                  all(c["id"] != "profile" for c in fb.memory_scan()),
+                  [c["id"] for c in fb.memory_scan()])
+            block = fb.static_context_block()
+            check("profile rides static_context_block verbatim",
+                  "Operator preferences and standing rules" in block and "Always use uv." in block,
+                  block[:260])
+            over = _call_tool({"action": "profile", "body": "x" * 2000})
+            check("profile refuses over-cap body instead of truncating",
+                  over.startswith("ERROR:") and "limit" in over, over)
+            cleared = _call_tool({"action": "profile", "body": ""})
+            check("profile clears on empty body", cleared.startswith("OK:") and not (fb.MEMORY_DIR / "profile.md").exists(), cleared)
+        finally:
+            fb.CONFIG["agent"]["profile_max_chars"] = saved_cap
+
+
+    def test_session_freeze_snapshot_and_learned_delta():
+        """A session freezes its static prompt for KV cache stability and surfaces mid-session saves via volatile delta."""
+        _fresh()
+        key = "freeze-snap-1"
+        fb.AGENT.reset(key)
+        try:
+            p1 = fb.AGENT._session_system_prompt(key, compact=False)
+            _call_tool({"action": "profile", "body": "- Use pytest -q."}, ctx={"session_key": key})
+            p2 = fb.AGENT._session_system_prompt(key, compact=False)
+            check("frozen session prompt stays byte-identical after mid-session profile write",
+                  p1 == p2, (len(p1), len(p2)))
+            vol = fb.volatile_context(session_key=key)
+            check("volatile_context carries the session-local learned delta",
+                  "durable updates saved earlier in this session" in vol and "profile updated" in vol,
+                  vol[:260])
+            fb.AGENT.invalidate_session_prompt(key)
+            p3 = fb.AGENT._session_system_prompt(key, compact=False)
+            check("invalidating the snapshot loads the new profile into the next fresh prefix",
+                  "Use pytest -q." in p3 and p3 != p1, len(p3))
+        finally:
+            fb.AGENT.reset(key)
+
+
+    def test_background_curator_triggers_allowlist_and_proposals():
+        """Curator pre-filter, restricted tool allowlist, profile/memory saving, and tool proposals."""
+        import json
+        _fresh()
+        key = "parent-session-1"
+        fb.AGENT.reset(key)
+        saved_auto = fb.CONFIG["agent"].get("auto_learn")
+        saved_turns = fb.CONFIG["agent"].get("auto_learn_turns")
+        saved_steps = fb.CONFIG["agent"].get("auto_learn_tool_steps")
+        saved_ann = fb.CONFIG["agent"].get("curator_announce")
+        fb.CONFIG["agent"]["auto_learn"] = True
+        fb.CONFIG["agent"]["auto_learn_turns"] = 3
+        fb.CONFIG["agent"]["auto_learn_tool_steps"] = 5
+        fb.CONFIG["agent"]["curator_announce"] = True
+        try:
+            ok0, why0 = fb.curator_should_run(key, user_text="check disk space", hist=[{"role": "user", "content": "check disk space"}])
+            check("trivial turn does not trigger curator", not ok0 and why0 == "", (ok0, why0))
+            ok1, why1 = fb.curator_should_run(key, user_text="From now on always use uv instead of pip")
+            check("preference/rule signal triggers curator immediately", ok1 and why1 == "signal", (ok1, why1))
+            fb.run_state(key, create=True)["calls"] = 6
+            ok2, why2 = fb.curator_should_run(key, user_text="deploy app")
+            check("tool-heavy run triggers curator", ok2 and why2 == "tool-heavy", (ok2, why2))
+            fb.run_state(key, create=True)["calls"] = 0
+            hist3 = [{"role": "user", "content": "turn %d" % i} for i in range(3)]
+            ok3, why3 = fb.curator_should_run(key, user_text="status", hist=hist3)
+            check("turn cadence triggers curator", ok3 and why3 == "cadence", (ok3, why3))
+            fb.curator_queue_evicted(key, [{"role": "user", "content": "evicted fact"}])
+            ok4, why4 = fb.curator_should_run(key, user_text="status")
+            check("queued compaction eviction triggers curator", ok4 and why4 == "compaction", (ok4, why4))
+            fb.CONFIG["agent"]["auto_learn"] = False
+            ok5, _ = fb.curator_should_run(key, user_text="Always use uv")
+            check("auto_learn=False disables curator", not ok5, ok5)
+            fb.CONFIG["agent"]["auto_learn"] = True
+
+            # End-to-end curator pass with a stubbed _chat verifying restricted tool allowlist + proposal extraction
+            seen_schemas = []
+            call_n = {"n": 0}
+            saved_chat = fb.AGENT._chat
+            def _stub_chat(messages, model=None, **kwargs):
+                skey = kwargs.get("session_key") or ""
+                if skey.startswith("cur-"):
+                    seen_schemas.append(sorted(
+                        s["function"]["name"] for s in fb.select_tool_schemas(skey)))
+                    # Also verify capability refusal rejects shell inside curator
+                    ref = fb._capability_refusal("shell", {"session_key": skey, "capabilities": "write"})
+                    check("curator refuses shell via allowlist", "REFUSED" in ref and "curator" in ref, ref)
+                call_n["n"] += 1
+                if call_n["n"] == 1:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "tc_cur_1",
+                            "type": "function",
+                            "function": {
+                                "name": "memory",
+                                "arguments": json.dumps({
+                                    "action": "profile",
+                                    "body": "- Always use uv instead of pip.",
+                                }),
+                            },
+                        }],
+                    }
+                return {
+                    "role": "assistant",
+                    "content": "TOOL_PROPOSAL: deploy_helper - retry on HTTP 429 before failing",
+                }
+
+            class _Rep:
+                def __init__(self):
+                    self.lines = []
+                def say(self, text):
+                    self.lines.append(text)
+
+            rep = _Rep()
+            fb.AGENT._chat = _stub_chat
+            try:
+                res = fb.run_curator_pass(
+                    key, "signal",
+                    [{"role": "user", "content": "From now on always use uv instead of pip"},
+                     {"role": "assistant", "content": "Got it, using uv."}],
+                    reporter=rep, hist_turns=1,
+                )
+            finally:
+                fb.AGENT._chat = saved_chat
+
+            check("curator only exposed memory and skill schemas",
+                  bool(seen_schemas) and all(s == ["memory", "skill"] for s in seen_schemas),
+                  seen_schemas)
+            check("curator persisted the preference to memory/profile.md",
+                  "Always use uv instead of pip." in fb.memory_profile_read(),
+                  fb.memory_profile_read())
+            check("curator recorded the mutation and announced it",
+                  bool(res["mutations"]) and any("Learned:" in ln for ln in rep.lines),
+                  (res["mutations"], rep.lines))
+            check("curator captured the tool update proposal",
+                  len(res["proposals"]) == 1 and "deploy_helper" in res["proposals"][0],
+                  res["proposals"])
+            rep2 = _Rep()
+            offered = fb.curator_proposal_offer(key, rep2, source="main")
+            check("curator_proposal_offer surfaces the proposal once",
+                  "deploy_helper" in offered and fb.curator_proposal_offer(key, rep2, source="main") == "",
+                  offered)
+        finally:
+            fb.CONFIG["agent"]["auto_learn"] = saved_auto
+            fb.CONFIG["agent"]["auto_learn_turns"] = saved_turns
+            fb.CONFIG["agent"]["auto_learn_tool_steps"] = saved_steps
+            fb.CONFIG["agent"]["curator_announce"] = saved_ann
+            fb.AGENT.reset(key)
+
+
     def main():
         tests = [v for k, v in sorted(_ns.items()) if k.startswith("test_")]
         for fn in tests:
