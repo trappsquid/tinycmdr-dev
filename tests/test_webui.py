@@ -3354,6 +3354,85 @@ def main():
     check(fb._web_active_run("stallsuite") is None,
           "...which frees the conversation it was holding", fb.WEB_RUNS.keys())
 
+    # ---- v1.2.13: Memory/Learning drawer API + audio transcription on upload ----
+    code_pg, body_pg, _ = req("GET", "/", limit=400000)
+    check(code_pg == 200 and b"data-p=learning" in body_pg,
+          "Web UI drawer includes the Memory/Learning tab", code_pg)
+
+    code_l, body_l, _ = req("GET", "/api/learning", headers=TOK, limit=65536)
+    lj = json.loads(body_l.decode("utf-8")) if code_l == 200 else {}
+    check(code_l == 200 and "profile" in lj and "concepts" in lj and "skills" in lj,
+          "GET /api/learning returns profile, concepts, skills, and proposals",
+          (code_l, sorted(lj.keys())))
+
+    code_p, body_p, _ = req(
+        "POST", "/api/learning",
+        headers={**TOK, "Content-Type": "application/json"},
+        body=json.dumps({"op": "profile", "body": "- Prefer concise bullet replies."}).encode("utf-8"),
+    )
+    check(code_p == 200 and json.loads(body_p.decode("utf-8")).get("ok") is True,
+          "POST /api/learning op=profile saves memory/profile.md",
+          (code_p, body_p[:120]))
+    check("Prefer concise bullet replies." in fb.memory_profile_read(),
+          "...and persists on disk")
+
+    _add_out = fb.tool_memory({"action": "add", "title": "WebUI Verify Fact",
+                               "body": "Verified from learning drawer."},
+                              {"session_key": "web"})
+    _cid = fb.memory_scan()[0]["id"] if fb.memory_scan() else ""
+    code_v, body_v, _ = req(
+        "POST", "/api/learning",
+        headers={**TOK, "Content-Type": "application/json"},
+        body=json.dumps({"op": "verify", "id": _cid}).encode("utf-8"),
+    )
+    check(code_v == 200 and json.loads(body_v.decode("utf-8")).get("tier") == "human-reviewed",
+          "POST /api/learning op=verify promotes concept to human-reviewed tier",
+          (code_v, body_v[:120]))
+
+    code_f, body_f, _ = req(
+        "POST", "/api/learning",
+        headers={**TOK, "Content-Type": "application/json"},
+        body=json.dumps({"op": "forget", "id": _cid}).encode("utf-8"),
+    )
+    check(code_f == 200 and json.loads(body_f.decode("utf-8")).get("ok") is True,
+          "POST /api/learning op=forget removes the concept", (code_f, body_f[:120]))
+
+    # Audio transcription on /api/upload via local stub
+    class _SttHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            if ln:
+                self.rfile.read(ln)
+            raw = json.dumps({"text": "deploy the release after tests pass"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    _stt_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SttHandler)
+    _stt_t = threading.Thread(target=_stt_srv.serve_forever, daemon=True)
+    _stt_t.start()
+    _saved_turl = fb.CONFIG["agent"].get("transcription_url", "")
+    try:
+        fb.CONFIG["agent"]["transcription_url"] = f"http://127.0.0.1:{_stt_srv.server_address[1]}/v1/audio/transcriptions"
+        code_u, body_u, _ = req(
+            "POST", "/api/upload?name=voice.ogg",
+            headers={**TOK, "Content-Type": "audio/ogg"},
+            body=b"OggS-fake-audio-bytes",
+        )
+        uj = json.loads(body_u.decode("utf-8")) if code_u == 200 else {}
+        check(code_u == 200 and "deploy the release" in str(uj.get("transcript") or ""),
+              "POST /api/upload transcribes audio when agent.transcription_url is set",
+              (code_u, uj))
+    finally:
+        fb.CONFIG["agent"]["transcription_url"] = _saved_turl
+        _stt_srv.shutdown()
+        _stt_srv.server_close()
+
     srv.shutdown()
     srv.server_close()
 

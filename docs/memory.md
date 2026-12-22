@@ -118,7 +118,13 @@ Within a live conversation, `Agent` freezes the static prompt snapshot at sessio
 
 ## Background learning curator
 
-When `agent.auto_learn` is `true` (default), tinycmdr runs an asynchronous, preemptible background curator after preference or correction signals, every `auto_learn_turns` user turns, after tool-heavy runs (`auto_learn_tool_steps`), and on context slices evicted by compaction. The curator runs with a restricted toolset (`memory` and `skill` only), yields immediately if a new operator message arrives, updates `memory/profile.md`, OKF concepts, or on-demand `skills/` runbooks without bloating the revolving token budget, and surfaces executable custom-tool improvement ideas (`TOOL_PROPOSAL`) through the existing approval path rather than silently editing `tools/`.
+When `agent.auto_learn` is `true` (default), tinycmdr runs an asynchronous, preemptible background curator after preference or correction signals, every `auto_learn_turns` user turns, after tool-heavy runs (`auto_learn_tool_steps`), and on context slices evicted by compaction. The curator runs with a restricted toolset (`memory` and `skill` only), yields immediately if a new operator message arrives, updates `memory/profile.md`, OKF concepts, or on-demand `skills/` runbooks without bloating the revolving token budget, and surfaces executable custom-tool improvement ideas (`TOOL_PROPOSAL`) through the existing approval path rather than silently editing `tools/`. The Web UI's `Memory` drawer (`GET/POST /api/learning`) lets the operator inspect and edit `memory/profile.md`, promote concepts to `human-reviewed`, forget stale entries, deprecate skills, and dismiss tool proposals directly.
+
+## Compaction handoff, transcript search, and rewind checkpoints
+
+- **Structured compaction handoff (`agent.compaction_summary`, default `true`):** when `_compact()` evicts old turns to stay inside the revolving token budget, it attaches a bounded `[compaction handoff]` block (goals, prior conclusions, tools run, and open plan steps) to the elision marker so context survives without an extra LLM summarization call.
+- **SQLite FTS5 session and transcript search (`agent.fts_session_search`, default `true`):** `search_sessions` incrementally indexes both live `sessions/*.json` histories and compacted `*.transcript.jsonl` files in `sessions/.search.db` with BM25 ranking, falling back transparently to the linear scan when disabled or unavailable.
+- **Per-turn file checkpoints and `/rewind` (`agent.checkpoints_enabled`, default `true`):** mutating file tools snapshot pre-turn bytes into `sessions/<stem>.checkpoints.json` (kept up to `checkpoints_keep`, default `20`), and `/rewind [N]` in any lane rolls back both the last `N` exchanges and their file edits or newly created files.
 
 `notes.md` is legacy: still read (capped at `notes_max_chars`) and labelled as such, but
 no tool writes it. Retiring it is the operator's call.
@@ -127,8 +133,8 @@ no tool writes it. Retiring it is the operator's call.
 
 The feature was built to a budget, and the budget is pinned:
 
-- clean unpack with `tool_disclosure: true` (default): **~4.5K est tokens** (2,463 prompt +
-  2,067 over 13 core schemas; ~5.8K with all 21 core schemas when `tool_disclosure: false`);
+- clean unpack with `tool_disclosure: true` (default): **~4.4K est tokens** (2,217 prompt +
+  2,136 over 13 core schemas; ~5.7K with all 21 core schemas when `tool_disclosure: false`);
 - staged fixture paths must stay inside the ratchets in `tests/test_envelope.py` (**5,500 est**
   default/small-window disclosing, **6,600 est** full-registry, `memory` schema fields included);
 - no standing-instruction line anywhere names the format - the atlas carries two lines

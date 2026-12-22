@@ -4490,6 +4490,39 @@ def test_the_restatement_nudge_is_queued_with_the_batch():
     check("and it is not appended inside the per-call loop",
           src.find("if _restate_note:") < k, f"{src.find('if _restate_note:')} {k}")
 
+
+def test_midloop_nudges_attach_to_tool_result():
+    """Mid-run harness nudges attach to the trailing role='tool' result instead of
+    injecting synthetic role='user' turns, keeping interleaved-thinking continuity intact."""
+    probe = Path(tempfile.gettempdir()) / "tinycmdr-test" / "nudge_tool_attach.txt"
+    probe.parent.mkdir(parents=True, exist_ok=True)
+    probe.write_text("alpha\n", encoding="utf-8")
+    saved_after = fb.CONFIG["agent"].get("loop_dedupe_after", 3)
+    fb.CONFIG["agent"]["loop_dedupe_after"] = 2
+    try:
+        call_arg = json.dumps({"path": str(probe)})
+        replies = [
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": call_arg}}]},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": call_arg}}]},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c3", "type": "function", "function": {"name": "read_file", "arguments": call_arg}}]},
+            {"role": "assistant", "content": "Done."},
+        ]
+        out, _calls, payloads = _scripted_run(replies)
+        last_msgs = payloads[-1] if isinstance(payloads[-1], list) else payloads[-1].get("messages", [])
+        tool_msgs = [m for m in last_msgs if m.get("role") == "tool"]
+        user_nudge_msgs = [m for m in last_msgs if m.get("role") == "user"
+                           and "NOT RE-EXECUTED" in str(m.get("content") or "")]
+        check("midloop nudge: run completed cleanly", "Done." in out, out[:120])
+        check("midloop nudge: refusal attaches to tool result, not synthetic user message",
+              any("SYSTEM:" in str(m.get("content") or "") for m in tool_msgs)
+              and not user_nudge_msgs,
+              (len(tool_msgs), len(user_nudge_msgs)))
+    finally:
+        fb.CONFIG["agent"]["loop_dedupe_after"] = saved_after
+
 # the turn-facts line (measurement build, 2026-09-24)
 # The question this exists for: "why does the model sometimes write a sentence
 # instead of calling a tool - the server, the model, or our harness?" Nothing in

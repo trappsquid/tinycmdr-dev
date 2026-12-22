@@ -970,6 +970,56 @@ def _suite_test_harness_refinements():
             self.assertIn("exit_code=1", res)
             self.assertIn("NameError: name 'unknown_var_xyz' is not defined", res)
             self.assertIn("[HINT: execute_code runs each snippet in an isolated Python process", res)
+
+    class TestLifecycleHooks(unittest.TestCase):
+        def test_pre_post_and_match_hooks(self):
+            saved = dict(_fb.CONFIG["agent"].get("hooks") or {})
+            try:
+                _fb.CONFIG["agent"]["hooks"] = {
+                    "pre_tool_use": [
+                        {
+                            "match": "^shell$",
+                            "command": [sys.executable, "-c",
+                                        "import sys,json; d=json.load(sys.stdin); "
+                                        "sys.stderr.write('blocked:' + d.get('tool','')); sys.exit(1)"],
+                        },
+                    ],
+                    "post_tool_use": [
+                        {
+                            "match": "^read_file$",
+                            "command": [sys.executable, "-c",
+                                        "import sys,json; d=json.load(sys.stdin); "
+                                        "print('hook-saw:' + d.get('tool',''))"],
+                        },
+                    ],
+                    "on_compact": [
+                        [sys.executable, "-c",
+                         "import sys,json; d=json.load(sys.stdin); print('compact:' + str(d.get('evicted',0)))"],
+                    ],
+                    "on_stop": [
+                        [sys.executable, "-c",
+                         "import sys,json; d=json.load(sys.stdin); print('stop:' + d.get('session_key',''))"],
+                    ],
+                }
+                res_blk = _fb.run_lifecycle_hooks("pre_tool_use", {"tool": "shell", "args": {"command": "ls"}})
+                self.assertTrue(res_blk["blocked"])
+                self.assertIn("blocked:shell", res_blk["reason"])
+
+                res_ok = _fb.run_lifecycle_hooks("pre_tool_use", {"tool": "read_file", "args": {}})
+                self.assertFalse(res_ok["blocked"])
+
+                res_post = _fb.run_lifecycle_hooks("post_tool_use", {"tool": "read_file", "result": "ok"})
+                self.assertFalse(res_post["blocked"])
+                self.assertIn("hook-saw:read_file", "\n".join(res_post["notes"]))
+
+                res_cmp = _fb.run_lifecycle_hooks("on_compact", {"evicted": 4})
+                self.assertIn("compact:4", "\n".join(res_cmp["notes"]))
+
+                res_stp = _fb.run_lifecycle_hooks("on_stop", {"session_key": "sess-1"})
+                self.assertIn("stop:sess-1", "\n".join(res_stp["notes"]))
+            finally:
+                _fb.CONFIG["agent"]["hooks"] = saved
+
     _loader = unittest.TestLoader()
     _cases = unittest.TestSuite()
     for _n, _o in sorted(locals().items()):

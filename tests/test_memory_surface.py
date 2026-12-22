@@ -1385,6 +1385,97 @@ it without a model call.
     _sigs = [k for k in _after if not k.startswith("__")]
     check("the census prunes its signature keys to the cap", len(_sigs) <= _max, len(_sigs))
 
+    # ---- v1.2.13: structured compaction handoff, FTS5 session/transcript search, checkpoints + /rewind ----
+    import tempfile as _tf
+    _v13_dir = Path(_tf.mkdtemp(prefix="fbtest-v13-"))
+    _saved_sdir = fb.SESSIONS_DIR
+    _saved_fts = fb.CONFIG["agent"].get("fts_session_search", True)
+    _saved_cs = fb.CONFIG["agent"].get("compaction_summary", True)
+    _saved_cp = fb.CONFIG["agent"].get("checkpoints_enabled", True)
+    try:
+        fb.SESSIONS_DIR = _v13_dir / "sessions"
+        fb.SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+        fb.CONFIG["agent"]["compaction_summary"] = True
+        evicted = [
+            {"role": "user", "content": "Investigate why nginx 502s on port 8080"},
+            {"role": "assistant", "content": "Upstream unix socket permissions were 0600.",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "shell", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "srw------- nginx.sock"},
+            {"role": "assistant", "content": "Fixed socket mode to 0660 and reloaded nginx."},
+        ]
+        ho = fb._build_compaction_handoff(evicted, key="handoff-sess")
+        check("compaction handoff emits structured header, goals, conclusions, tools",
+              "[compaction handoff]" in ho and "nginx 502s" in ho
+              and "0660" in ho and "shell" in ho, ho[:240])
+        fb.CONFIG["agent"]["compaction_summary"] = False
+        check("compaction_summary=False disables the handoff block",
+              fb._build_compaction_handoff(evicted, key="handoff-sess") == "")
+        fb.CONFIG["agent"]["compaction_summary"] = True
+
+        # SQLite FTS5 session + compacted transcript search + linear fallback
+        (fb.SESSIONS_DIR / "chat_alpha.json").write_text(
+            json.dumps([{"role": "user", "content": "How did we configure wireguard peering?"}]),
+            encoding="utf-8",
+        )
+        (fb.SESSIONS_DIR / "chat_alpha.transcript.jsonl").write_text(
+            json.dumps({"role": "assistant", "content": "Rotated the preshared key using wg-quick."}) + "\n",
+            encoding="utf-8",
+        )
+        fb.CONFIG["agent"]["fts_session_search"] = True
+        fts_hits, _ = fb.session_search_hits("preshared wg-quick")
+        check("FTS5 search indexes compacted .transcript.jsonl entries",
+              any("preshared" in h[2] for h in fts_hits), fts_hits[:2])
+        check("FTS5 creates .search.db inside SESSIONS_DIR",
+              (fb.SESSIONS_DIR / ".search.db").exists())
+        fb.CONFIG["agent"]["fts_session_search"] = False
+        lin_hits, _ = fb.session_search_hits("wireguard")
+        check("linear fallback works when fts_session_search is False",
+              any("wireguard" in h[2] for h in lin_hits), lin_hits[:2])
+
+        # Per-turn file checkpoints + AGENT.rewind
+        fb.CONFIG["agent"]["checkpoints_enabled"] = True
+        _rw_key = "rewind-sess"
+        _f_mod = _v13_dir / "existing.txt"
+        _f_new = _v13_dir / "created.txt"
+        _f_mod.write_text("original-v1\n", encoding="utf-8")
+        fb.AGENT.histories[_rw_key] = [
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": "edit existing and create new"},
+            {"role": "assistant", "content": "done editing"},
+        ]
+        fb.checkpoint_begin_turn(_rw_key)
+        fb.checkpoint_capture(str(_f_mod), "edit_file", {"session_key": _rw_key},
+                              before_bytes="original-v1\n", existed=True)
+        _f_mod.write_text("modified-v2\n", encoding="utf-8")
+        fb.checkpoint_capture(str(_f_new), "write_file", {"session_key": _rw_key},
+                              before_bytes=None, existed=False)
+        _f_new.write_text("brand-new\n", encoding="utf-8")
+        fb.checkpoint_commit_turn(_rw_key, "edit existing and create new")
+
+        rw = fb.AGENT.rewind(_rw_key, n=1)
+        check("rewind restores modified file to its pre-turn contents",
+              _f_mod.read_text(encoding="utf-8") == "original-v1\n",
+              _f_mod.read_text(encoding="utf-8"))
+        check("rewind deletes files newly created during the rewound turn",
+              not _f_new.exists())
+        check("rewind pops the last user/assistant exchange from history",
+              len(fb.AGENT.histories[_rw_key]) == 2
+              and fb.AGENT.histories[_rw_key][0]["content"] == "first question",
+              fb.AGENT.histories[_rw_key])
+        check("_fmt_rewind summarizes exchanges, restored, and deleted files",
+              "Rewound 1 exchange(s)" in fb._fmt_rewind(rw)
+              and "existing.txt" in fb._fmt_rewind(rw)
+              and "created.txt" in fb._fmt_rewind(rw), fb._fmt_rewind(rw))
+    finally:
+        fb.AGENT.histories.pop("rewind-sess", None)
+        fb.SESSIONS_DIR = _saved_sdir
+        fb.CONFIG["agent"]["fts_session_search"] = _saved_fts
+        fb.CONFIG["agent"]["compaction_summary"] = _saved_cs
+        fb.CONFIG["agent"]["checkpoints_enabled"] = _saved_cp
+        shutil.rmtree(_v13_dir, ignore_errors=True)
+
     print(f"\n{len(PASSES)} passed, {len(FAILS)} failed")
     sys.exit(1 if FAILS else 0)
 

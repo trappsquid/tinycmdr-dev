@@ -2058,6 +2058,45 @@ try:
           and fb.SCHEDULER.jobs.get("lanecheck", {}).get("lane") == "telegram",
           (_add[:40], _jj.get("lanecheck"), fb.SCHEDULER.jobs.get("lanecheck")))
     fb.SCHEDULER.tool_action({"action": "remove", "name": "lanecheck"}, {})
+
+    # ---- v1.2.13: voice/audio transcription on Telegram media ----------------
+    from http.server import BaseHTTPRequestHandler as _BHR, ThreadingHTTPServer as _THS
+
+    class _TgStt(_BHR):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            if ln:
+                self.rfile.read(ln)
+            raw = json.dumps({"text": "check disk space on prod"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    class _FakeVoiceClient:
+        def get_file(self, fid):
+            return b"OggS-voice-note-data"
+
+    _tg_stt = _THS(("127.0.0.1", 0), _TgStt)
+    threading.Thread(target=_tg_stt.serve_forever, daemon=True).start()
+    _saved_tg_turl = fb.CONFIG["agent"].get("transcription_url", "")
+    try:
+        fb.CONFIG["agent"]["transcription_url"] = ""
+        n0, _ = fb.tg_download_media(_FakeVoiceClient(), [("f1", "note.ogg", "audio/ogg")])
+        check("voice note skips transcription when transcription_url is empty",
+              n0 and "transcript:" not in n0[0], n0)
+        fb.CONFIG["agent"]["transcription_url"] = f"http://127.0.0.1:{_tg_stt.server_address[1]}/v1/audio/transcriptions"
+        n1, _ = fb.tg_download_media(_FakeVoiceClient(), [("f1", "note.ogg", "audio/ogg")])
+        check("tg_download_media attaches transcript for voice notes",
+              n1 and "transcript: check disk space on prod" in n1[0], n1)
+    finally:
+        fb.CONFIG["agent"]["transcription_url"] = _saved_tg_turl
+        _tg_stt.shutdown()
+        _tg_stt.server_close()
 finally:
     fb.SCHEDULER.dispatchers.clear()
     fb.SCHEDULER.dispatchers.update(_saved_disp)

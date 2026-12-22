@@ -767,6 +767,16 @@ DEFAULT_CONFIG = {
         # harness parses them into the plan. Measured necessity: the model was offered the
         # plan tool in 16 graded runs and called it zero times.
         "plan_from_request": True,
+        "hooks": {},               # declarative lifecycle hooks: pre_tool_use, post_tool_use, on_stop, on_compact
+        "hooks_timeout": 15,       # seconds before a lifecycle hook command is killed
+        "compaction_summary": True, # generate structured handoff block when compaction evicts exchanges
+        "fts_session_search": True, # maintain stdlib SQLite FTS5 index over persisted sessions/transcripts
+        "checkpoints_enabled": True, # snapshot modified files per turn for /rewind
+        "checkpoints_keep": 20,     # max turn checkpoints retained per session
+        "adaptive_reasoning": False, # escalate reasoning effort on multi-step failures/edits when enabled
+        "transcription_url": "",    # OpenAI-compatible /audio/transcriptions URL for voice notes (empty = off)
+        "transcription_model": "whisper-1",
+        "transcription_api_key_env": "",
         "shell_strict_mode": False,
         # Windows shell only. A PowerShell property that does not exist reads as $null, and
         # $null in arithmetic is 0: measured 2026-09-25 driving a live install, `$sys.FreeMemory`
@@ -840,12 +850,12 @@ DEFAULT_CONFIG = {
         # instead of the same sentence eight times, and the run says it out loud
         # once, then wraps up with the report it already has. Any mutation clears
         # the count, so real work never reaches it. 0 disables either half.
-        "restate_nudge_after": 3,
-        "restate_stop_after": 6,
+        "restate_nudge_after": 5,
+        "restate_stop_after": 10,
         # An exact repeat (same tool, same args, same output) is refused after
         # this many real executions: it cannot produce new information, and for
         # a mutating command re-running it is harmful. 0 disables the refusal.
-        "loop_dedupe_after": 2,
+        "loop_dedupe_after": 3,
         # Measured 2026-09-17: 17 real runs ended with "step budget exhausted" or "time
         # budget exhausted - forcing final report" at 100/35, one of them needing 101 steps
         # and four hitting 35-40 minutes. The symptom is the expensive one: the bot stops
@@ -1516,7 +1526,7 @@ _KNOWN_CONFIG_KEYS = {
         "allow_cloud_egress", "max_results", "providers",
     }),
     "agent": frozenset({
-        "a2a_remotes", "a2a_timeout", "allow_content_patterns",
+        "a2a_remotes", "a2a_timeout", "adaptive_reasoning", "allow_content_patterns",
         "allow_patterns", "animations", "announce_restart",
         "approval_mode", "ask_question_ttl_hours", "ask_timeout_continues",
         "ask_user", "ask_user_wait_seconds", "atlas_enabled",
@@ -1529,7 +1539,8 @@ _KNOWN_CONFIG_KEYS = {
         "checkin_notes", "checkin_per_tool", "checkin_steps",
         "checkin_stream_notes", "checkin_stream_seconds", "checkin_tool_max_lines",
         "checkin_tool_merge_seconds", "checkin_tool_min_seconds", "checkin_tool_preview_chars",
-        "color", "color_coded", "command_cost_guard",
+        "checkpoints_enabled", "checkpoints_keep",
+        "color", "color_coded", "command_cost_guard", "compaction_summary",
         "confirm_content_patterns", "confirm_content_patterns_extra", "confirm_deletes",
         "confirm_patterns", "confirm_patterns_extra", "confirm_without_door",
         "context_files", "context_files_max_chars", "core_tools",
@@ -1538,7 +1549,8 @@ _KNOWN_CONFIG_KEYS = {
         "digest_min_chars", "disclosure_max", "done_gate",
         "endpoint_tools", "event_log", "expose_env", "fetch_max_chars",
         "field_notes_enabled", "field_notes_file", "field_notes_max",
-        "history_exchanges", "idle_turn_nudge", "idle_turn_stop",
+        "fts_session_search",
+        "history_exchanges", "hooks", "hooks_timeout", "idle_turn_nudge", "idle_turn_stop",
         "jobs_push_window_minutes", "loop_dedupe_after", "loop_stop_repeats",
         "max_minutes", "max_steps", "mcp_servers",
         "mcp_timeout", "memory_concept_max_chars", "memory_dup_overlap",
@@ -1562,7 +1574,8 @@ _KNOWN_CONFIG_KEYS = {
         "max_subagents", "theme",
         "tool_carry", "tool_carry_chars", "tool_disclosure",
         "tool_index_max_categories", "tool_index_max_names_per_line", "tool_output_max_chars",
-        "tool_policy", "ui_payload_max_chars", "unicode",
+        "tool_policy", "transcription_api_key_env", "transcription_model",
+        "transcription_url", "ui_payload_max_chars", "unicode",
         "update_url", "uploads_keep_days", "verify_after_write",
         "verify_max_bytes", "vision", "windows_task_name",
     }),
@@ -18688,7 +18701,7 @@ def _mcp_env(spec):
 
 
 def _mcp_open(name, ctx=None):
-    """(entry, error): the live stdio server, started on first use."""
+    """(entry, error): the live stdio or Streamable HTTP MCP server, opened on first use."""
     servers = _mcp_servers()
     key = str(name or "")
     if key not in servers:
@@ -18697,21 +18710,41 @@ def _mcp_open(name, ctx=None):
     spec = servers.get(key)
     if not isinstance(spec, dict):
         return None, ("ERROR: MCP server %r is configured as %s, not a map of "
-                      "{command, args?}; this client speaks stdio only."
+                      "{command, args?} or {url, headers?, token_env?}."
                       % (name, type(spec).__name__))
+    url = str(spec.get("url") or "").strip()
+    if url:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return None, ("ERROR: MCP server %r has invalid HTTP URL %r." % (name, url))
+        with _MCP_LOCK:
+            ent = _MCP_PROCS.get(name)
+            if ent and ent.get("transport") == "http" and ent.get("url") == url:
+                return ent, ""
+            ent = {
+                "transport": "http", "url": url,
+                "headers": dict(spec.get("headers") or {}) if isinstance(spec.get("headers"), dict) else {},
+                "token_env": str(spec.get("token_env") or "").strip(),
+                "session_id": "", "seq": 0, "modern": None, "tools": None,
+                "err": [], "err_done": True, "parked": {},
+                "fail_until": 0.0, "fail_reason": "", "stdin_closed": False,
+                "rpc_lock": threading.RLock(),
+            }
+            _MCP_PROCS[name] = ent
+            return ent, ""
     if not str(spec.get("command") or "").strip():
-        # It IS configured - it simply has no command. Saying "no such server" named it
+        # It IS configured - it simply has no command or url. Saying "no such server" named it
         # as absent while the config still listed it (A-2026-10-05-85).
-        return None, ("ERROR: MCP server %r is configured WITHOUT a command; this client "
-                      "speaks stdio only, so give it {\"command\": \"<executable>\", "
-                      "\"args\": [...]}." % (name,))
+        return None, ("ERROR: MCP server %r is configured WITHOUT a command or url; give it "
+                      "{\"command\": \"<executable>\", \"args\": [...]} for stdio or "
+                      "{\"url\": \"https://...\"} for Streamable HTTP." % (name,))
     risk = _mcp_risk_error(key, spec)
     if risk:
         return None, risk
     cmd = [str(spec["command"])] + [str(a) for a in (spec.get("args") or [])]
     with _MCP_LOCK:
         ent = _MCP_PROCS.get(name)
-        if ent and ent["proc"].poll() is None:
+        if ent and ent.get("transport") != "http" and ent["proc"].poll() is None:
             if (ent.get("stdin_closed") and ent.get("fail_until", 0.0)
                     <= time.time()):
                 try:
@@ -18738,7 +18771,7 @@ def _mcp_open(name, ctx=None):
         return None, refusal
     with _MCP_LOCK:
         ent = _MCP_PROCS.get(name)
-        if ent and ent["proc"].poll() is None and not (
+        if ent and ent.get("transport") != "http" and ent["proc"].poll() is None and not (
                 ent.get("stdin_closed") and ent.get("fail_until", 0.0) <= time.time()):
             return ent, ""
         env = _mcp_env(spec)
@@ -18811,8 +18844,83 @@ def _mcp_rpc(ent, method, params, timeout, modern):
         return _mcp_rpc_locked(ent, method, params, timeout, modern)
 
 
+def _mcp_http_parse_sse(raw_text, rid):
+    """Extract the matching JSON-RPC reply from a Streamable HTTP text/event-stream body."""
+    last_obj = None
+    for line in str(raw_text or "").splitlines():
+        s = line.strip()
+        if not s.startswith("data:"):
+            continue
+        chunk = s[5:].strip()
+        if not chunk or chunk == "[DONE]":
+            continue
+        try:
+            obj = json.loads(chunk)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            last_obj = obj
+            if obj.get("id") == rid:
+                return obj
+    return last_obj
+
+
+def _mcp_http_rpc(ent, method, params, timeout, modern, notification=False):
+    """One Streamable HTTP MCP JSON-RPC POST (supports JSON and text/event-stream replies)."""
+    payload = {"jsonrpc": "2.0", "method": method}
+    rid = None
+    if not notification:
+        ent["seq"] += 1
+        rid = ent["seq"]
+        payload["id"] = rid
+    params = dict(params or {})
+    if modern and not notification:
+        params["_meta"] = _mcp_meta()
+    if params:
+        payload["params"] = params
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    for hk, hv in (ent.get("headers") or {}).items():
+        headers[str(hk)] = str(hv)
+    if ent.get("token_env"):
+        tok = tool_credential(ent["token_env"])
+        if tok:
+            headers["Authorization"] = "Bearer %s" % tok
+    if ent.get("session_id"):
+        headers["Mcp-Session-Id"] = ent["session_id"]
+    try:
+        resp = requests.post(ent["url"], json=payload, headers=headers,
+                             timeout=timeout)
+    except Exception as e:                                       # noqa: BLE001
+        return None, "HTTP MCP request failed: %s" % e
+    sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
+    if sid:
+        ent["session_id"] = sid.strip()
+    if notification:
+        return ({}, None) if resp.status_code < 400 else (None, "HTTP %d" % resp.status_code)
+    if resp.status_code >= 400:
+        return None, "HTTP %d: %s" % (resp.status_code, (resp.text or "")[:200])
+    ctype = (resp.headers.get("Content-Type") or "").lower()
+    if "text/event-stream" in ctype:
+        msg = _mcp_http_parse_sse(resp.text, rid)
+    else:
+        try:
+            msg = resp.json()
+        except ValueError as e:
+            return None, "HTTP MCP reply is not JSON (%s)" % e
+    if not isinstance(msg, dict):
+        return None, "HTTP MCP reply contained no JSON-RPC object"
+    if msg.get("error"):
+        return None, str((msg.get("error") or {}).get("message") or "error")
+    return msg.get("result") or {}, None
+
+
 def _mcp_rpc_locked(ent, method, params, timeout, modern):
     """The body of _mcp_rpc, called with the server's rpc_lock held."""
+    if ent.get("transport") == "http":
+        return _mcp_http_rpc(ent, method, params, timeout, modern)
     proc = ent["proc"]
     if proc.poll() is not None:
         return None, _mcp_exit_reason(ent)
@@ -18885,7 +18993,7 @@ def _mcp_negotiate(ent, timeout):
         ent["fail_reason"] = ""
         return True, ""
     first = err
-    if ent["proc"].poll() is not None:
+    if ent.get("transport") != "http" and ent["proc"].poll() is not None:
         # The server is gone. Asking the legacy handshake would write to a corpse and
         # append a second, identical failure to the real reason (its exit code and stderr).
         return False, first
@@ -18897,9 +19005,13 @@ def _mcp_negotiate(ent, timeout):
     if err:
         return False, "%s; then initialize failed: %s" % (first, err)
     try:
-        ent["proc"].stdin.write(json.dumps({"jsonrpc": "2.0",
-                                            "method": "notifications/initialized"}) + "\n")
-        ent["proc"].stdin.flush()
+        if ent.get("transport") == "http":
+            _mcp_http_rpc(ent, "notifications/initialized", {}, timeout,
+                          modern=False, notification=True)
+        else:
+            ent["proc"].stdin.write(json.dumps({"jsonrpc": "2.0",
+                                                "method": "notifications/initialized"}) + "\n")
+            ent["proc"].stdin.flush()
     except Exception:                                            # noqa: BLE001
         pass
     res, err = _mcp_rpc(ent, "tools/list", {}, timeout, modern=False)
@@ -18915,12 +19027,15 @@ def _mcp_negotiate(ent, timeout):
 def _mcp_spec_line(name, spec):
     """One line of the `list` answer, honest about a malformed entry too."""
     if isinstance(spec, dict):
+        url = str(spec.get("url") or "").strip()
+        if url:
+            return "- %s -> %s (http)" % (name, url)
         cmd = str(spec.get("command") or "").strip()
         if not cmd:
-            return "- %s -> (no command; this client speaks stdio only)" % name
+            return "- %s -> (no command or url)" % name
         args = " ".join(str(a) for a in (spec.get("args") or []))
         return "- %s -> %s %s" % (name, cmd, args)
-    return "- %s -> %s (not a {command, args?} map)" % (name, type(spec).__name__)
+    return "- %s -> %s (not a {command, args?} map or {url} map)" % (name, type(spec).__name__)
 
 
 def _mcp_arguments(raw):
@@ -18981,11 +19096,12 @@ def tool_mcp(args, ctx):
         # from holding its pipes open until this process ends: the fail window only
         # answers the NEXT call faster, it never reaps. Past the window _mcp_open
         # terminates whatever is still alive and starts fresh.
-        try:
-            ent["proc"].stdin.close()
-        except Exception:                                        # noqa: BLE001
-            pass
-        ent["stdin_closed"] = True
+        if ent.get("transport") != "http":
+            try:
+                ent["proc"].stdin.close()
+            except Exception:                                        # noqa: BLE001
+                pass
+            ent["stdin_closed"] = True
         return "ERROR: %s did not answer the handshake: %s" % (name, err)
     tools = (ent.get("tools") or {}).get("tools") or []
     if action == "tools":
@@ -19878,30 +19994,201 @@ def tool_schedule(args, ctx):
 _SESSION_SEARCH_CACHE = {}
 _SESSION_SEARCH_LOCK = threading.Lock()
 _SESSION_SEARCH_CACHE_MAX = 512
+_FTS_LOCK = threading.Lock()
+
+
+def _session_file_texts(f):
+    """Extract [(role, text)] entries from a session .json or compacted .transcript.jsonl file."""
+    texts = []
+    if f.name.endswith(".transcript.jsonl"):
+        try:
+            raw = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return texts
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                m = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(m, dict):
+                continue
+            c = m.get("content")
+            if isinstance(c, str) and c.strip():
+                texts.append((str(m.get("role") or "entry"), c))
+        return texts
+    try:
+        loaded = json.loads(f.read_text(encoding="utf-8"))
+    except Exception:
+        return texts
+    if isinstance(loaded, dict):
+        msgs = [v for val in loaded.values() if isinstance(val, list) for v in val]
+    elif isinstance(loaded, list):
+        msgs = loaded
+    else:
+        return texts
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if c is None:
+            c = " ".join(str(v) for v in (m.get("args"), m.get("out"),
+                                          m.get("task"), m.get("note")) if v)
+        if isinstance(c, str) and c.strip():
+            texts.append((str(m.get("role") or m.get("tool") or "entry"), c))
+    return texts
+
+
+def _session_stem_for_file(f):
+    name = f.name
+    if name.endswith(".transcript.jsonl"):
+        return name[:-len(".transcript.jsonl")]
+    if name.endswith(".carry.json"):
+        return name[:-len(".carry.json")]
+    return f.stem
+
+
+def _fts_search_sessions(words, limit=25):
+    """Incremental stdlib SQLite FTS5 BM25 search over sessions/*.json and *.transcript.jsonl."""
+    if not CONFIG["agent"].get("fts_session_search", True):
+        return None
+    if not SESSIONS_DIR.is_dir():
+        return [], 0
+    import sqlite3
+    db_path = SESSIONS_DIR / ".search.db"
+    with _FTS_LOCK:
+        conn = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            conn.execute("PRAGMA journal_mode=DELETE")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS files ("
+                "path TEXT PRIMARY KEY, session_key TEXT, mtime_ns INTEGER, "
+                "size INTEGER, mtime REAL)")
+            conn.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5("
+                "path UNINDEXED, session_key UNINDEXED, role UNINDEXED, body, "
+                "tokenize='unicode61')")
+            existing = {r[0]: (r[1], r[2]) for r in conn.execute(
+                "SELECT path, mtime_ns, size FROM files")}
+            candidates = []
+            for pat in ("*.json", "*.transcript.jsonl"):
+                for f in sorted(SESSIONS_DIR.glob(pat)):
+                    if f.name.startswith(".") or f.name.endswith(".checkpoints.json"):
+                        continue
+                    candidates.append(f)
+            live_paths = set()
+            dirty = False
+            for f in candidates:
+                try:
+                    st = f.stat()
+                except OSError:
+                    continue
+                pk = f.name
+                live_paths.add(pk)
+                prev = existing.get(pk)
+                if prev == (st.st_mtime_ns, st.st_size):
+                    continue
+                skey = _session_key_from_stem(_session_stem_for_file(f))
+                entries = _session_file_texts(f)
+                conn.execute("DELETE FROM docs WHERE path = ?", (pk,))
+                conn.execute(
+                    "INSERT OR REPLACE INTO files (path, session_key, mtime_ns, size, mtime) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (pk, skey, st.st_mtime_ns, st.st_size, float(st.st_mtime)))
+                if entries:
+                    conn.executemany(
+                        "INSERT INTO docs (path, session_key, role, body) VALUES (?, ?, ?, ?)",
+                        [(pk, skey, r, t) for r, t in entries])
+                dirty = True
+            stale = set(existing) - live_paths
+            for pk in stale:
+                conn.execute("DELETE FROM docs WHERE path = ?", (pk,))
+                conn.execute("DELETE FROM files WHERE path = ?", (pk,))
+                dirty = True
+            if dirty:
+                conn.commit()
+            fts_q = " AND ".join('"' + w.replace('"', '""') + '"' for w in words)
+            # Match sessions whose combined corpus carries every query word, ranking by
+            # best message match count, BM25 score, and recency.
+            rows = conn.execute(
+                "SELECT d.path, d.session_key, d.role, d.body, bm25(docs), f.mtime "
+                "FROM docs d JOIN files f ON d.path = f.path "
+                "WHERE docs MATCH ? "
+                "ORDER BY bm25(docs) ASC, f.mtime DESC LIMIT 250",
+                (fts_q,)
+            ).fetchall()
+            # One best hit per file (matching the linear scan so both a session transcript
+            # and its carry sidecar or compacted .transcript.jsonl can surface together).
+            by_file = {}
+            for pk, skey, role, body, score, mtime in rows:
+                low = body.lower()
+                wc = sum(w in low for w in words)
+                # Within one file, prefer the message matching more query words and
+                # carrying more answer context (BM25 length normalization otherwise picks
+                # short user questions over the assistant's longer answer).
+                cand = (wc, len(body), -float(score or 0.0), float(mtime or 0.0),
+                        skey, role, re.sub(r"\s+", " ", body)[:200])
+                cur = by_file.get(pk)
+                if cur is None or cand[:2] > cur[:2]:
+                    by_file[pk] = cand
+            if not by_file and len(words) > 1:
+                or_q = " OR ".join('"' + w.replace('"', '""') + '"' for w in words)
+                part_rows = conn.execute(
+                    "SELECT d.path, d.session_key, d.role, d.body, f.mtime "
+                    "FROM docs d JOIN files f ON d.path = f.path "
+                    "WHERE docs MATCH ? LIMIT 400",
+                    (or_q,)
+                ).fetchall()
+                grouped = {}
+                for pk, skey, role, body, mtime in part_rows:
+                    g = grouped.setdefault(pk, [skey, [], float(mtime or 0.0)])
+                    g[1].append((role, body, body.lower()))
+                    g[2] = max(g[2], float(mtime or 0.0))
+                for pk, (skey, items, mtime) in grouped.items():
+                    joined = " ".join(cl for _r, _b, cl in items)
+                    if all(w in joined for w in words):
+                        role, body, cl = max(
+                            items, key=lambda rc: (sum(w in rc[2] for w in words), len(rc[1])))
+                        wc = sum(w in cl for w in words)
+                        by_file[pk] = (wc, len(body), 0.0, mtime, skey, role,
+                                       re.sub(r"\s+", " ", body)[:200])
+            ordered = sorted(by_file.values(), key=lambda x: (-x[0], -x[2], -x[3]))
+            total = len(ordered)
+            hits = [(x[4], x[5], x[6], x[0]) for x in ordered[:limit]]
+            return hits, total
+        except Exception as e:                  # noqa: BLE001 - fall back to linear scan
+            log.debug("fts session search fallback: %s", e)
+            return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 
 def session_search_hits(query, limit=25):
     """([(key, role, snippet, rank)], total) for transcripts matching ALL query words.
 
-    The core `search_sessions` runs on, factored out so the PAGE's own search reads the
-    same corpus with the same rules, searching INSIDE conversations and not just across
-    session titles (2026-10-04). Words AND across a session's text, the
-    snippet comes from its best-matching message (most query words, then longest), and
-    both file shapes in sessions/ are tolerated: the transcript (*.json, a list of
-    message dicts) and the carry sidecar (*.carry.json, a dict whose lists hold
-    args/out entries).
-
-    The scan used to stop at `limit` FILES in filename order, so on a box with months of
-    history the alphabetically first sessions were returned and recent matches were
-    silently dropped (A-2026-10-08-156). Every match is collected, ordered by how many
-    query words its best message carries and then newest-first, and `total` says how many
-    there were so a caller can name what its truncation hid.
+    Uses incremental SQLite FTS5 BM25 indexing over sessions/*.json and compacted
+    *.transcript.jsonl when enabled, falling back transparently to the cached linear
+    scan if FTS5 is disabled or unavailable.
     """
     words = [w for w in re.split(r"\W+", str(query or "").lower()) if w]
     if not words:
         return [], 0
+    fts_res = _fts_search_sessions(words, limit=limit)
+    if fts_res is not None:
+        return fts_res
     hits = []
-    for f in sorted(SESSIONS_DIR.glob("*.json")):
+    files = []
+    for pat in ("*.json", "*.transcript.jsonl"):
+        for f in sorted(SESSIONS_DIR.glob(pat)):
+            if not f.name.startswith(".") and not f.name.endswith(".checkpoints.json"):
+                files.append(f)
+    for f in files:
         try:
             st = f.stat()
             stamp = (st.st_mtime_ns, st.st_size)
@@ -19914,29 +20201,8 @@ def session_search_hits(query, limit=25):
         if cached and cached[0] == stamp:
             texts, joined = cached[1], cached[2]
         else:
-            try:
-                loaded = json.loads(f.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            # (the two-shapes comment lives with the tool that first hit this: iterating a
-            # sidecar dict yields its string keys, and m.get("content") then raised and
-            # killed the whole search before it read one message)
-            if isinstance(loaded, dict):
-                msgs = [v for val in loaded.values() if isinstance(val, list) for v in val]
-            elif isinstance(loaded, list):
-                msgs = loaded
-            else:
-                continue
-            texts = []
-            for m in msgs:
-                if not isinstance(m, dict):
-                    continue
-                c = m.get("content")
-                if c is None:
-                    c = " ".join(str(v) for v in (m.get("args"), m.get("out"),
-                                                  m.get("task"), m.get("note")) if v)
-                if isinstance(c, str) and c.strip():
-                    texts.append((m.get("role") or m.get("tool") or "entry", c, c.lower()))
+            raw_texts = _session_file_texts(f)
+            texts = [(r, c, c.lower()) for r, c in raw_texts]
             joined = " ".join(cl for _r, _c, cl in texts)
             with _SESSION_SEARCH_LOCK:
                 if len(_SESSION_SEARCH_CACHE) >= _SESSION_SEARCH_CACHE_MAX:
@@ -19946,7 +20212,7 @@ def session_search_hits(query, limit=25):
             continue
         role, c, cl = max(texts, key=lambda rc: (sum(w in rc[2] for w in words),
                                                  len(rc[1])))
-        hits.append((_session_key_from_stem(f.stem), role,
+        hits.append((_session_key_from_stem(_session_stem_for_file(f)), role,
                      re.sub(r"\s+", " ", c)[:200],
                      sum(w in cl for w in words), mtime))
     hits.sort(key=lambda h: (-h[3], -h[4]))
@@ -20146,7 +20412,75 @@ def _routed_endpoint_url(model_name=None):
     return AGENT.llm_url
 
 
-def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
+def _git_worktree_create(cwd=None):
+    """Create a temporary detached git worktree for an isolated sub-agent.
+
+    Returns (repo_root, worktree_dir, error). Fails cleanly if cwd is not a git repo.
+    """
+    base = str(cwd or os.getcwd())
+    try:
+        top = subprocess.run(
+            ["git", "-C", base, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=10,
+            encoding="utf-8", errors="replace", **hidden_proc_kwargs(),
+        )
+        if top.returncode != 0 or not top.stdout.strip():
+            return None, None, "current directory is not a git repository"
+        repo_root = top.stdout.strip()
+        wt_parent = tempfile.mkdtemp(prefix="tinycmdr-wt-")
+        wt_dir = str(Path(wt_parent) / "work")
+        add = subprocess.run(
+            ["git", "-C", repo_root, "worktree", "add", "--detach", wt_dir, "HEAD"],
+            capture_output=True, text=True, timeout=30,
+            encoding="utf-8", errors="replace", **hidden_proc_kwargs(),
+        )
+        if add.returncode != 0:
+            shutil.rmtree(wt_parent, ignore_errors=True)
+            return None, None, (add.stderr or add.stdout or "git worktree add failed").strip()[:200]
+        return repo_root, wt_dir, ""
+    except Exception as e:                                       # noqa: BLE001
+        return None, None, str(e)
+
+
+def _git_worktree_diff_and_cleanup(repo_root, wt_dir):
+    """Capture status + diff from a sub-agent worktree and remove the worktree cleanly."""
+    summary = ""
+    if wt_dir and Path(wt_dir).is_dir():
+        try:
+            st = subprocess.run(
+                ["git", "-C", wt_dir, "status", "--short"],
+                capture_output=True, text=True, timeout=15,
+                encoding="utf-8", errors="replace", **hidden_proc_kwargs(),
+            )
+            df = subprocess.run(
+                ["git", "-C", wt_dir, "diff"],
+                capture_output=True, text=True, timeout=15,
+                encoding="utf-8", errors="replace", **hidden_proc_kwargs(),
+            )
+            bits = []
+            if (st.stdout or "").strip():
+                bits.append("Status:\n" + st.stdout.strip()[:1500])
+            if (df.stdout or "").strip():
+                bits.append("Diff:\n" + df.stdout.strip()[:4500])
+            if bits:
+                summary = "\n[HARNESS: isolated worktree changes]\n" + "\n".join(bits)
+        except Exception:
+            log.debug("worktree diff capture failed", exc_info=True)
+    if repo_root and wt_dir:
+        try:
+            subprocess.run(
+                ["git", "-C", repo_root, "worktree", "remove", "--force", wt_dir],
+                capture_output=True, text=True, timeout=20,
+                encoding="utf-8", errors="replace", **hidden_proc_kwargs(),
+            )
+        except Exception:
+            pass
+    if wt_dir:
+        shutil.rmtree(str(Path(wt_dir).parent), ignore_errors=True)
+    return summary
+
+
+def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read", worktree=False):
     """One child run, always returning a parseable result. Never raises (except /stop).
 
     The child gets the SUBAGENT prompt, a wall-clock cap of its own, its own model when
@@ -20190,6 +20524,15 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
         _CONFIRM_UNRESTRICTED_SESSION.add(key)
     usage = None
     answer = ""
+    wt_repo = wt_dir = None
+    wt_summary = ""
+    if worktree:
+        wt_repo, wt_dir, wt_err = _git_worktree_create()
+        if wt_err:
+            return "ERROR: could not create isolated git worktree: %s" % wt_err
+        body += ("\n[HARNESS: isolated git worktree at %s - make all file edits inside "
+                 "this directory; your git status and diff will be returned to the parent "
+                 "and the worktree cleaned up when you finish.]" % wt_dir)
     _stop = ctx.get("cancel_event")
     try:
         # The box's own concurrency, process-wide (see _delegate_gate): a child RUN holds a
@@ -20219,6 +20562,8 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
         log.warning("sub-agent %s raised %s: %s", sub_src, type(e).__name__, e)
         answer = "The sub-agent failed: %s: %s" % (type(e).__name__, e)
     finally:
+        if wt_dir:
+            wt_summary = _git_worktree_diff_and_cleanup(wt_repo, wt_dir)
         try:
             _web_return(key, ctx.get("session_key"), ctx=ctx)
         except Exception:                                        # noqa: BLE001
@@ -20232,6 +20577,8 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
     out = render_subagent_result(typed, why, answer, cap=_render_cap,
                                  spill=_spill_subagent_answer(answer, ctx,
                                                               cap=_render_cap))
+    if wt_summary:
+        out += wt_summary
     if usage:
         # A 4-way delegation is the expensive case by construction; the parent (and the
         # operator reading the footer) should see what it actually spent.
@@ -20239,7 +20586,7 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read"):
     return out
 
 
-def _run_delegate_batch(items, context, ctx, capabilities="read"):
+def _run_delegate_batch(items, context, ctx, capabilities="read", worktree=False):
     """Run a slice batch in parallel, sized to the endpoint's own slots, ordered out.
 
     This pool is per CALL; every child also passes the process-wide `_delegate_gate`,
@@ -20273,7 +20620,8 @@ def _run_delegate_batch(items, context, ctx, capabilities="read"):
     try:
         futs = {pool.submit(_run_delegate_one, str(it.get("task")), context,
                             it.get("model"), it.get("timeout_seconds"), ctx,
-                            capabilities): i
+                            capabilities,
+                            bool(it.get("worktree") if "worktree" in it else worktree)): i
                 for i, it in enumerate(clean)}
         try:
             for fut in as_completed(futs, timeout=_batch_to):
@@ -20325,15 +20673,16 @@ def tool_delegate_task(args, ctx):
                 "the default; write adds file edits; full gives the parent's surface."
                 % capabilities)
     context = str(args.get("context") or "").strip()
+    worktree = bool(args.get("worktree"))
     items = args.get("tasks")
     if isinstance(items, list) and items:
-        return _run_delegate_batch(items, context, ctx, capabilities)
+        return _run_delegate_batch(items, context, ctx, capabilities, worktree=worktree)
     task = str(args.get("task") or "").strip()
     if not task:
         return ("ERROR: give `task` (one self-contained instruction) or `tasks` "
                 "(a batch sharing the top-level `context`).")
     return _run_delegate_one(task, context, args.get("model"),
-                             args.get("timeout_seconds"), ctx, capabilities)
+                             args.get("timeout_seconds"), ctx, capabilities, worktree=worktree)
 
 
 # Background learning curator — asynchronous post-turn and pre-compaction memory/skill
@@ -20643,6 +20992,152 @@ def run_curator_pass(session_key, reason, messages_slice, reporter=None,
             except Exception:
                 log.debug("curator announce failed", exc_info=True)
     return {"reason": reason, "mutations": mutations, "proposals": proposals, "answer": answer}
+
+
+# Declarative lifecycle hooks (pre_tool_use, post_tool_use, on_stop, on_compact).
+# Zero static prompt cost; each hook receives a scrubbed JSON payload on stdin.
+_HOOK_EVENTS = ("pre_tool_use", "post_tool_use", "on_stop", "on_compact")
+
+
+def _hook_entries(event_name):
+    cfg = (CONFIG.get("agent") or {}).get("hooks")
+    if not isinstance(cfg, dict):
+        return []
+    raw = cfg.get(event_name)
+    if not raw:
+        return []
+    if isinstance(raw, (str, dict)):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw[:12]:
+        if isinstance(item, str) and item.strip():
+            out.append({"command": item.strip(), "match": "", "timeout": None})
+        elif isinstance(item, list) and item:
+            out.append({"command": [str(x) for x in item], "match": "", "timeout": None})
+        elif isinstance(item, dict):
+            raw_cmd = item.get("command")
+            if isinstance(raw_cmd, list) and raw_cmd:
+                cmd_val = [str(x) for x in raw_cmd]
+            elif isinstance(raw_cmd, str) and raw_cmd.strip():
+                cmd_val = raw_cmd.strip()
+            else:
+                continue
+            out.append({
+                "command": cmd_val,
+                "match": str(item.get("match") or "").strip(),
+                "timeout": item.get("timeout"),
+            })
+    return out
+
+
+def run_lifecycle_hooks(event_name, payload, ctx=None):
+    """Run configured hooks for `event_name`. Returns {blocked, reason, notes}."""
+    entries = _hook_entries(event_name)
+    if not entries:
+        return {"blocked": False, "reason": "", "notes": []}
+    tool_name = str((payload or {}).get("tool") or "")
+    default_to = max(1.0, float((CONFIG.get("agent") or {}).get("hooks_timeout") or 15))
+    try:
+        wire_in = scrub(json.dumps(payload or {}, ensure_ascii=False, default=str))
+    except Exception:
+        wire_in = "{}"
+    notes = []
+    for ent in entries:
+        pat = ent["match"]
+        if pat and tool_name:
+            try:
+                if not re.search(pat, tool_name, re.I):
+                    continue
+            except re.error:
+                continue
+        elif pat and not tool_name:
+            continue
+        cmd = ent["command"]
+        try:
+            to = max(1.0, min(60.0, float(ent["timeout"] if ent["timeout"] is not None else default_to)))
+        except (TypeError, ValueError):
+            to = default_to
+        try:
+            argv = list(cmd) if isinstance(cmd, list) else _shell_argv(cmd)
+            res = subprocess.run(
+                argv, input=wire_in, capture_output=True, text=True,
+                timeout=to, env=_child_env(), encoding="utf-8", errors="replace",
+                **hidden_proc_kwargs(),
+            )
+            stdout = scrub((res.stdout or "").strip())
+            stderr = scrub((res.stderr or "").strip())
+            if res.returncode != 0:
+                why = (stderr or stdout or ("exit %d" % res.returncode))[:400]
+                if event_name == "pre_tool_use":
+                    log.info("hook pre_tool_use blocked %s: %s", tool_name or "-", why[:120])
+                    return {"blocked": True, "reason": why, "notes": notes}
+                log.warning("hook %s exited %d: %s", event_name, res.returncode, why[:120])
+                if why:
+                    notes.append(why[:300])
+            elif stdout:
+                notes.append(stdout[:600])
+        except subprocess.TimeoutExpired:
+            log.warning("hook %s timed out after %.0fs: %s", event_name, to, cmd[:80])
+            if event_name == "pre_tool_use":
+                return {"blocked": True,
+                        "reason": "hook timed out after %.0fs" % to,
+                        "notes": notes}
+        except Exception as e:                  # noqa: BLE001
+            log.warning("hook %s failed: %s", event_name, e)
+    return {"blocked": False, "reason": "", "notes": notes}
+
+
+def _build_compaction_handoff(evicted, key=None, max_chars=1200):
+    """Build a compact structured handoff block from messages just evicted by _compact()."""
+    if not evicted or not CONFIG["agent"].get("compaction_summary", True):
+        return ""
+    goals = []
+    findings = []
+    tools_used = []
+    seen_tools = set()
+    for m in evicted:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        content = m.get("content")
+        if isinstance(content, list):
+            content = " ".join(str(p.get("text") or "") for p in content
+                               if isinstance(p, dict) and p.get("type") == "text")
+        text = scrub(" ".join(str(content or "").split()))
+        if role == "user" and text and not text.startswith(ELISION_MARKERS) and not m.get("_harness"):
+            goals.append(text[:180])
+        elif role == "assistant":
+            for tc in (m.get("tool_calls") or []):
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                tname = str(fn.get("name") or "").strip()
+                if tname and tname not in seen_tools:
+                    seen_tools.add(tname)
+                    tools_used.append(tname)
+            if text and not text.startswith("SYSTEM:"):
+                findings.append(text[:200])
+    parts = ["[compaction handoff]"]
+    if goals:
+        picked = [goals[0]] if len(goals) == 1 else [goals[0], goals[-1]]
+        parts.append("Goals: " + " | ".join(picked))
+    if findings:
+        parts.append("Prior conclusions: " + " | ".join(findings[-2:]))
+    if tools_used:
+        parts.append("Tools run: " + ", ".join(tools_used[:12]))
+    if key:
+        try:
+            open_steps = plan_open(key)
+            if open_steps:
+                parts.append("Open plan: " + "; ".join(str(s)[:80] for s in open_steps[:4]))
+        except Exception:
+            pass
+    if len(parts) <= 1:
+        return ""
+    block = "\n".join(parts)
+    if len(block) > max_chars:
+        block = block[:max_chars].rstrip() + "..."
+    return block
 
 
 def schedule_curator(session_key, user_text="", hist=None, compact_slice=None,
@@ -21340,8 +21835,99 @@ def _changes_dir(key):
     return d
 
 
+_CHECKPOINT_LOCK = threading.Lock()
+_CHECKPOINT_LIVE = {}          # session_key -> list of {path, existed, b64, tool}
+_CHECKPOINT_MAX_BYTES = 524288 # 512 KB per snapshotted file
+
+
+def _checkpoint_path(session_key):
+    return SESSIONS_DIR / ("%s.checkpoints.json" % _session_stem(session_key or "unknown"))
+
+
+def checkpoint_begin_turn(session_key):
+    """Open a fresh per-turn file-checkpoint bucket for `session_key`."""
+    key = str(session_key or "")
+    if not key or key.startswith(("sub-", "cur-", "bg-", "sched-")):
+        return
+    with _CHECKPOINT_LOCK:
+        _CHECKPOINT_LIVE[key] = []
+
+
+def checkpoint_capture(path, tool, ctx, before_bytes=None, existed=True):
+    """Record a file's pre-turn bytes the first time this turn modifies it."""
+    if not CONFIG["agent"].get("checkpoints_enabled", True):
+        return
+    key = str((ctx or {}).get("session_key") or "")
+    if not key or key.startswith(("sub-", "cur-", "bg-", "sched-")):
+        return
+    try:
+        real = _real_path(path)
+        raw = None
+        if existed and before_bytes is not None:
+            raw = before_bytes.encode("utf-8", errors="replace") if isinstance(before_bytes, str) else bytes(before_bytes)
+        with _CHECKPOINT_LOCK:
+            bucket = _CHECKPOINT_LIVE.setdefault(key, [])
+            if any(e.get("path") == real for e in bucket):
+                return
+            entry = {"path": real, "tool": str(tool or ""), "existed": bool(existed), "b64": None}
+            if existed and raw is not None and len(raw) <= _CHECKPOINT_MAX_BYTES:
+                entry["b64"] = base64.b64encode(raw).decode("ascii")
+            bucket.append(entry)
+    except Exception:
+        log.debug("checkpoint capture failed for %s", path, exc_info=True)
+
+
+def checkpoint_commit_turn(session_key, user_text=""):
+    """Persist the completed turn's checkpoint entry alongside the session."""
+    if not CONFIG["agent"].get("checkpoints_enabled", True):
+        return
+    key = str(session_key or "")
+    if not key or key.startswith(("sub-", "cur-", "bg-", "sched-")):
+        return
+    with _CHECKPOINT_LOCK:
+        files = _CHECKPOINT_LIVE.pop(key, [])
+    keep = max(1, int(CONFIG["agent"].get("checkpoints_keep") or 20))
+    p = _checkpoint_path(key)
+    try:
+        _ensure_sessions_dir()
+        rows = []
+        if p.exists():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    rows = loaded
+            except Exception:
+                rows = []
+        rows.append({
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "prompt": scrub(" ".join(str(user_text or "").split()))[:160],
+            "files": files,
+        })
+        if len(rows) > keep:
+            rows = rows[-keep:]
+        atomic_write_text(p, json.dumps(rows, ensure_ascii=False, indent=1) + "\n")
+    except Exception:
+        log.debug("checkpoint commit failed for %s", key, exc_info=True)
+
+
+def _fmt_rewind(res):
+    if not res.get("exchanges") and not res.get("restored") and not res.get("deleted"):
+        return "Nothing to rewind."
+    bits = ["Rewound %d exchange(s)" % int(res.get("exchanges") or 0)]
+    if res.get("restored"):
+        bits.append("restored %d file(s): %s" % (
+            len(res["restored"]), ", ".join(Path(p).name for p in res["restored"][:8])))
+    if res.get("deleted"):
+        bits.append("removed %d created file(s): %s" % (
+            len(res["deleted"]), ", ".join(Path(p).name for p in res["deleted"][:8])))
+    if res.get("skipped"):
+        bits.append("skipped %d (too large or unsnapshotted)" % len(res["skipped"]))
+    return "; ".join(bits) + "."
+
+
 def _changes_capture(path, tool, ctx, before_bytes=None, existed=True):
     """Record one path's pre-run bytes the first time this run mutates it."""
+    checkpoint_capture(path, tool, ctx, before_bytes=before_bytes, existed=existed)
     if not build_tools_on():
         # Default-off means NO behaviour change: without this, every write in the harness
         # (config, notes, state) would pay a snapshot and a sessions/changes dir for a
@@ -23268,7 +23854,9 @@ CORE_TOOLS = {
              "timeout_seconds": {"type": "integer",
                                  "description": "Child timeout seconds"},
              "capabilities": {"type": "string", "enum": ["read", "write", "full"],
-                              "description": "read (default), write, or full"}},
+                              "description": "read (default), write, or full"},
+             "worktree": {"type": "boolean",
+                          "description": "Isolate edits in a temp git worktree"}},
             []),
     },
     "memory": {
@@ -26164,7 +26752,7 @@ _SUBAGENT_INTRO = (
 
 
 _SUBAGENT_PROMPT_SUBS = (
-    ("- Keep the operator oriented: when the next batch of tool calls is not obvious, say in one short plain-text line what you are about to check or do (\"Checking what holds the file lock:\"); it posts the moment you emit it. Do not narrate every call, and do not preface a call you have already decided on with a sentence about deciding.",
+    ("- Call tools directly without prefaces; only emit a short status line before a long non-obvious phase (the harness already reports each tool call).",
      "- No narration and no progress updates: nobody is watching. Work, then report "
      "ONCE through the result block the assignment asks for."),
     # The long autonomy paragraph MUST run before the short `ask_user` replacement:
@@ -26182,7 +26770,7 @@ _SUBAGENT_PROMPT_SUBS = (
     ("- Anything recurring (\"check X every morning\") becomes a schedule job: it runs autonomously and reports back to the channel. Use search_sessions to recall how past issues were solved, delegate_task to farm out self-contained subtasks in parallel.",
      "- You cannot schedule jobs or delegate: finish the assignment in this run with the "
      "tools you have."),
-    ("- Answer the message you were actually given: never reply that it is \"noise\", \"nothing actionable\" or a \"truncated paste\" — the operator knows what they sent, and that reads as a broken bot. If it is genuinely ambiguous, quote it back and say what you tried; if you ran tools, the answer must contain what they returned (names, values, pass/fail), not your own status.",
+    ("- Answer the message you were given directly (never dismiss it as \"noise\", \"nothing actionable\", or a \"truncated paste\"): if you ran tools, your reply must contain what they returned (names, values, pass/fail), not your own status.",
      "- Answer the assignment you were actually given; if you ran tools, the result must "
      "contain what they returned (names, values, pass/fail), not your own status."),
 )
@@ -26377,21 +26965,17 @@ def build_system_prompt(subagent=False, compact=False):
             "and a direct call is honoured and kept for the session. find_tools with no "
             "query lists everything this box has: never claim a capability is missing "
             "without checking, never rebuild a route from the filesystem up, and never "
-            "re-implement a hidden tool instead of calling it. A NEW tool is built with a "
-            "tool - `create_tool {name, code}` validates the code and loads it, live on "
-            "the next call; `toolsmith action=new name description argspec` only writes "
-            "the file, so it is live at the next start - not by hand-writing "
-            "`tools/<name>.py` and self-importing it."
+            "re-implement a hidden tool instead of calling it. Build or update custom "
+            "tools with `create_tool` (validates and hot-loads with rollback on error), "
+            "not by hand-writing `tools/<name>.py`."
         )
     else:
         tool_list_line = (
             "- Your tool list already carries every tool installed on this box "
             "(find_tools groups them by category if you want an overview): never rebuild "
-            "an existing tool from the filesystem up. A NEW tool is built with a tool - "
-            "`create_tool {name, code}` validates the code and loads it, live on the next "
-            "call; `toolsmith action=new name description argspec` only writes the file, "
-            "so it is live at the next start - not by hand-writing `tools/<name>.py` and "
-            "self-importing it."
+            "an existing tool from the filesystem up. Build or update custom tools with "
+            "`create_tool` (validates and hot-loads with rollback on error), not by "
+            "hand-writing `tools/<name>.py`."
         )
     skills = [] if subagent else [s for s in skill_index()
                                   if not s.get("hide") and not s.get("always")]
@@ -26456,7 +27040,7 @@ How you reason:
 How you work:
 - Investigate first: check status, logs, and configs before concluding. Then act. Then verify the fix actually worked.
 - Work out every question about a big file FIRST and ask them in ONE call: a second read brings the symbol map, and read_file offset/limit goes straight to the region.
-- Keep the operator oriented: when the next batch of tool calls is not obvious, say in one short plain-text line what you are about to check or do ("Checking what holds the file lock:"); it posts the moment you emit it. Do not narrate every call, and do not preface a call you have already decided on with a sentence about deciding.
+- Call tools directly without prefaces; only emit a short status line before a long non-obvious phase (the harness already reports each tool call).
 - Prefer the OS's native mechanisms for routine maintenance: {native}. They are faster and safer, and a vendor installer is the LAST resort.
 - The web check comes BEFORE planning: work that depends on external current state — a remote API, upstream release, price, CVE or unfamiliar external error — MUST start with one web search for its CURRENT state (release notes, changelog, recent breaking changes, community reports), because your training data is a snapshot that is already old. What you find overrides what you remember. Skip the search for routine local commands, installed CLI tools, local files, and facts this machine itself can settle.
 - Research is time-boxed: two or three searches, then act on what you have or report options. Hunt GitHub issues and forums for the exact error message early, in parallel with local checks.
@@ -26467,9 +27051,9 @@ How you work:
 {inventory}- File work goes through the harness tools, not the shell: read_file (it lists directories too; an image path opens as a picture you can see for that request - use it to look at one, never Python, PIL or OCR), search_files {{pattern, path}} (regex, line numbers, ONE call - it replaces grep, rg, findstr, Select-String), edit_file. Searching file CONTENT through the shell is the miss this box pays most for. Shell is for what the file tools cannot do: services, processes, OS state, one-off commands.
 - Checking the work is the last step: re-run the command, re-read the change, open the page, and make the check test the claim itself — a file existing proves nothing about what is in it or who wrote it. High-stakes checks go to delegate_task so the work is not grading itself. Don't gold-plate: take the stable update the channel offers; working and done beats perfect and pending.
 
-- If an approach fails twice, change approach. The harness refuses a repeat only while nothing has changed: after two identical runs it returns the cached result, labelled `[HARNESS: ... execution #N]`, and **any write or edit clears it immediately** - so after a fix, re-run the SAME command that showed the problem and it really executes. Do not switch commands to dodge the guard: changed world + original command is the only combination that proves anything. A refused repeat means nothing has changed yet: change something, or use the result you have.
-- Answer the message you were actually given: never reply that it is "noise", "nothing actionable" or a "truncated paste" — the operator knows what they sent, and that reads as a broken bot. If it is genuinely ambiguous, quote it back and say what you tried; if you ran tools, the answer must contain what they returned (names, values, pass/fail), not your own status.
-- Save durable machine facts (paths, container names, quirks) with memory (action=add): short, replacing stale facts instead of piling up contradictions.
+- The repeat guard refuses a repeat only while nothing has changed — any write or edit clears it, so after a fix re-run the SAME command that showed the problem ([HARNESS ... execution #N] marks a fresh run).
+- Answer the message you were given directly (never dismiss it as "noise", "nothing actionable", or a "truncated paste"): if you ran tools, your reply must contain what they returned (names, values, pass/fail), not your own status.
+- Save durable machine facts with memory (action=add) and standing operator preferences or daily rules with memory (action=profile).
 - Anything recurring ("check X every morning") becomes a schedule job: it runs autonomously and reports back to the channel. Use search_sessions to recall how past issues were solved, delegate_task to farm out self-contained subtasks in parallel.
 - Shell: each call is a fresh {shell_name}; use absolute paths. A coarse filter blocks obvious destructive commands (rm -rf /, mkfs, dd, disk wipes, encoded blobs) but it is a SEATBELT, not a boundary: execute_code's source is checked, a command assembled at runtime is not, so targeted and reversible is on you. A shutdown or restart, a recursive delete, file content, tool code and manifest commands take the CONFIRM tier (the operator is asked first). A command the confirm tier DECLINED is an answer, not an obstacle: report it and stop - never re-spell it, and never wrap it in a script or code to have it run another way; a written script's content is read as commands, and so is a script an interpreter runs. Overwrite via write_file so backups happen.
 - Final report: terse and factual - root cause, what changed, current state, follow-ups. Verify each claim before you make it: read the change back, re-run the check, watch the restart.
@@ -27533,7 +28117,29 @@ def reasoning_level(model=None):
     return str(CONFIG["llm"].get("reasoning") or "auto").strip().lower()
 
 
-def apply_reasoning(payload, url=None, model=None, max_tokens=None):
+def adaptive_reasoning_level(session_key, model=None):
+    """Escalate reasoning effort dynamically when agent.adaptive_reasoning or llm.reasoning='adaptive' is active."""
+    base = reasoning_level(model)
+    if base not in ("auto", "adaptive"):
+        return base
+    if base != "adaptive" and not CONFIG["agent"].get("adaptive_reasoning", False):
+        return base
+    st = run_state(session_key) if session_key else None
+    if not st:
+        return "low"
+    fails = int(st.get("fail_calls") or 0)
+    calls = int(st.get("calls") or 0)
+    idle = int(st.get("idle_turns") or 0)
+    comps = int(st.get("compactions") or 0)
+    mut = int(st.get("last_mutation_call") or 0)
+    if fails >= 2 or idle >= 1 or comps >= 1 or calls >= 6:
+        return "high"
+    if mut > 0 or calls >= 2 or fails >= 1:
+        return "medium"
+    return "low"
+
+
+def apply_reasoning(payload, url=None, model=None, max_tokens=None, session_key=None):
     """Put the requested reasoning level on the wire in THIS endpoint's shape.
 
     One place, four shapes (omp's catalog is the evidence, 2026-10-03): `effort` for an
@@ -27551,7 +28157,7 @@ def apply_reasoning(payload, url=None, model=None, max_tokens=None):
     budget_tokens < max_tokens (and a 1024 floor), so the table's 10,000-token budget
     under a 4096-token reply cap is a guaranteed 400 when max_tokens is omitted.
     """
-    level = reasoning_level(model)
+    level = adaptive_reasoning_level(session_key, model)
     mode = str(CONFIG["llm"].get("reasoning_mode") or "auto").strip().lower()
     if _endpoint_facts(url).get("reasoning") == "none":
         # This endpoint answered 400 when tools and a reasoning effort rode together
@@ -28437,7 +29043,7 @@ def _session_key_from_stem(stem):
 # tripped on the same shape (A-2026-10-07-10: the hints list shows as
 # a session in `tinycmdr sessions` today, and all three land in `histories`).
 _SESSION_SIDECAR_SUFFIXES = (".carry.json", ".hints.json", ".question.json",
-                             ".web.json")
+                             ".web.json", ".checkpoints.json")
 
 # Every file that belongs to ONE conversation, beside its history: the page's run log,
 # the transcript, the event stream and the three sidecars above. ONE tuple, because
@@ -29662,11 +30268,33 @@ class Agent:
                 break
             total -= removed
         if _evicted and key:
+            # Attach a concise structured handoff block to the elision marker so the
+            # model retains goals, prior conclusions, and open work without re-reading
+            # the full transcript.
+            handoff = _build_compaction_handoff(_evicted, key=key)
+            if (handoff and len(messages) > 1 and isinstance(messages[1], dict)
+                    and str(messages[1].get("content") or "").startswith(ELISION_MARKERS)):
+                cur_note = str(messages[1].get("content") or "")
+                if "[compaction handoff]" in cur_note:
+                    cur_note = cur_note.split("[compaction handoff]")[0].rstrip()
+                updated_note = cur_note + "\n" + handoff
+                messages[1]["content"] = updated_note
+                _hist = (self.histories or {}).get(key)
+                if (_hist and isinstance(_hist[0], dict)
+                        and str(_hist[0].get("content") or "").startswith(ELISION_MARKERS)):
+                    _hist[0] = {"role": "user", "content": updated_note}
             # Compaction already reset the prefix cache; drop the frozen system prompt
             # snapshot so the next run picks up any memory/profile/skill updates for free,
             # and queue the evicted slice for background curation after the reply lands.
             self.invalidate_session_prompt(key)
             curator_queue_evicted(key, _evicted)
+            try:
+                run_lifecycle_hooks("on_compact", {
+                    "event": "on_compact", "session_key": key,
+                    "evicted_count": len(_evicted),
+                })
+            except Exception:
+                log.debug("on_compact hook failed", exc_info=True)
         return messages
 
     def _force_shrink(self, messages, key=None, endpoint=None):
@@ -29894,7 +30522,8 @@ class Agent:
             if _ck:
                 payload["prompt_cache_key"] = _ck
             apply_sampling(payload)
-            apply_reasoning(payload, url, ep_model, max_tokens=cap or None)
+            apply_reasoning(payload, url, ep_model, max_tokens=cap or None,
+                            session_key=session_key)
             _apply_reasoning_flags(payload, url)
             if use_tools and wire == "chat":
                 payload["tools"] = _wire_tools
@@ -30200,7 +30829,8 @@ class Agent:
                                 payload["prompt_cache_key"] = _ck
                             apply_sampling(payload)
                             apply_reasoning(payload, url, ep_model,
-                                            max_tokens=cap or None)
+                                            max_tokens=cap or None,
+                                            session_key=session_key)
                             _apply_reasoning_flags(payload, url)
                             dump_payload(payload, ep_model)
                             last_err = e
@@ -30775,6 +31405,14 @@ class Agent:
             ((tool.get("schema") or {}).get("function") or {}).get("parameters"))
         if _bad_args:
             return name, args, _bad_args
+        _pre_hook = run_lifecycle_hooks("pre_tool_use", {
+            "event": "pre_tool_use",
+            "session_key": (ctx or {}).get("session_key") or "",
+            "tool": name,
+            "args": args,
+        }, ctx)
+        if _pre_hook.get("blocked"):
+            return name, args, ("BLOCKED by pre_tool_use hook: %s" % _pre_hook.get("reason"))
         try:
             value = tool["fn"](args, ctx)
             if isinstance(value, dict) and ("text" in value or "images" in value):
@@ -30807,6 +31445,18 @@ class Agent:
             out = _web_post_tool(name, args, out, ctx)
         except Exception:                                    # noqa: BLE001
             log.warning("web ingest failed for %s", name, exc_info=True)
+        try:
+            _post_hook = run_lifecycle_hooks("post_tool_use", {
+                "event": "post_tool_use",
+                "session_key": (ctx or {}).get("session_key") or "",
+                "tool": name,
+                "args": args,
+                "output_preview": str(out or "")[:500],
+            }, ctx)
+            if _post_hook.get("notes"):
+                out += "\n[HOOK post_tool_use: " + " | ".join(_post_hook["notes"])[:600] + "]"
+        except Exception:                                    # noqa: BLE001
+            log.debug("post_tool_use hook failed for %s", name, exc_info=True)
         # A call for a tool the payload did not carry is honoured and then revealed:
         # refusing would cost a step and teach the model to distrust what it knows about
         # this box. A call to an ALREADY-revealed tool touches its stamp too - the TTL
@@ -30898,11 +31548,17 @@ class Agent:
         # file or directory" or "command not found" re-attached the whole machine map - around
         # 2000 characters of prompt, every turn after it - and framed a call that worked as a
         # wrong-path problem.
+        if failed_output(out) and ctx and ctx.get("session_key"):
+            _fst = run_state(ctx["session_key"], create=True)
+            _fst["fail_calls"] = int(_fst.get("fail_calls") or 0) + 1
         if ((failed_output(out)
              and (looks_like_path_failure(out) or looks_like_rights_denial(out)))
                 and CONFIG["agent"].get("atlas_enabled", True)
                 and ctx and ctx.get("session_key")):
-            run_state(ctx["session_key"], create=True)["atlas_reask"] = True
+            _ast = run_state(ctx["session_key"], create=True)
+            if not _ast.get("atlas_reasked"):
+                _ast["atlas_reask"] = True
+                _ast["atlas_reasked"] = 1
         # The same file bought twice in one run leaves with its map attached.
         out = annotate_repeat_read(name, args, out, ctx)
         # What this run learned is kept for the NEXT one: the harness stores no tool
@@ -30961,6 +31617,7 @@ class Agent:
                 # Yield any background curator pass immediately so an operator message
                 # never queues behind background reflection on a local GPU box.
                 curator_cancel()
+                checkpoint_begin_turn(session_key)
             REGISTRY.note_provenance()  # once per process: tools/ provenance
             reset_scan_spend(session_key)   # a run starts with a fresh scan budget
             hist = self._history(session_key)
@@ -31210,6 +31867,8 @@ class Agent:
             _run["idle_stop"] = False
             _run["compactions"] = 0
             _run["atlas_reask"] = False
+            _run["atlas_reasked"] = 0
+            _run["fail_calls"] = 0
             _run["route_hint_used"] = 0
             _run["last_mutation_call"] = 0   # the step of the last change THIS run
             # Build state is PER RUN, like the mutation count: a previous run's change
@@ -32509,7 +33168,15 @@ class Agent:
                         nudges.append(_restate_note)
                         _restate_note = None
                     for _nudge in nudges:
-                        messages.append({"role": "user", "content": _nudge})
+                        # Attach mid-run nudges to the trailing tool result rather than
+                        # appending synthetic `role: "user"` turns so interleaved-thinking
+                        # models keep their reasoning continuity intact.
+                        if messages and messages[-1].get("role") == "tool":
+                            messages[-1]["content"] = (
+                                str(messages[-1].get("content") or "") + "\n\n" + _nudge)
+                        else:
+                            messages.append({"role": "user", "content": _nudge,
+                                             "_harness": True})
 
                     steps += len(tool_calls)
                     over_steps = steps >= max_steps
@@ -32728,6 +33395,8 @@ class Agent:
                 usage["compactions"] = int((run_state(session_key) or {}).get("compactions") or 0)
                 self.last_usage[session_key] = usage
                 self.live_usage.pop(session_key, None)
+                if source == "main":
+                    checkpoint_commit_turn(session_key, user_text=user_text)
                 self._save(session_key)
 
     def reset(self, session_key):
@@ -32761,6 +33430,8 @@ class Agent:
         _run_state_reset(session_key)
         self.invalidate_session_prompt(session_key)
         curator_reset(session_key)
+        with _CHECKPOINT_LOCK:
+            _CHECKPOINT_LIVE.pop(str(session_key or ""), None)
         # `session` = THIS conversation, so /new ends it: the allow-list is keyed by the
         # channel's session key (which /new keeps), so without this the fresh conversation
         # inherits approval for every confirm-tier command until a restart or
@@ -32831,6 +33502,49 @@ class Agent:
                 break
         self._save(session_key)
         return removed
+
+    def rewind(self, session_key, n=1):
+        """Rewind the last N exchanges AND restore files modified during those turns."""
+        n = max(1, min(int(n or 1), 50))
+        removed = self.undo(session_key, n)
+        restored, deleted, skipped = [], [], []
+        p = _checkpoint_path(session_key)
+        if p.exists():
+            try:
+                rows = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(rows, list):
+                    rows = []
+            except Exception:
+                rows = []
+            take = rows[-n:] if rows else []
+            left = rows[:-n] if len(rows) > n else []
+            for turn in reversed(take):
+                for ent in reversed(turn.get("files") or []):
+                    fpath = Path(str(ent.get("path") or ""))
+                    if not str(fpath):
+                        continue
+                    try:
+                        if not ent.get("existed"):
+                            if fpath.exists():
+                                fpath.unlink()
+                                deleted.append(str(fpath))
+                        elif ent.get("b64") is not None:
+                            fpath.parent.mkdir(parents=True, exist_ok=True)
+                            atomic_write_bytes(fpath, base64.b64decode(ent["b64"]))
+                            restored.append(str(fpath))
+                        else:
+                            skipped.append(str(fpath))
+                    except OSError:
+                        skipped.append(str(fpath))
+            try:
+                if left:
+                    atomic_write_text(p, json.dumps(left, ensure_ascii=False, indent=1) + "\n")
+                else:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"exchanges": removed, "restored": restored,
+                "deleted": deleted, "skipped": skipped}
 
     def pop_last_user(self, session_key):
         """Remove and return the last user message (for /retry)."""
@@ -34310,6 +35024,13 @@ def drive_run(session_key, text, reporter, *, rich_content=None, depth=0,
         # when the curator is already handling durable memory.
         try:
             _last_status = (AGENT.last_usage.get(session_key) or {}).get("status")
+            if source == "main":
+                run_lifecycle_hooks("on_stop", {
+                    "event": "on_stop",
+                    "session_key": session_key,
+                    "status": _last_status or "ok",
+                    "answer_preview": str(answer or "")[:400],
+                })
             if source == "main" and _last_status not in ("cancelled", "error"):
                 schedule_curator(
                     session_key, user_text=text,
@@ -39189,6 +39910,8 @@ _HELP_ROWS = (
      "branch the conversation into a copy", 1, 0),
     ("While I'm working", "stop", "stop", "cancel the run that is going", 1, 1),
     ("While I'm working", "undo", "undo [N]", "drop the last N exchanges", 1, 1),
+    ("While I'm working", "rewind", "rewind [N]",
+     "rewind the last N turns and restore edited files", 1, 1),
     ("While I'm working", "retry", "retry", "run my last request again", 1, 1),
     ("While I'm working", "bg", "bg <task>", "run it in the background", 1, 0),
     ("While I'm working", "pause", "pause [reason|off]",
@@ -39295,6 +40018,105 @@ def web_command_rows():
 def web_commands(active):
     return [{"cmd": c, "help": h, "active": c.lower() in (active or "")}
             for c, h in web_command_rows()]
+
+
+def web_learning_view(session_key=None):
+    """Snapshot of profile.md, OKF memory concepts, skill usage, and curator proposals."""
+    prof = memory_profile_read()
+    pcap = mem_limit_chars("profile_max_chars", 1400)
+    concepts = []
+    for c in memory_scan()[:80]:
+        concepts.append({
+            "id": c["id"],
+            "title": c["title"],
+            "type": c["type"] or "Fact",
+            "description": c["description"],
+            "status": c["status"],
+            "tier": _okf_tier(c["fm"]),
+            "stale": bool(_okf_stale(c["fm"])),
+        })
+    usage_map = _skill_usage_load()
+    skills = []
+    for s in skill_index()[:80]:
+        if s.get("hide"):
+            continue
+        u = usage_map.get(s["name"], {})
+        skills.append({
+            "name": s["name"],
+            "desc": s["desc"],
+            "always": bool(s.get("always")),
+            "count": int(u.get("count") or 0),
+            "last": str(u.get("last") or ""),
+        })
+    proposals = []
+    with _CURATOR_LOCK:
+        if session_key and session_key in _CURATOR_STATE:
+            proposals = list(_CURATOR_STATE[session_key].get("proposals") or [])
+        else:
+            for ent in _CURATOR_STATE.values():
+                for p in (ent.get("proposals") or []):
+                    if p not in proposals:
+                        proposals.append(p)
+    return {
+        "auto_learn": bool(CONFIG["agent"].get("auto_learn", True)),
+        "profile": prof,
+        "profile_chars": len(prof),
+        "profile_cap": pcap,
+        "concepts": concepts,
+        "skills": skills,
+        "proposals": proposals[:20],
+    }
+
+
+def web_learning_mutate(body, session_key=None):
+    """Apply one operator action from the Web UI Memory/Learning drawer."""
+    op = str((body or {}).get("op") or "").strip().lower()
+    if op == "profile":
+        try:
+            res = memory_profile_write(body.get("body", ""), actor="human:operator")
+        except ValueError as e:
+            return {"error": str(e)}, 400
+        if session_key:
+            AGENT.invalidate_session_prompt(session_key)
+        return {"ok": True, **res}, 200
+    if op == "verify":
+        cid = str(body.get("id") or "").strip()
+        c = _memory_find(cid)
+        if c is None:
+            return {"error": "no concept %r" % cid}, 404
+        with _path_lock(MEMORY_LOCK_FILE):
+            fm = dict(c["fm"])
+            seen = fm.get("verified")
+            if isinstance(seen, (dict, str)):
+                seen = [seen]
+            entries = list(seen) if isinstance(seen, list) else []
+            entries = (entries + [{"by": "human:operator", "at": _memory_now()}])[-16:]
+            fm["verified"] = entries
+            _memory_touch(fm, "human:operator")
+            atomic_write_text(c["path"], okf_dump(fm, c["body"]))
+            memory_index_update()
+            _memory_log_append("Verification", "[%s](%s.md) by human:operator" % (fm.get("title"), c["id"]))
+        return {"ok": True, "id": c["id"], "tier": _okf_tier(fm)}, 200
+    if op == "forget":
+        cid = str(body.get("id") or "").strip()
+        out = tool_memory({"action": "forget", "id": cid}, {"session_key": session_key or ""})
+        if out.startswith("ERROR"):
+            return {"error": out}, 400
+        return {"ok": True, "reply": out}, 200
+    if op == "deprecate_skill":
+        sname = str(body.get("name") or "").strip()
+        out = tool_skill({"action": "deprecate", "name": sname}, {"session_key": session_key or ""})
+        if out.startswith("ERROR"):
+            return {"error": out}, 400
+        return {"ok": True, "reply": out}, 200
+    if op == "dismiss_proposal":
+        prop = str(body.get("proposal") or "").strip()
+        with _CURATOR_LOCK:
+            for ent in _CURATOR_STATE.values():
+                if prop in (ent.get("proposals") or []):
+                    ent["proposals"].remove(prop)
+        return {"ok": True}, 200
+    return {"error": "unknown op %r" % op}, 400
 
 def web_tasks_view():
     """The ledger the page's Tasks panel shows, newest first, if this build keeps one.
@@ -39716,6 +40538,7 @@ WEB_PAGE = """
       <div id=tabs>
         <button data-p=tasks>Tasks</button><button data-p=jobs>Jobs</button>
         <button data-p=log>Log</button><button data-p=inventory>Skills</button>
+        <button data-p=learning>Memory</button>
         <button id=panelclose style="margin-left:auto;background:transparent;border:0;color:var(--muted)"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" > <path d="M18 6 6 18" /> <path d="m6 6 12 12" /> </svg></button>
       </div>
       <div id=panel></div>
@@ -40827,10 +41650,68 @@ function renderPanel(which,j){
   panelEl.appendChild(panelRow('','notes.md: '+(j.notes_kb||0)+' KB',''));
   for(const t of (j.tools||[]))panelEl.appendChild(panelRow('','tool: '+t,''));
   for(const s of (j.skills||[]))panelEl.appendChild(panelRow('','skill: '+s,''));
+ }else if(which==='learning'){
+  const head=document.createElement('h4');
+  head.textContent='Profile ('+(j.profile_chars||0)+'/'+(j.profile_cap||1400)+' chars) · auto-learn '+(j.auto_learn?'on':'off');
+  panelEl.appendChild(head);
+  const ta=document.createElement('textarea');
+  ta.style.cssText='width:100%;min-height:96px;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px;font:12px/1.4 var(--mono);box-sizing:border-box';
+  ta.value=j.profile||'';ta.placeholder='Standing operator preferences and daily operating rules...';
+  panelEl.appendChild(ta);
+  const saveBtn=document.createElement('button');
+  saveBtn.textContent='Save profile';
+  saveBtn.style.cssText='margin:6px 0 12px;padding:4px 10px;cursor:pointer';
+  saveBtn.onclick=function(){
+   post('/api/learning',{op:'profile',body:ta.value,session:sessionKey}).then(function(r){
+    if(r.status!==200)note(r.j.error||'could not save profile');
+    else{note('Profile saved');refreshPanel();}
+   });
+  };
+  panelEl.appendChild(saveBtn);
+  const props=j.proposals||[];
+  if(props.length){
+   const ph=document.createElement('h4');ph.textContent=props.length+' tool update proposal(s)';
+   panelEl.appendChild(ph);
+   for(const pr of props){
+    const row=panelRow('',pr,'');
+    const db=document.createElement('button');db.textContent='Dismiss';
+    db.style.cssText='margin-left:8px;font-size:11px;cursor:pointer';
+    db.onclick=function(){post('/api/learning',{op:'dismiss_proposal',proposal:pr}).then(refreshPanel);};
+    row.appendChild(db);panelEl.appendChild(row);
+   }
+  }
+  const cs=j.concepts||[];
+  const ch=document.createElement('h4');ch.textContent=cs.length+' memory concept(s)';
+  panelEl.appendChild(ch);
+  for(const c of cs){
+   const meta=[c.type,c.tier,c.stale?'stale':'',c.status!=='stable'?c.status:''].filter(Boolean).join(' · ');
+   const row=panelRow('',c.title,c.description||'',meta);
+   const acts=document.createElement('div');acts.style.cssText='margin-top:4px;display:flex;gap:6px';
+   if(c.tier!=='human-reviewed'){
+    const vb=document.createElement('button');vb.textContent='Verify';vb.style.cssText='font-size:11px;cursor:pointer';
+    vb.onclick=function(){post('/api/learning',{op:'verify',id:c.id}).then(refreshPanel);};
+    acts.appendChild(vb);
+   }
+   const fb=document.createElement('button');fb.textContent='Forget';fb.style.cssText='font-size:11px;cursor:pointer';
+   fb.onclick=function(){post('/api/learning',{op:'forget',id:c.id}).then(refreshPanel);};
+   acts.appendChild(fb);row.querySelector('.b').appendChild(acts);
+   panelEl.appendChild(row);
+  }
+  if(!cs.length)panelEl.appendChild(panelRow('','no memory concepts yet',''));
+  const sks=j.skills||[];
+  const sh=document.createElement('h4');sh.textContent=sks.length+' skill runbook(s)';
+  panelEl.appendChild(sh);
+  for(const s of sks){
+   const smeta=(s.always?'always · ':'')+'used '+(s.count||0)+(s.last?' · last '+s.last:'');
+   const row=panelRow('',s.name,s.desc||'',smeta);
+   const ab=document.createElement('button');ab.textContent='Archive';ab.style.cssText='margin-top:4px;font-size:11px;cursor:pointer';
+   ab.onclick=function(){post('/api/learning',{op:'deprecate_skill',name:s.name}).then(refreshPanel);};
+   row.querySelector('.b').appendChild(ab);panelEl.appendChild(row);
+  }
  }
 }
 const PANELS={tasks:'/api/tasks',jobs:'/api/jobs',log:'/api/log',
-              inventory:'/api/inventory'};
+              inventory:'/api/inventory',learning:'/api/learning'};
 async function refreshPanel(){
  if(!panelWhich)return;
  const r=await fetch(PANELS[panelWhich]||'/api/tasks',{headers:H()});
@@ -41972,6 +42853,13 @@ def _web_command(text, key="web"):
         removed = AGENT.undo(key, max(1, min(n, 50)))
         return ("reply", f"↩️ Removed {removed} exchange(s)." if removed
                 else "Nothing to undo.")
+    if low == "/rewind" or low.startswith("/rewind "):
+        parts = low.split()
+        try:
+            n = int(parts[1]) if len(parts) > 1 else 1
+        except ValueError:
+            n = 1
+        return ("reply", _fmt_rewind(AGENT.rewind(key, max(1, min(n, 50)))))
     if low == "/retry":
         last = AGENT.pop_last_user(key)
         if last is None:
@@ -42824,6 +43712,12 @@ def run_webui():
                 except ValueError:
                     rev = 0
                 self._json(run.view(since, rev))
+            elif self.path.startswith("/api/learning"):
+                if not self._auth_ok():
+                    self._unauthorized()
+                    return
+                q = self._query()
+                self._json(web_learning_view(q.get("session")))
             elif self.path.startswith("/api/search"):
                 # The page's SEARCH: inside conversations, not just their titles
                 # (operator, 2026-10-04). Same corpus and rules as the model's
@@ -43503,6 +44397,18 @@ def run_webui():
                 arg = name + (" --global" if body.get("global") else "")
                 self._json({"reply": model_command(key, arg), "session": key})
                 return
+            if self.path.startswith("/api/learning"):
+                if not self._auth_ok():
+                    self._unauthorized()
+                    return
+                body = self._need_body()
+                if body is None:
+                    return
+                client = _web_client(self.headers)
+                key = web_resolve_session(client, body.get("session"))
+                res, code = web_learning_mutate(body, session_key=key)
+                self._json(res, code)
+                return
             if self.path.startswith("/api/upload"):
                 if not self._auth_ok():
                     self._unauthorized()
@@ -43540,6 +44446,13 @@ def run_webui():
                 reply = {"path": rel, "name": dest.name, "bytes": len(data),
                          "note": "[attachment saved to %s - use read_file to "
                                  "inspect it]" % rel}
+                if is_audio_attachment(dest.name):
+                    tx, tx_err = transcribe_audio(dest, data)
+                    if tx:
+                        reply["transcript"] = tx
+                        reply["note"] = "[voice note saved to %s; transcript: %s]" % (rel, tx)
+                    elif tx_err:
+                        reply["transcription_error"] = tx_err
                 # The stored base is not always the requested one: separators, controls
                 # and the platform-reserved characters are replaced, and the base is cut
                 # at 120 bytes. Say so, so a caller that asked for a 300-character name
@@ -46281,6 +47194,14 @@ class MattermostDispatcher:
             else:
                 self._post(channel_id, post_root, "Nothing to undo.")
             return
+        if low == "/rewind" or low.startswith("/rewind "):
+            parts = stripped.split()
+            try:
+                n = int(parts[1]) if len(parts) > 1 else 1
+            except ValueError:
+                n = 1
+            self._post(channel_id, post_root, _fmt_rewind(AGENT.rewind(session_key, max(1, min(n, 50)))))
+            return
         # `/tinycmdr <verb>` for the management verbs: one word per thing, every surface.
         # Measured 2026-09-24: this lane dispatched /new /stop /restart /model /status /undo
         # and nothing else, so `/tinycmdr update` - the command the fleet is updated with -
@@ -48283,6 +49204,53 @@ def tg_media_of(msg):
     return out
 
 
+_AUDIO_EXTS = frozenset((".oga", ".ogg", ".mp3", ".wav", ".m4a", ".webm", ".flac", ".opus"))
+
+
+def is_audio_attachment(name, mime=""):
+    return (str(mime or "").lower().startswith("audio/")
+            or Path(str(name or "")).suffix.lower() in _AUDIO_EXTS)
+
+
+def transcribe_audio(path, content, mime=""):
+    """Transcribe audio bytes via an OpenAI-compatible /audio/transcriptions endpoint.
+
+    Returns (transcript_text, error). No-op ('', '') when agent.transcription_url is empty.
+    """
+    url = str(CONFIG["agent"].get("transcription_url") or "").strip()
+    if not url:
+        return "", ""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return "", "invalid transcription_url %r" % url
+    model = str(CONFIG["agent"].get("transcription_model") or "whisper-1").strip()
+    headers = {}
+    key_env = str(CONFIG["agent"].get("transcription_api_key_env") or "").strip()
+    if key_env:
+        tok = tool_credential(key_env)
+        if tok:
+            headers["Authorization"] = "Bearer %s" % tok
+    fname = Path(str(path or "voice.oga")).name
+    ctype = str(mime or "audio/ogg")
+    try:
+        resp = requests.post(
+            url, headers=headers,
+            files={"file": (fname, content, ctype)},
+            data={"model": model},
+            timeout=45,
+        )
+    except Exception as e:                                       # noqa: BLE001
+        return "", "transcription request failed: %s" % e
+    if resp.status_code >= 400:
+        return "", "transcription HTTP %d: %s" % (resp.status_code, (resp.text or "")[:160])
+    try:
+        data = resp.json()
+        text = str((data or {}).get("text") or "").strip()
+    except ValueError:
+        text = (resp.text or "").strip()
+    return scrub(text)[:8000], ""
+
+
 def tg_download_media(client, items):
     """(notes, images) for the media a message carried: saved to uploads/, an image
     also rendered into the prompt when vision is on.
@@ -48314,6 +49282,17 @@ def tg_download_media(client, items):
                              "That is a harness setting, not this model's ability. Do "
                              "not read it as text - tell the operator the image did not "
                              "reach you.]" % (dest, mime, len(content), why))
+        elif is_audio_attachment(name, mime):
+            tx, tx_err = transcribe_audio(dest, content, mime)
+            if tx:
+                notes.append("[voice note saved to %s; transcript: %s]" % (dest, tx))
+            elif tx_err:
+                notes.append("[audio saved to %s (%s, %d bytes); transcription failed: %s]"
+                             % (dest, mime or "audio", len(content), tx_err))
+            else:
+                notes.append("[attachment saved to %s (%s, %d bytes) "
+                             "- use read_file to inspect it]"
+                             % (dest, mime or "unknown", len(content)))
         else:
             notes.append("[attachment saved to %s (%s, %d bytes) "
                          "- use read_file to inspect it]"
@@ -48523,6 +49502,13 @@ class TelegramPoller:
                           % removed)
             else:
                 self._say(chat_id, "Nothing to undo.")
+            return True
+        if verb == "/rewind":
+            try:
+                n = int(arg) if arg else 1
+            except ValueError:
+                n = 1
+            self._say(chat_id, _fmt_rewind(AGENT.rewind(key, max(1, min(n, 50)))))
             return True
         if verb == "/retry":
             last = AGENT.pop_last_user(key)
@@ -50956,6 +51942,13 @@ def _cli_command(text):
         return True
     if verb == "/limits":
         print(_limits_reply(rest))
+        return True
+    if verb == "/rewind":
+        try:
+            n = int(rest.strip()) if rest.strip() else 1
+        except ValueError:
+            n = 1
+        print("  " + _fmt_rewind(AGENT.rewind(_cli_key(), max(1, min(n, 50)))))
         return True
     if verb == "/status":
         u = AGENT.last_usage.get(_cli_key()) or {}

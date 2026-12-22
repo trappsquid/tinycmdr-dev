@@ -320,6 +320,52 @@ def main():
         finally:
             fb.AGENT.run = orig_run
             fb.AGENT._envelope_cache = _saved_env_cache
+
+        # ---- v1.2.13: git-worktree isolated sub-agent ----------------------------
+        import os as _os
+        import subprocess as _sp
+        _git_bin = shutil.which("git")
+        if _git_bin:
+            _repo = workdir / "wt-repo"
+            _repo.mkdir()
+            _g_env = {**_os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com",
+                      "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"}
+            _sp.run([_git_bin, "init", "-q"], cwd=str(_repo), env=_g_env, check=True)
+            (_repo / "app.txt").write_text("base\n", encoding="utf-8")
+            _sp.run([_git_bin, "add", "app.txt"], cwd=str(_repo), env=_g_env, check=True)
+            _sp.run([_git_bin, "commit", "-q", "-m", "init"], cwd=str(_repo), env=_g_env, check=True)
+
+            _seen_wt = []
+            _saved_run_wt = fb.AGENT.run
+
+            def _wt_child_run(k, prompt, *a, **kw):
+                for line in str(prompt).splitlines():
+                    if "isolated git worktree" in line:
+                        _seen_wt.append(line)
+                # Extract the worktree path from the prompt and modify app.txt there
+                import re as _re
+                m = _re.search(r"isolated git worktree at (.+?) - ", str(prompt))
+                if m:
+                    p = Path(m.group(1).strip())
+                    (p / "app.txt").write_text("base\nchild-change\n", encoding="utf-8")
+                return "child finished in worktree"
+
+            _saved_cwd = _os.getcwd()
+            fb.AGENT.run = _wt_child_run
+            try:
+                _os.chdir(str(_repo))
+                wt_out = fb._run_delegate_one("edit app.txt", "", "", 30,
+                                              {"session_key": "p-wt"}, "full", worktree=True)
+            finally:
+                _os.chdir(_saved_cwd)
+                fb.AGENT.run = _saved_run_wt
+
+            check("child finished in worktree" in wt_out and "+child-change" in wt_out,
+                  "worktree=True isolates child edits and returns their git diff",
+                  wt_out[:240])
+            check((_repo / "app.txt").read_text(encoding="utf-8") == "base\n",
+                  "...leaving the parent working tree untouched",
+                  (_repo / "app.txt").read_text(encoding="utf-8"))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

@@ -1253,6 +1253,127 @@ for line in sys.stdin:
               len(parked) == 8 and 900000 not in parked, sorted(parked))
 
 
+    def test_streamable_http_mcp_json_and_sse():
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading as _th
+
+        seen_sessions = []
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+                method = body.get("method")
+                rid = body.get("id")
+                seen_sessions.append(self.headers.get("Mcp-Session-Id"))
+                if method == "initialize":
+                    resp = {"jsonrpc": "2.0", "id": rid,
+                            "result": {"protocolVersion": "2025-03-26", "capabilities": {}}}
+                    raw = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Mcp-Session-Id", "mcp-sess-42")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif method == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                elif method == "tools/list":
+                    if self.headers.get("Mcp-Session-Id") != "mcp-sess-42":
+                        raw = json.dumps({"jsonrpc": "2.0", "id": rid,
+                                          "error": {"code": -32000, "message": "not initialized"}}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+                    # Answer as text/event-stream SSE to test SSE parsing too
+                    payload = {"jsonrpc": "2.0", "id": rid, "result": {"tools": [
+                        {"name": "ping", "description": "pong", "inputSchema": {"type": "object"}}
+                    ]}}
+                    raw = ("event: message\ndata: " + json.dumps(payload) + "\n\n").encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif method == "tools/call":
+                    txt = (body.get("params") or {}).get("arguments", {}).get("msg", "")
+                    resp = {"jsonrpc": "2.0", "id": rid, "result": {
+                        "content": [{"type": "text", "text": "http-pong:" + txt}]
+                    }}
+                    raw = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        t = _th.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        ON.CONFIG["agent"]["mcp_servers"]["remote_http"] = {
+            "url": f"http://127.0.0.1:{port}/mcp"
+        }
+        try:
+            listed = ON.tool_mcp({"action": "list"}, {})
+            check("HTTP MCP server appears in list as (http)",
+                  "remote_http ->" in listed and "(http)" in listed, listed)
+            tools_out = ON.tool_mcp({"action": "tools", "server": "remote_http"}, {})
+            check("Streamable HTTP MCP negotiates and parses SSE tools/list",
+                  "ping" in tools_out and "exposes 1 tool" in tools_out, tools_out)
+            call_out = ON.tool_mcp({"action": "call", "server": "remote_http",
+                                    "tool": "ping", "arguments": {"msg": "ok"}}, {})
+            check("Streamable HTTP MCP tools/call returns tool output",
+                  "http-pong:ok" in call_out, call_out)
+            check("...and forwards Mcp-Session-Id after initialize",
+                  "mcp-sess-42" in seen_sessions, seen_sessions)
+        finally:
+            ON.CONFIG["agent"]["mcp_servers"].pop("remote_http", None)
+            ON._MCP_PROCS.pop("remote_http", None)
+            srv.shutdown()
+            srv.server_close()
+
+
+    def test_adaptive_reasoning_escalation():
+        saved_ar = ON.CONFIG["agent"].get("adaptive_reasoning", False)
+        saved_r = ON.CONFIG["llm"].get("reasoning", "auto")
+        k = "adapt-sess"
+        try:
+            ON.CONFIG["llm"]["reasoning"] = "auto"
+            ON.CONFIG["agent"]["adaptive_reasoning"] = False
+            check("adaptive_reasoning=False keeps auto level untouched",
+                  ON.adaptive_reasoning_level(k) == "auto")
+
+            ON.CONFIG["agent"]["adaptive_reasoning"] = True
+            st = ON.run_state(k, create=True)
+            st.update({"calls": 0, "fail_calls": 0, "idle_turns": 0, "compactions": 0, "last_mutation_call": 0})
+            check("fresh turn starts at low reasoning",
+                  ON.adaptive_reasoning_level(k) == "low")
+            st["last_mutation_call"] = 1
+            check("mutating turn escalates to medium reasoning",
+                  ON.adaptive_reasoning_level(k) == "medium")
+            st["fail_calls"] = 2
+            check("repeated tool failures escalate to high reasoning",
+                  ON.adaptive_reasoning_level(k) == "high")
+
+            ON.CONFIG["llm"]["reasoning"] = "minimal"
+            check("explicit llm.reasoning pin overrides adaptive escalation",
+                  ON.adaptive_reasoning_level(k) == "minimal")
+        finally:
+            ON.CONFIG["agent"]["adaptive_reasoning"] = saved_ar
+            ON.CONFIG["llm"]["reasoning"] = saved_r
+            st_c = ON.run_state(k)
+            if st_c is not None:
+                st_c.clear()
+
+
     def main():
         try:
             tests = [v for k, v in sorted(_ns.items()) if k.startswith("test_")]
