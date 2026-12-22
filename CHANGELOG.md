@@ -5,6 +5,13 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.12] - 2026-12-21
+
+### Added
+- **Background learning curator and pre-compaction flush:** I added an asynchronous, preemptible background curator (`agent.auto_learn`, `auto_learn_turns`, `auto_learn_tool_steps`, `curator_model`, `curator_max_seconds`, `curator_announce`) that triggers on operator preference or correction signals, periodic turn cadence, tool-heavy runs, and evicted compaction slices while running under a restricted `memory` and `skill` tool allowlist, yielding immediately to new operator messages, and surfacing custom-tool improvement proposals through the normal approval path (tests/test_memory_surface.py, tests/test_config_example.py).
+- **Bounded operator profile store and session freeze-snapshots:** I added `memory/profile.md` (`memory action=profile`, capped at `agent.profile_max_chars` = 1,400 chars and refused rather than truncated) so standing user preferences and daily operating rules ride future prompts automatically, and froze each session's static prompt snapshot across turns while surfacing mid-session saves via `volatile_context()` so background writes never bust the endpoint KV prefix cache (tests/test_memory_surface.py, tests/test_envelope.py, tests/test_safety_surface.py).
+- **Writable skills with usage tracking and rollback-backed tool updates:** I added `create`, `update`, and `deprecate` actions plus lightweight `.usage.json` tracking to `tool_skill` (gating `always: true` skills through `endpoint_gate` and blocking them from background curation) and added `create_tool action=update` with automatic rollback to the previous working version if reload or validation fails (tests/test_tool_load_surface.py, tests/test_safety_surface.py).
+
 ## [1.2.11] - 2026-12-18
 
 ### Fixed
