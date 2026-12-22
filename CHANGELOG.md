@@ -5,6 +5,16 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.13] - 2026-12-21
+
+### Added
+- **Declarative lifecycle hooks, structured compaction handoffs, and FTS5 transcript search:** I added zero-prompt-cost `agent.hooks` (`pre_tool_use`, `post_tool_use`, `on_stop`, `on_compact`) with regex tool matching and scrubbed JSON stdin, attached deterministic `[compaction handoff]` summaries (`agent.compaction_summary`) to elision markers when `_compact()` evicts old turns, and added incremental stdlib SQLite FTS5 BM25 indexing (`agent.fts_session_search`) covering both live `sessions/*.json` histories and compacted `*.transcript.jsonl` files with transparent linear fallback (tests/test_harness_surface.py, tests/test_memory_surface.py, tests/test_context_surface.py, tests/test_config_example.py).
+- **Per-turn file checkpoints with `/rewind` and git-worktree isolated sub-agents:** I added per-turn pre-mutation file snapshots (`agent.checkpoints_enabled`, `checkpoints_keep`) and a `/rewind [N]` verb across Web UI, Mattermost, Telegram, and CLI surfaces that rolls back both exchanges and modified or newly created files, and added `worktree: true` on `delegate_task` to isolate sub-agent edits in a temporary detached git worktree and return their `git status` and diff before cleanup (tests/test_memory_surface.py, tests/test_delegation.py, tests/test_measured_doc.py, tests/test_safety_surface.py).
+- **Streamable HTTP MCP transport, adaptive reasoning, voice transcription, and Web UI Memory drawer:** I extended `mcp` to support remote Streamable HTTP servers (`url`, `headers`, `token_env`, JSON and `text/event-stream` SSE replies, and `Mcp-Session-Id` propagation), added dynamic reasoning escalation (`agent.adaptive_reasoning` or `llm.reasoning: "adaptive"`), added optional OpenAI-compatible audio transcription (`agent.transcription_url`, `transcription_model`, `transcription_api_key_env`) for Telegram voice notes and Web UI uploads, and added the Web UI `Memory` drawer (`GET/POST /api/learning`) for editing `memory/profile.md`, human-verifying or forgetting concepts, deprecating skills, and dismissing tool proposals (tests/test_protocol_surface.py, tests/test_webui.py, tests/test_telegram.py, tests/test_config_example.py).
+
+### Changed
+- **Legacy prompt de-hindering and interleaved-thinking nudge continuity:** I trimmed redundant weak-model narration and ceremony from `build_system_prompt()` (cutting the clean default prompt budget from 4,599 to 4,353 est tokens), attached mid-loop harness nudges to the trailing `role: "tool"` result instead of injecting synthetic `role: "user"` turns so thinking models keep reasoning continuity intact, capped `atlas_reask` to once per run, and relaxed default `loop_dedupe_after` (3), `restate_nudge_after` (5), and `restate_stop_after` (10) thresholds (tests/test_stall.py, tests/test_envelope.py, tests/test_contracts.py).
+
 ## [1.2.12] - 2026-12-21
 
 ### Added
