@@ -17165,6 +17165,7 @@ def _memory_log_append(kind, text):
         lines = lines[:cut] + [entry] + lines[cut:]
     else:
         lines = ["## " + day, entry, ""] + lines
+    MEMORY_LOG.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(MEMORY_LOG, head + "\n" + "\n".join(lines).strip("\n") + "\n")
 
 

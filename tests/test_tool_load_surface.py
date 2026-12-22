@@ -1451,8 +1451,12 @@ capability is told so instead of being guessed at.
         "---\nname: poster-notes\ndescription: posters\n---\n"
         "# Posters\n\nThe printer takes A2.\n", encoding="utf-8", newline="\n")
     _keep_search = fb.SKILLS_DIR
+    _keep_mem_dir = fb.MEMORY_DIR
+    _keep_mem_log = fb.MEMORY_LOG
     try:
         fb.SKILLS_DIR = _tmp_search
+        fb.MEMORY_DIR = _tmp_search / "memory"
+        fb.MEMORY_LOG = _tmp_search / "memory" / "log.md"
         out = fb.tool_skill({"action": "search", "topic": "sandwich"}, {})
         check("a bare topic search never answers with an empty name",
               "No skill named ''" not in out and "''" not in out, out[:160])
@@ -1515,6 +1519,8 @@ capability is told so instead of being guessed at.
               r_dep)
     finally:
         fb.SKILLS_DIR = _keep_search
+        fb.MEMORY_DIR = _keep_mem_dir
+        fb.MEMORY_LOG = _keep_mem_log
         shutil.rmtree(_tmp_search, ignore_errors=True)
 
     out = fb.tool_shell({"command": 'python -c "print(123)"'}, {"session_key": "s-script-c"})
