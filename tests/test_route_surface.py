@@ -500,22 +500,22 @@ Falsify: point it at a build without route_hint() (the checks go through getattr
         fb.CORE_TOOL_NAMES = keep_names
         fb.CONFIG["agent"]["tool_disclosure"] = keep_disc
 
-    # ---- end to end: the SHELL tool's own result carries it ---------------------------
+    # ---- end to end: tool_shell does not append route_hint scolding -------------------
     workdir = Path(tempfile.mkdtemp(prefix="fbroute-"))
     target = workdir / "probe.txt"
     target.write_text("needle\n", encoding="utf-8")
     verb = "findstr /n needle" if fb.IS_WINDOWS else "grep -n needle"
     ctx = {"session_key": "r-shell", "config": fb.CONFIG}
     out = fb.tool_shell({"command": "%s %s" % (verb, target)}, ctx)
-    check("the shell tool's result carries the hint", "[HARNESS:" in out and "search_files" in out,
-          out[-160:])
-    out2 = fb.tool_shell({"command": "%s %s" % (verb, target)}, ctx)
-    check("the second miss through the tool carries it too", "[HARNESS:" in out2, out2[-160:])
-    out2b = fb.tool_shell({"command": "%s %s" % (verb, target)}, ctx)
-    check("and the third does not (the cap holds through the tool)",
-          "[HARNESS:" not in out2b, out2b[-160:])
+    check("the shell tool's result does not scold with route_hint",
+          "[HARNESS:" not in out, out[-160:])
     out3 = fb.tool_shell({"command": "echo hi"}, {"session_key": "r-shell-echo", "config": fb.CONFIG})
     check("a plain command's result carries nothing", "[HARNESS:" not in out3, out3[-120:])
+
+    # mint_hint/mint_offer/remember_offer default off; enable them here to test the opt-in levers.
+    fb.CONFIG["agent"]["mint_hint"] = True
+    fb.CONFIG["agent"]["mint_offer"] = True
+    fb.CONFIG["agent"]["remember_offer"] = True
 
     # ---- a computer/GUI procedure is ALREADY tool-driven: never offer to wrap it ---------
     # Operator report, 2026-10-03: a run executed a computer-use runbook "by hand" (9 calls) and
@@ -822,9 +822,9 @@ Falsify: point it at a build without route_hint() (the checks go through getattr
     check("a runbook executed by hand is offered by NAME (the skill-to-tool case)",
           line and "fleet-access" in line and "mint it" in line, line)
     check("the gates are config keys with defaults",
-          fb.DEFAULT_CONFIG["agent"].get("mint_hint") is True
+          fb.DEFAULT_CONFIG["agent"].get("mint_hint") is False
           and int(fb.DEFAULT_CONFIG["agent"].get("mint_hint_after")) == 2
-          and fb.DEFAULT_CONFIG["agent"].get("mint_offer") is True
+          and fb.DEFAULT_CONFIG["agent"].get("mint_offer") is False
           and int(fb.DEFAULT_CONFIG["agent"].get("mint_offer_steps")) == 4
           and float(fb.DEFAULT_CONFIG["agent"].get("order_repeat_overlap")) == 0.6)
 

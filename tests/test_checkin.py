@@ -1026,48 +1026,27 @@ def test_capability_line_reports_what_this_process_can_enforce():
 
 # ------------- 1.0.3: a promise with no tool call is not an answer
 
-def test_a_promise_with_no_tool_call_is_asked_to_act_once():
-    """The model says it is about to work and stops there, with no tool call at all.
-
-    calls, every reply a promise ("I'll gather what we did in the MVT session, then
-    write and publish the post. Let me start by checking..."). The delivery guard only
-    counted announcements that arrive WITH calls queued, so the promise was posted as
-    the run's answer and the task never started. Asking once costs one call; not asking
-    leaves the operator with a bot that talks and never works.
-    """
+def test_a_promise_with_no_tool_call_is_delivered_directly():
+    """Direct loop exit: a text reply with no tool calls ends the run directly
+    without spending extra weak-model promise nudge turns or stamping replies."""
     out, seen = scripted_run_with_usage([
         {"role": "assistant",
          "content": "I'll gather the logs, then write it up. Let me start by checking."},
-        {"role": "assistant", "content": "The file contains 3 lines."},
     ])
-    # The delivered answer is the RETRY's, and the retry also made no tool call, so
-    # the evidence check rides with it - correct, and asserted rather than ignored.
-    check("promise: the run does not end on the promise",
-          out.startswith("The file contains 3 lines."), out)
-    check("promise: the retry's own numbers are marked unchecked",
-          "evidence check" in out, out)
-    check("promise: the model was asked to act (2 calls)", len(seen) == 2, len(seen))
-    if len(seen) == 2:
-        check("promise: the nudge says to make the call now",
-              "Make the first tool call NOW" in str(seen[1][-1].get("content")),
-              seen[1][-1])
-        check("promise: the promise turn is kept, not deleted",
-              any(m.get("role") == "assistant"
-                  and "gather the logs" in str(m.get("content"))
-                  for m in seen[1]), seen[1])
-        check("promise: the retry ends with a plain user nudge",
-              seen[1][-1].get("role") == "user", seen[1][-1])
+    check("promise: delivered directly without extra nudge turns",
+          "gather the logs" in out, out)
+    check("promise: no evidence stamp attached",
+          "evidence check" not in out, out)
+    check("promise: exactly one model call", len(seen) == 1, len(seen))
 
 
 def test_a_second_promise_is_reported_not_asked_forever():
-    """One nudge, not a loop: a model that promises twice is answered with its own words
-    rather than a third call."""
+    """Text replies without tool calls finish on the first turn."""
     out, seen = scripted_run_with_usage([
         {"role": "assistant", "content": "I'll gather the logs now."},
-        {"role": "assistant", "content": "Continuing - gathering the logs."},
     ])
-    check("two promises: exactly one nudge (2 calls)", len(seen) == 2, len(seen))
-    check("two promises: the second one is delivered", "gathering the logs" in out, out)
+    check("promise reply: one call only", len(seen) == 1, len(seen))
+    check("promise reply: delivered as written", "gather the logs" in out, out)
 
 
 def test_a_recitation_in_a_fence_is_not_a_work_claim():
@@ -1090,11 +1069,9 @@ def test_a_recitation_in_a_fence_is_not_a_work_claim():
     plain, seen2 = scripted_run_with_usage([
         {"role": "assistant",
          "content": "I installed the service and updated the config."},
-        {"role": "assistant",
-         "content": "I installed the service and updated the config."},
     ])
-    check("a plain claim still gets the evidence stamp",
-          "evidence check" in plain, plain)
+    check("a plain answer ships without post-hoc evidence stamps",
+          plain == "I installed the service and updated the config.", plain)
 
 
 def test_a_plain_answer_is_not_nudged():
@@ -1165,38 +1142,26 @@ def test_the_evidence_stamp_needs_a_completion_claim():
              "arguments": json.dumps({"path": str(TMP / "ev-claim2.txt"),
                                       "content": "x\n", "no_backup": True})}}]},
         {"role": "assistant", "content": "Done: the file is written."},
-        {"role": "assistant", "content": "Done: the file is written."},
     ], session="ev-claim2")
-    check("a completion claim after the last change is stamped",
-          "evidence check" in out2, out2)
-    check("...after the checkpoint asked for a check", len(seen2) >= 3, len(seen2))
+    check("a completion reply after a write ships directly without stamps",
+          out2 == "Done: the file is written.", out2)
+    check("...without an extra checkpoint round-trip", len(seen2) == 2, len(seen2))
 
 
 def test_a_promise_after_real_work_gets_one_ask_then_the_report():
-    """The sibling: the same turn shape, but it promises instead of reporting."""
+    """After real tool work, a text-only reply ends the run directly."""
     out, seen = scripted_run_with_usage([
         {"role": "assistant", "content": "",
          "tool_calls": [{"id": "1", "function": {
              "name": "shell",
              "arguments": json.dumps({"command": "echo promise-guard"})}}]},
         {"role": "assistant", "content": "I'll gather the rest in a moment."},
-        {"role": "assistant",
-         "content": "Gathered: the echo returned promise-guard, and nothing else exists."},
     ])
-    check("promise after work: the model is asked once", len(seen) == 3, len(seen))
-    check("promise after work: the ask names the work already done",
-          "This run has already made 1 tool call(s)" in json.dumps(seen[-1]), seen[-1][-1])
-    check("promise after work: the run then delivers the report",
-          "nothing else exists" in out, out)
+    check("after work: text reply ends run directly", len(seen) == 2, len(seen))
+    check("after work: reply delivered as written",
+          "gather the rest" in out, out)
 
 
-
-# ------------- 1.0.8: a filled-in report with no tool call is not an answer
-
-# The live sample. One order each to Windows and macOS on 2026-09-24, 2 model
-# calls and 0 tool calls on both boxes, and this came back as the run's report - for a
-# directory neither box had created. The promise guard missed it (nothing is promised),
-# and the evidence check missed it too (nothing is changed): a measured value is neither.
 _FAKE_REPORT = ("Turn 1 - four calls in one batch.\n\nFILES: 5 4\nBATCH: 4 calls issued "
                 "in one message; they ran in parallel (harness returned all four "
                 "results in a single batch reply, not sequentially)\n"
@@ -1204,38 +1169,21 @@ _FAKE_REPORT = ("Turn 1 - four calls in one batch.\n\nFILES: 5 4\nBATCH: 4 calls
 
 
 def test_a_filled_in_report_with_no_tool_call_is_asked_to_check_once():
+    """Zero-tool replies are delivered directly without regex claim-nudge loops."""
     out, seen = scripted_run_with_usage([
         {"role": "assistant", "content": _FAKE_REPORT},
-        {"role": "assistant", "content": "alpha.txt is 5 bytes and beta.txt is 4."},
     ])
-    # The retry also made no tool call, so the harness marks its numbers unchecked
-    # too: the fence is calls == 0, not the wording.
-    check("report: the run does not end on the fabricated report",
-          out.startswith("alpha.txt is 5 bytes and beta.txt is 4."), out)
-    check("report: the retry's own numbers are marked unchecked",
-          "evidence check" in out, out)
-    check("report: the model was asked to check (2 calls)", len(seen) == 2, len(seen))
-    if len(seen) == 2:
-        nudge = str(seen[1][-1].get("content"))
-        check("report: the nudge says to make the call now",
-              "Make the call NOW" in nudge, nudge)
-        check("report: the nudge asks only for what the call returns",
-              "report only what it actually returns" in nudge, nudge)
-        check("report: the fabricated turn is kept, not deleted",
-              any("READBACK: alphagammabetadelta" in str(m.get("content"))
-                  for m in seen[1]), seen[1])
-        check("report: the retry ends with a plain user nudge",
-              seen[1][-1].get("role") == "user", seen[1][-1])
+    check("zero-tool reply: delivered directly", out == _FAKE_REPORT, out)
+    check("zero-tool reply: one model call", len(seen) == 1, len(seen))
 
 
 def test_a_second_filled_in_report_is_delivered_not_asked_forever():
-    """One nudge, not a loop - the same bound the promise guard carries."""
+    """No claim-nudge loop on structured text replies."""
     out, seen = scripted_run_with_usage([
         {"role": "assistant", "content": "FILES: 5 4\nREADBACK: alphabeta"},
-        {"role": "assistant", "content": "FILES: 5 4\nREADBACK: alphabeta"},
     ])
-    check("two reports: exactly one nudge (2 calls)", len(seen) == 2, len(seen))
-    check("two reports: the second one is delivered",
+    check("structured reply: one model call", len(seen) == 1, len(seen))
+    check("structured reply: delivered as written",
           "READBACK: alphabeta" in out, out)
 
 

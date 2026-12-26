@@ -583,8 +583,8 @@ most if it broke:
             check("read_file's description tells the model it shows pictures",
                   "picture" in _desc.lower() and "image" in _desc.lower(), _desc)
             _prompt = fb.build_system_prompt()
-            check("...and the system prompt routes an image through it, not OCR",
-                  "picture" in _prompt.lower() and "ocr" in _prompt.lower(), "")
+            check("...and the system prompt notes read_file handles images",
+                  "read_file" in _prompt and "images" in _prompt.lower(), "")
 
             # ---- limits ---------------------------------------------------------
             fb._TOOL_IMAGES.clear()

@@ -102,9 +102,8 @@ produces on a real box.
             check(fb._annotate_evidence(_note, [], 0) == _note,
                   "a NOTE callout is not stamped as an unverified claim",
                   fb._annotate_evidence(_note, [], 0)[-120:])
-            check("# In this prompt: NEVER = do not" in fb.build_system_prompt()
-                  or "NEVER = do not" in fb.build_system_prompt(),
-                  "the prompt defines its own vocabulary")
+            check("autonomous assistant" in fb.build_system_prompt(),
+                  "the prompt stays concise and direct")
 
             # ---------------------------------------------------------- tool paths are install paths
             # A-2026-10-08-105: the shell runs in BASE_DIR, so a RELATIVE tool path has to
@@ -220,6 +219,7 @@ produces on a real box.
             notes.write_text("## flaky DNS\nmatch: no such host, name resolution\n"
                              "scope: any\nnote: the LAN resolver blipped; retry once.\n"
                              "repeat: once\n", encoding="utf-8")
+            fb.CONFIG["agent"]["field_notes_enabled"] = True
             fb.CONFIG["agent"]["field_notes_file"] = str(notes)
             fb._FIELD_NOTES_CACHE["mtime"] = None
             hits = fb._field_notes_stats_path()
@@ -1219,8 +1219,8 @@ an unverifiable type must stay silent rather than inventing a verdict.
             note = fb.verify_note(badj)
             check(note.startswith("\n[HARNESS verify FAILED:"), "a failure is announced")
             check("fix it before reporting" in note, "the failure says what to do next")
-            check(fb.verify_note(okj).startswith("\n[HARNESS verify: valid JSON"),
-                  "a pass is announced briefly")
+            check(fb.verify_note(okj) == "",
+                  "a pass stays silent (zero noise on valid writes)")
 
             # ---- never raises --------------------------------------------------
             missing = workdir / "nope.json"
@@ -1234,8 +1234,8 @@ an unverifiable type must stay silent rather than inventing a verdict.
             # ---- the hook is wired into the tools ------------------------------
             out = fb.tool_write_file({"path": str(workdir / "w.py"),
                                       "content": "x = 1\n"}, {})
-            check("[HARNESS verify: python syntax OK]" in out,
-                  "write_file appends the verdict")
+            check("[HARNESS verify" not in out,
+                  "write_file stays silent when verification passes")
             out = fb.tool_write_file({"path": str(workdir / "w2.json"),
                                       "content": '{"a": 1'}, {})
             check("[HARNESS verify FAILED:" in out,
@@ -1323,8 +1323,8 @@ an unverifiable type must stay silent rather than inventing a verdict.
                   "a broken file written via shell is reported broken")
             shell_ok = workdir / "shell_ok.json"
             out = fb.tool_shell({"command": write_cmd(shell_ok, '{"a": 1}')}, {})
-            check("[HARNESS verify: valid JSON]" in out,
-                  "a good file written via shell gets its verdict too")
+            check("[HARNESS verify" not in out,
+                  "a good file written via shell stays silent")
 
             # A-2026-10-08-105: the shell runs in BASE_DIR, so a RELATIVE redirect target is
             # the install's file - Path.cwd() here verified the wrong file or none at all.

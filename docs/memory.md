@@ -133,12 +133,12 @@ no tool writes it. Retiring it is the operator's call.
 
 The feature was built to a budget, and the budget is pinned:
 
-- clean unpack with `tool_disclosure: true` (default): **~4.4K est tokens** (2,217 prompt +
-  2,136 over 13 core schemas; ~5.7K with all 21 core schemas when `tool_disclosure: false`);
+- clean unpack with `tool_disclosure: true` (default): **~2.6K est tokens** (476 prompt +
+  2,136 over 13 core schemas; ~4.0K with all 21 core schemas when `tool_disclosure: false`);
 - staged fixture paths must stay inside the ratchets in `tests/test_envelope.py` (**5,500 est**
   default/small-window disclosing, **6,600 est** full-registry, `memory` schema fields included);
-- no standing-instruction line anywhere names the format - the atlas carries two lines
-  (`notes.md` legacy, `memory/`) and nothing else rides the static prompt.
+- no standing-instruction line anywhere names the internal storage format - `memory/` is
+  surfaced through its bounded index and `memory/profile.md`.
 
 ## What pins it
 

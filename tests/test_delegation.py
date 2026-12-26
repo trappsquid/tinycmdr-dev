@@ -63,7 +63,7 @@ def main():
               "it says there is no operator", sub_prompt[:200])
         check("You are a SUB-AGENT" in sub_prompt,
               "the child identity replaced the main-agent identity", sub_prompt[:260])
-        check("put it in `blockers`" in sub_prompt,
+        check("put operator-owned decisions in `blockers`" in sub_prompt,
               "the child gets the blockers contract", sub_prompt[-800:])
         check("Never `ask_user` for permission" not in sub_prompt,
               "the parent permission rule did not survive into the child",
@@ -74,9 +74,9 @@ def main():
               "it drops ask_user")
         check("Completion: you are executing ONE assignment" in sub_prompt,
               "it states the completion rule")
-        check("A sub-agent's report is its own report, not a tool result" in sub_prompt
+        check("verify your changes" in sub_prompt
               and "No, do not use ask_user" not in sub_prompt,
-              "it keeps the no-fabrication rules", sub_prompt[-400:])
+              "it keeps the core verification contract", sub_prompt[-400:])
 
         # ---- the child prompt carries no pointer to a block it does not carry -----------
         # `custom_block` is gated off for a child, and the hidden-tool inventory pointed at it

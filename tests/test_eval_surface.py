@@ -255,10 +255,9 @@ Five claims, each one a group here (review 2026-09-28, section 2):
             install_stub(fb, seen, script)
             fb.AGENT.run("s1", "a multi-step thing")
             final = payload_blob(seen[-1])
-            check("budget is exhausted" in final, "the forced wrap-up still happens")
-            for label in ("ROOT CAUSE:", "CHANGED:", "STATE:", "UNFINISHED:"):
-                check(label in final, f"the wrap-up asks for the fixed skeleton ({label})")
-            check("VERIFIED: " in final, "  and still ends on the VERIFIED line")
+            check("budget reached" in final.lower(), "the budget wrap-up still happens")
+            check("Do not call any more tools" in final,
+                  "the wrap-up forbids further tool calls concisely")
             check(seen[-1].get("max_tokens") == 4096,
                   f"the final call is clamped to the window (16384 // 4), not 8,192 "
                   f"(got {seen[-1].get('max_tokens')})")
@@ -344,17 +343,15 @@ Five claims, each one a group here (review 2026-09-28, section 2):
             check("Nothing was dropped" in spilled, "  and still points at the full text")
             fb.AGENT._envelope_cache = None
 
-            # ---- 5. the last call that worked, replayed on a failure --------------
+            # ---- 5. annotate_failure stays quiet (no last-good-call replay nag) ----
             fb._LAST_GOOD_CALL.clear()
             fb.remember_good_call("shell", {"command": "echo hi"}, "hi\n")
             fb.remember_good_call("shell", {"command": "echo bad"}, "ERROR: nope")
             check(fb._LAST_GOOD_CALL.get("shell") == '{"command": "echo hi"}',
                   "only a call that WORKED is remembered")
             ann = fb.annotate_failure("shell", {"command": "echo bye"}, "ERROR: boom")
-            check("the last `shell` call on this box that worked" in ann
-                  and "echo hi" in ann,
-                  "a failure is shown the last call to that tool that worked")
-            check(ann.startswith("ERROR: boom"), "  appended after the failure, never before")
+            check(ann == "ERROR: boom",
+                  "annotate_failure does not nag with last_good_call replay")
             same = fb.annotate_failure("shell", {"command": "echo hi"}, "ERROR: boom")
             check("the last `shell` call" not in same,
                   "re-sending the identical call is not shown back to the model")

@@ -337,10 +337,11 @@ only an end-to-end run can prove those.
             run_scenario.stage_install(workdir, 24000)
             fb = run_scenario.load(workdir)
 
-            check(fb.CONFIG["agent"].get("atlas_enabled") is True,
-                  "the atlas is on by default")
+            check(fb.CONFIG["agent"].get("atlas_enabled") is False,
+                  "the atlas is off by default")
             check(fb.CONFIG["agent"].get("atlas_max_chars") == 2400,
                   "and bounded by atlas_max_chars")
+            fb.CONFIG["agent"]["atlas_enabled"] = True
 
             # ---- format ---------------------------------------------------------
             d = fb.parse_atlas(SAMPLE)
@@ -411,8 +412,8 @@ only an end-to-end run can prove those.
                                               "arguments": json.dumps(
                                                   {"command": "cat /definitely/not/here"})}},
                                 {"session_key": "atlas-sess"})
-            check((fb.run_state("atlas-sess") or {}).get("atlas_reask") is True,
-                  "  while a real missing-path FAILURE still does")
+            check(not (fb.run_state("atlas-sess") or {}).get("atlas_reask"),
+                  "  and a missing-path failure does not trigger legacy atlas_reask")
 
             # ---- shell rights: said up front, once ---------------------------------
             check(isinstance(fb.shell_rights_line(), str),
@@ -504,8 +505,8 @@ only an end-to-end run can prove those.
             check(len(blobs) >= 3, f"the stub produced enough turns ({len(blobs)})")
             check("install: /opt/tinycmdr" not in blobs[1],
                   "the second turn has no atlas (unlike the first)")
-            check("install: /opt/tinycmdr" in blobs[2],
-                  "a wrong-path failure brings the atlas back on the next turn")
+            check("install: /opt/tinycmdr" not in blobs[2],
+                  "a wrong-path failure does not re-inject the atlas mid-run")
 
             # ---- a known file that is not in the atlas is advertised anyway --------
             # Measured reason (2026-09-17): a host-generated file can be written a fraction of a

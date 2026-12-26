@@ -1696,87 +1696,80 @@ def test_a_write_clears_BOTH_repeat_guards():
           calls == 6, f"model calls: {calls}")
 
 
-def test_identical_tool_calls_stop_the_run_instead_of_burning_the_budget():
-    """Live on 2026-09-10 a local model re-ran the same 6 commands for 8 cycles
-    (the nudge at 3 repeats was ignored) and never reported. Identical args +
-    identical output is a spin; it must end the run."""
+def test_advisory_repeat_reminder_never_vetoes_or_kills_run():
+    """Advisory repeat-tool reminder: consecutive identical tool calls emit an
+    advisory reminder at configured thresholds [3, 5, 8] without refusing execution,
+    substituting cached output, or force-stopping the run."""
     probe = TMP / "spin_probe.txt"
     probe.write_text("constant output\n", encoding="utf-8")
     call = {"role": "assistant", "content": "",
             "tool_calls": [{"id": "1", "function": {
                 "name": "read_file",
                 "arguments": json.dumps({"path": str(probe)})}}]}
-    scripted = ([dict(call) for _ in range(4)]
+    scripted = ([dict(call) for _ in range(5)]
                 + [{"role": "assistant",
-                    "content": "Final: the probe holds a constant."}]
-                + [dict(call) for _ in range(6)])
-    fb.CONFIG["agent"]["loop_stop_repeats"] = 4
+                    "content": "Final: the probe holds a constant."}])
+    fb.CONFIG["agent"]["repeat_reminder_thresholds"] = [3, 5, 8]
     fb.CONFIG["agent"]["max_steps"] = 100
     fb.CONFIG["agent"]["max_minutes"] = 30
-    out, calls, _ = _scripted_run(scripted)
-    check("spin: the run stops with a loop-stop notice",
-          "Stopped a loop" in out, out[:160])
-    check("spin: it stopped at the threshold, not the step budget",
-          calls == 5, f"model calls used: {calls}")
-    check("spin: the forced final report is still delivered",
-          "constant" in out, out[:200])
-    check("spin: a spin is classified, not reported as a clean finish",
-          "ok" not in out[:20].lower(), out[:40])
+    out, calls, payloads = _scripted_run(scripted)
+    transcript = json.dumps(payloads[-1] if payloads else [])
+    check("advisory repeat: run completes on model answer (never force-stopped)",
+          "Stopped a loop" not in out and "constant" in out, out[:160])
+    check("advisory repeat: all 5 scripted tool turns + 1 final answer ran",
+          calls == 6, f"model calls used: {calls}")
+    check("advisory repeat: never vetoes with NOT RE-EXECUTED",
+          "NOT RE-EXECUTED" not in transcript, transcript[:200])
+    transcript_3 = json.dumps(payloads[3] if len(payloads) > 3 else [])
+    check("advisory repeat: gentle reminder fires at threshold 3",
+          "3 times in a row" in transcript_3, transcript_3[-500:])
+    check("advisory repeat: detailed reminder fires at threshold 5 with readable args",
+          "called 5 consecutive times" in transcript and "spin_probe.txt" in transcript,
+          transcript[-500:])
 
 
-def test_a_refused_write_is_not_a_change_and_cannot_spin():
-    """A refusal from a gate (plan mode, a declined confirmation, a tool_policy deny)
-    answers in the tool result and NOTHING ran - but _is_mutation() read every
-    non-"ERROR" write-tier output as a change, and the branch that records a change also
-    clears both repeat guards. Measured 2026-10-07: eight identical write_file calls
-    refused by plan mode ran the whole scripted budget with no loop-stop, and the answer
-    still said the file was written "with no read-back or re-check after it"."""
+def test_a_refused_write_is_not_a_change_and_keeps_running():
+    """Plan-mode refused writes do not mutate disk and do not attach evidence stamps."""
     w = TMP / "refused-write.txt"
     call = {"role": "assistant", "content": "",
             "tool_calls": [{"id": "1", "function": {
                 "name": "write_file",
                 "arguments": json.dumps({"path": str(w), "content": "same"})}}]}
-    scripted = ([dict(call) for _ in range(8)]
+    scripted = ([dict(call) for _ in range(3)]
                 + [{"role": "assistant", "content": "Final: the write was refused."}])
-    fb.CONFIG["agent"]["loop_stop_repeats"] = 4
     fb.CONFIG["agent"]["max_steps"] = 100
     fb.CONFIG["agent"]["max_minutes"] = 30
     fb.plan_mode_set("spin-session", "plan")
     try:
-        out, calls, _ = _scripted_run(scripted)
+        out, calls, payloads = _scripted_run(scripted)
     finally:
         fb.plan_mode_set("spin-session", "execute")
-    check("a refused write cannot spin: the loop guard still stops the run",
-          "Stopped a loop" in out, out[:200])
-    check("...and it stops before the scripted budget instead of using all of it",
-          calls <= 6, f"model calls used: {calls}")
-    check("...and the run never claims a change that did not happen",
-          "no read-back or re-check" not in out, out[-240:])
-    check("...and the file really was not written", not w.exists(), str(w))
+    check("refused write: advisory reminder fires on 3rd consecutive refusal",
+          "3 times in a row" in json.dumps(payloads[-1]), json.dumps(payloads[-1])[-400:])
+    check("refused write: delivers model's final answer cleanly",
+          out == "Final: the write was refused.", out[:200])
+    check("refused write: the file really was not written", not w.exists(), str(w))
 
 
 def test_a_single_repeat_does_not_trip_the_hard_stop():
-    """Two identical calls then real progress must NOT be treated as a spin."""
+    """Two identical calls then real progress must NOT trigger a reminder or stop."""
     probe = TMP / "spin_probe2.txt"
     probe.write_text("constant output\n", encoding="utf-8")
     call = {"role": "assistant", "content": "",
             "tool_calls": [{"id": "1", "function": {
                 "name": "read_file",
                 "arguments": json.dumps({"path": str(probe)})}}]}
-    out, calls, _ = _scripted_run([dict(call), dict(call),
-                                   {"role": "assistant",
-                                    "content": "Done: read it twice, all good."}])
-    check("spin: two repeats are allowed", "Stopped a loop" not in out,
-          out[:160])
-    check("spin: the run finished normally", "read it twice" in out, out[:160])
-    check("spin: no extra model calls", calls == 3, calls)
+    out, calls, payloads = _scripted_run([dict(call), dict(call),
+                                          {"role": "assistant",
+                                           "content": "Done: read it twice, all good."}])
+    check("two repeats: no reminder below threshold 3",
+          "times in a row" not in json.dumps(payloads[-1]), out[:160])
+    check("two repeats: the run finished normally", "read it twice" in out, out[:160])
+    check("two repeats: no extra model calls", calls == 3, calls)
 
 
-def test_an_exact_duplicate_call_is_refused_not_re_executed():
-    """The real complaint: a loop should not RUN again. Six identical shell
-    calls must execute twice, and the model must be handed the cached result
-    with a hard refusal instead of a third real run (which for a mutating
-    command is also a safety problem)."""
+def test_an_exact_duplicate_call_executes_with_advisory_reminder():
+    """Cross-turn repeats execute without veto and emit an advisory reminder at 3."""
     counter = TMP / "dedupe_counter.txt"
     if counter.exists():
         counter.unlink()
@@ -1785,105 +1778,70 @@ def test_an_exact_duplicate_call_is_refused_not_re_executed():
             "tool_calls": [{"id": "1", "function": {
                 "name": "shell",
                 "arguments": json.dumps({"command": cmd})}}]}
-    fb.CONFIG["agent"]["loop_dedupe_after"] = 2
-    fb.CONFIG["agent"]["loop_stop_repeats"] = 6
     fb.CONFIG["agent"]["max_steps"] = 100
     fb.CONFIG["agent"]["max_minutes"] = 30
-    # Six identical attempts are scripted; the run uses FOUR. Attempts 1-2 execute, 3 and 4
-    # are refused, and the second refusal ends the run (see
-    # test_a_refusal_that_comes_back_ends_the_run), so the report is read from the reply that
-    # follows the calls. What this pins is unchanged: the loop never RUNS a third time.
-    scripted = ([copy.deepcopy(call) for _ in range(4)]
-                + [{"role": "assistant", "content": "Done: nothing further."}]
-                + [copy.deepcopy(call) for _ in range(2)])
+    scripted = ([copy.deepcopy(call) for _ in range(3)]
+                + [{"role": "assistant", "content": "Done: nothing further."}])
     out, calls, payloads = _scripted_run(scripted)
     ticks = (counter.read_text(encoding="utf-8").count("tick")
              if counter.exists() else 0)
-    check("duplicate: the command really ran only twice", ticks == 2, ticks)
     transcript = json.dumps(payloads[-1] if payloads else [])
-    check("duplicate: the model was told it was not re-executed",
-          "NOT RE-EXECUTED" in transcript, transcript[:200])
-    check("duplicate: the cached result came back with it",
-          "tick" in transcript, "cached output missing")
-    check("duplicate: the harness ends the spin itself, not the script",
-          calls == 5, f"model calls used: {calls}")
-    check("duplicate: the forced report is still delivered",
-          "Done: nothing further" in out, out[:300])
+    check("repeat: all 3 calls executed (observe-only, never vetoes)", ticks == 3, ticks)
+    check("repeat: advisory reminder emitted at 3",
+          "3 times in a row" in transcript, transcript[-400:])
+    check("repeat: final answer delivered cleanly",
+          out == "Done: nothing further.", out[:200])
 
 
 def test_a_reformatted_identical_call_is_still_the_same_call():
-    """The refusal has to key on the CANONICAL signature, not on the raw string the model
-    happened to emit.
-
-    times inside one chat turn - three tool results with one identical output digest and one
-    byte length - while the loop guard counted it and the refusal that should have stopped
-    the third run never fired. The model had re-emitted identical arguments with different
-    formatting, and the refusal's lookup read that as a different call; the write side had
-    already been moved to _call_sig(). Every scripted reply in the old suite used one
-    identical json.dumps(), which is why the case could not be seen from here.
-    """
+    """Advisory repeat reminder keys on canonical _call_sig across JSON formatting."""
     counter = TMP / "dedupe_reformat.txt"
     if counter.exists():
         counter.unlink()
     cmd = shell_append(counter)
     spellings = [json.dumps({"command": cmd}),
                  json.dumps({"command": cmd}, separators=(",", ":")),
-                 '{"command":' + json.dumps(cmd) + '}',
-                 json.dumps({"command": cmd}, indent=1)]
+                 '{"command":' + json.dumps(cmd) + '}']
 
     def call(cid, raw):
         return {"role": "assistant", "content": "",
                 "tool_calls": [{"id": cid, "function": {"name": "shell",
                                                         "arguments": raw}}]}
 
-    fb.CONFIG["agent"]["loop_dedupe_after"] = 2
-    fb.CONFIG["agent"]["loop_stop_repeats"] = 6
     fb.CONFIG["agent"]["max_steps"] = 100
     fb.CONFIG["agent"]["max_minutes"] = 30
     scripted = [call(str(i), s) for i, s in enumerate(spellings)]
-    scripted.append({"role": "assistant", "content": "Done: the counter says two."})
+    scripted.append({"role": "assistant", "content": "Done: canonicalized."})
     out, calls, payloads = _scripted_run(scripted)
     ticks = (counter.read_text(encoding="utf-8").count("tick")
              if counter.exists() else 0)
-    check("reformatted: the command ran twice, not four times", ticks == 2, ticks)
     transcript = json.dumps(payloads[-1] if payloads else [])
-    check("reformatted: the cheaper spellings get the cached refusal",
-          "NOT RE-EXECUTED" in transcript, transcript[:200])
+    check("reformatted: all 3 calls executed", ticks == 3, ticks)
+    check("reformatted: different JSON whitespace still counts as 3 consecutive repeats",
+          "3 times in a row" in transcript, transcript[-400:])
 
 
-def test_a_refusal_that_comes_back_ends_the_run():
-    """One refusal is the guard working as designed. The model issuing the same refused call
-    AGAIN is a spin, and the operator should not have to read another card for it.
-
-    guard counted them, and the run ended on a promise of future work instead of a report.
-    The hard stop needed `loop_stop_repeats` attempts with the SAME OUTPUT, which a refused
-    call never has - it returns the refusal text - so the ladder could not see this shape.
-    """
-    counter = TMP / "dedupe_refusal_spin.txt"
-    if counter.exists():
-        counter.unlink()
-    cmd = shell_append(counter)
+def test_repeat_reminder_can_be_disabled():
+    """An empty repeat_reminder_thresholds list disables the advisory reminder."""
+    probe = TMP / "repeat_off.txt"
+    probe.write_text("ok\n", encoding="utf-8")
     call = {"role": "assistant", "content": "",
             "tool_calls": [{"id": "1", "function": {
-                "name": "shell", "arguments": json.dumps({"command": cmd})}}]}
-    fb.CONFIG["agent"]["loop_dedupe_after"] = 2
-    fb.CONFIG["agent"]["loop_stop_repeats"] = 6     # the old ladder's threshold
-    fb.CONFIG["agent"]["max_steps"] = 100
-    fb.CONFIG["agent"]["max_minutes"] = 30
-    # FOUR attempts and then the report: attempts 1-2 execute, 3 and 4 come back refused,
-    # and the run stops itself on the second refusal, so the NEXT model call is the forced
-    # final report. The script has to put the report exactly there.
-    scripted = ([copy.deepcopy(call) for _ in range(4)]
-                + [{"role": "assistant",
-                    "content": "Report: the counter holds two ticks."}])
-    out, calls, _ = _scripted_run(scripted)
-    ticks = (counter.read_text(encoding="utf-8").count("tick")
-             if counter.exists() else 0)
-    check("refusal spin: the run stops itself", "Stopped a loop" in out, out[:160])
-    check("refusal spin: well before the 6-repeat threshold", calls <= 5, calls)
-    check("refusal spin: the command still ran only twice", ticks == 2, ticks)
-    check("refusal spin: the forced report is delivered",
-          "counter holds two ticks" in out, out[:220])
+                "name": "read_file",
+                "arguments": json.dumps({"path": str(probe)})}}]}
+    saved_rt = fb.CONFIG["agent"].get("repeat_reminder_thresholds")
+    fb.CONFIG["agent"]["repeat_reminder_thresholds"] = []
+    try:
+        out, calls, payloads = _scripted_run(
+            [copy.deepcopy(call) for _ in range(4)]
+            + [{"role": "assistant", "content": "Done."}])
+    finally:
+        fb.CONFIG["agent"]["repeat_reminder_thresholds"] = saved_rt
+    transcript = json.dumps(payloads[-1] if payloads else [])
+    check("repeat reminder off: no reminder emitted",
+          "times in a row" not in transcript and "consecutive times" not in transcript,
+          transcript[-300:])
+    check("repeat reminder off: finished cleanly", out == "Done.", out)
 
 
 def test_a_re_read_after_elision_is_served_not_refused():
@@ -1950,8 +1908,9 @@ def test_a_refused_read_only_repeat_does_not_end_the_run():
           "Stopped a loop" not in out, out[:200])
     check("...the model gets its report in, on its own call", calls >= 4, calls)
     transcript = json.dumps(payloads[-1] if payloads else [])
-    check("...and the refusal text still told it the result was already in hand",
-          "NOT RE-EXECUTED" in transcript or "already ran" in transcript, transcript[:200])
+    check("...and the advisory reminder nudges at threshold 3 without vetoing",
+          "3 times in a row" in transcript and "NOT RE-EXECUTED" not in transcript,
+          transcript[-300:])
 
 
 def test_a_question_is_not_a_routine_and_a_new_order_is_not_a_continuation():
@@ -2107,31 +2066,24 @@ def test_no_run_ever_sends_sampling_parameters():
         fb.CONFIG["llm"].update(saved)
 
 
-def test_the_first_repeat_is_labelled_and_warned_about():
-    """Refusal is the backstop; the goal is that the model never re-issues the
-    call. So the second execution must already be labelled in the tool output it
-    reads, and it must get a user-role nudge (waiting for the third wasted two
-    executions, which may mutate the box)."""
+def test_the_third_consecutive_repeat_emits_advisory_reminder():
+    """Advisory repeat reminder fires at 3 consecutive identical calls,
+    leaving 2 repeats completely silent."""
     probe = TMP / "labelled_probe.txt"
     probe.write_text("constant\n", encoding="utf-8")
     call = {"role": "assistant", "content": "",
             "tool_calls": [{"id": "1", "function": {
                 "name": "read_file",
                 "arguments": json.dumps({"path": str(probe)})}}]}
-    fb.CONFIG["agent"]["loop_dedupe_after"] = 4      # allow the repeat through
-    fb.CONFIG["agent"]["loop_stop_repeats"] = 6
     fb.CONFIG["agent"]["max_steps"] = 100
-    out, calls, payloads = _scripted_run([dict(call), dict(call),
+    out, calls, payloads = _scripted_run([dict(call), dict(call), dict(call),
                                           {"role": "assistant",
                                            "content": "Done: used it."}])
+    second = json.dumps(payloads[2])
     final = json.dumps(payloads[-1])
-    check("labelled: the repeat is marked in the tool output",
-          "[HARNESS:" in final and "already ran" in final, final[:200])
-    check("labelled: it says which execution this was", "execution #2" in final,
-          "no execution number")
-    check("labelled: a user-role nudge fires on the first repeat",
-          "you have now made this exact" in final
-          and "2 times" in final, "no nudge at 2 repeats")
+    check("advisory: 2 repeats stay silent", "times in a row" not in second, second[-200:])
+    check("advisory: 3rd consecutive repeat attaches reminder to tool result",
+          "3 times in a row" in final and "NOT RE-EXECUTED" not in final, final[-300:])
 
 
 def test_a_command_whose_output_changes_is_never_refused():
@@ -2204,9 +2156,9 @@ def test_the_execution_counter_does_not_leak_between_runs():
           "Stopped a loop" not in second[0], second[0][:120])
 
 
-def test_interleaved_repeats_are_still_counted_per_command():
-    """A/B/A/B: each command may run twice, and the third attempt at either is
-    refused — interleaving must not reset the count."""
+def test_interleaved_repeats_reset_the_consecutive_chain():
+    """The advisory repeat reminder tracks consecutive identical calls: A/B/A/B resets
+    the chain and never triggers a reminder or refusal."""
     probe = TMP / "interleave_a.txt"
     probe.write_text("A\n", encoding="utf-8")
     probe2 = TMP / "interleave_b.txt"
@@ -2218,42 +2170,26 @@ def test_interleaved_repeats_are_still_counted_per_command():
          "tool_calls": [{"id": "2", "function": {
              "name": "read_file",
              "arguments": json.dumps({"path": str(probe2)})}}]}
-    fb.CONFIG["agent"]["loop_dedupe_after"] = 2
-    fb.CONFIG["agent"]["loop_stop_repeats"] = 8
     fb.CONFIG["agent"]["max_steps"] = 100
     out, calls, payloads = _scripted_run([a, b, a, b, a,
                                           {"role": "assistant",
                                            "content": "Done."}])
     check("interleaved: run finished", "Done." in out, out[:120])
-    check("interleaved: the 5th call (A again) was refused",
-          "NOT RE-EXECUTED" in json.dumps(payloads[-1]),
-          "no refusal in the transcript")
+    check("interleaved: no refusal and no consecutive-repeat reminder",
+          "NOT RE-EXECUTED" not in json.dumps(payloads[-1])
+          and "times in a row" not in json.dumps(payloads[-1]),
+          json.dumps(payloads[-1])[-240:])
 
 
-def test_the_system_prompt_describes_the_repeat_guard_that_exists():
-    """The prompt must match the guard's real behaviour. The old wording said "never
-    re-issue a call" and told the model to invent a different command - but after a
-    real change, re-running the SAME command is the only thing that proves anything,
-    and it does execute (2026-09-12: Windows fixed a tool, got its own pre-edit
-    output back, and explained it away as the harness caching)."""
+def test_the_system_prompt_stays_lean_without_weak_model_essays():
+    """Minimalist system prompt keeps tool facts and drops legacy repeat-guard / noise essays."""
     sp = fb.build_system_prompt()
-    check("prompt: the guard applies only while nothing has changed",
-          "refuses a repeat only while nothing has changed" in sp, "rule missing")
-    check("prompt: a change is stated to clear it",
-          "any write or edit clears it" in sp, "escape hatch missing")
-    check("prompt: what to do after a fix is spelled out",
-          "re-run the SAME command that showed the problem" in sp, "guidance missing")
-    check("prompt: it explains the harness label",
-          "HARNESS" in sp and "execution #N" in sp, "label not explained")
-
-
-def test_the_system_prompt_forbids_dismissing_a_request():
-    """    'nothing actionable ... channel noise' instead of answering."""
-    sp = fb.build_system_prompt()
-    check("prompt: dismissing a message as noise is forbidden",
-          "noise" in sp and "nothing actionable" in sp, "rule missing")
-    check("prompt: it must answer with what the tools returned",
-          "must contain what they returned" in sp, "data rule missing")
+    check("prompt: drops legacy repeat-guard lecture",
+          "refuses a repeat only while nothing has changed" not in sp, "legacy rule present")
+    check("prompt: drops legacy noise-dismissal lecture",
+          "nothing actionable" not in sp and "truncated paste" not in sp, "legacy rule present")
+    check("prompt: keeps file and shell contract",
+          "read_file" in sp and "shell" in sp and "verify your changes" in sp, sp[:200])
 
 
 def test_eval_sampling_pin_is_the_one_door():
@@ -2651,7 +2587,7 @@ def test_an_inline_tool_call_is_executed_not_posted_as_the_answer():
           and not any(m.get("role") == "tool" for m in _second),
           [(m.get("role"), bool(m.get("tool_calls"))) for m in _second])
     check("inline: ...the model is nudged to use the interface instead",
-          any("did NOT run" in str(m.get("content") or "") for m in _second),
+          any("did not execute" in str(m.get("content") or "") for m in _second),
           [str(m.get("content"))[:60] for m in _second])
     _tail = getattr(fb, "trailing_inline_tool_calls", None)
     check("inline: the trailing predicate accepts the bare form",
@@ -3203,7 +3139,7 @@ def test_the_batch_worker_closes_over_its_own_turn_buffers():
         sig = src[i:end + 2]
         check("batch worker: the signature was found whole", end > i and
               "\n" in sig, repr(sig[:120]))
-        for name in ("results", "tool_calls", "timings", "dedupe_after"):
+        for name in ("results", "tool_calls", "timings"):
             check(f"batch worker: {name} is closed over as this turn's own buffer",
                   f"{name}={name}" in sig, sig)
         # and the body really does write into the bound names, not into fresh globals
@@ -3431,9 +3367,9 @@ def test_a_mutation_lets_the_same_call_run_again():
           "Done: re-checked after the fix." in out, out[:160])
 
 
-def test_the_guard_still_refuses_when_nothing_changed():
-    """The complement: without an intervening mutation the third identical call is still
-    refused, so the anti-spin behaviour this guard exists for is intact."""
+def test_the_advisory_reminder_fires_when_nothing_changed():
+    """Without an intervening mutation, 3 consecutive identical calls execute and
+    emit an advisory repeat reminder."""
     counter = TMP / "mutation_control.txt"
     if counter.exists():
         counter.unlink()
@@ -3442,18 +3378,16 @@ def test_the_guard_still_refuses_when_nothing_changed():
             "tool_calls": [{"id": "1", "function": {
                 "name": "shell",
                 "arguments": json.dumps({"command": cmd})}}]}
-    fb.CONFIG["agent"]["loop_dedupe_after"] = 2
-    fb.CONFIG["agent"]["loop_stop_repeats"] = 6
     fb.CONFIG["agent"]["max_steps"] = 100
     fb.CONFIG["agent"]["max_minutes"] = 30
     out, calls, payloads = _scripted_run([dict(call), dict(call), dict(call),
                                           {"role": "assistant", "content": "Done."}])
     ticks = (counter.read_text(encoding="utf-8").count("tick")
              if counter.exists() else 0)
-    check("control: still only two real executions", ticks == 2, ticks)
-    check("control: the third attempt was refused",
-          "NOT RE-EXECUTED" in json.dumps(payloads[-1] if payloads else []),
-          "the guard stopped working")
+    check("control: all 3 calls ran (advisory only)", ticks == 3, ticks)
+    check("control: the third attempt emitted the advisory reminder",
+          "3 times in a row" in json.dumps(payloads[-1] if payloads else []),
+          "advisory reminder missing")
 
 
 def test_an_infrastructure_failure_files_a_red_done_line():
@@ -4014,11 +3948,11 @@ def test_the_turn_cap_is_a_checkpoint_not_an_end():
         fb.CONFIG["llm"]["max_turns"] = saved_turns
     sent = json.dumps(payloads)
     check("turn cap: the checkpoint continues in a fresh segment",
-          "continues now in a new segment" in sent, sent[-400:])
-    check("turn cap: the turn budget is named as fresh",
-          "STEP, TURN and TIME budgets are fresh" in sent, sent[-400:])
+          "segment checkpoint reached" in sent, sent[-400:])
+    check("turn cap: the segment count is named",
+          "segment 2 of 2" in sent, sent[-400:])
     check("turn cap: segments spent -> the wrap ladder asks for the report",
-          "Answer with exactly these" in sent, sent[-400:])
+          "Do not call any more tools" in sent, sent[-400:])
     check("turn cap: the end names the reason and the way back",
           "Budget reached" in out and "Send 'continue'" in out, out[:300])
     check("turn cap: not the old bare turn-limit exit",
@@ -4084,152 +4018,55 @@ def _payload_text(payloads):
     return "\n".join(str(m.get("content") or "") for p in payloads for m in p)
 
 
-def test_an_open_plan_earns_one_checkpoint_before_the_answer():
-    """STATE, not words (2026-10-16): a plan step the model set is still open, so the
-    answer that would end the run gets ONE harness turn first. A second answer without
-    tool calls ships as written - the gate costs a call, never the delivery."""
-    out, calls, payloads = _checkpoint_run(
+def test_direct_loop_exit_trusts_model_without_checkpoints_or_nudges():
+    """Direct loop exit: when the model returns a text reply with no tool calls, the
+    harness delivers it directly without pre-delivery checkpoints, promise/fragment
+    nudges, restatement killers, or idle-turn killers."""
+    # Open plan does not hold back the model's final answer.
+    out, calls, _ = _checkpoint_run(
         "checkpoint-plan", "do the pass and report", [
             {"role": "assistant", "content": "Done: the pass is complete."},
-            {"role": "assistant", "content": "Final: nothing left undone."},
-            {"role": "assistant", "content": "a third answer must never be asked for"},
         ], plan=[{"id": 1, "text": "write the chapter", "status": "doing"}])
-    blobs = [json.dumps(p) for p in payloads]
-    check("checkpoint: the open plan step is named",
-          "plan step(s) still open" in blobs[-1]
-          and "write the chapter" in blobs[-1], blobs[-1][-600:])
-    check("checkpoint: one turn, then the next bare answer ships",
-          calls == 2 and "Final: nothing left undone." in out,
-          (calls, out[:200]))
-    _counts = [sum(1 for m in p if _CHECKPOINT_MARK in json.dumps(m))
-               for p in payloads]
-    check("checkpoint: delivered once and never duplicated",
-          any(_counts) and max(_counts) == 1, _counts)
+    check("open plan: final answer ships in 1 turn without checkpoint",
+          calls == 1 and out == "Done: the pass is complete.", (calls, out))
 
+    # Bare action phrase / promise delivers directly (no weak-model nudge retries).
+    out2, calls2, _ = _scripted_run([
+        {"role": "assistant", "content": "Checking where loft boxes is located on this machine."},
+    ])
+    check("fragment/promise: delivers directly in 1 call without stopped-short stamp",
+          calls2 == 1 and "stopped short" not in out2, (calls2, out2))
 
-def test_a_completion_announced_earlier_earns_one_checkpoint():
-    """The announcement count is state (2026-10-16): the model said the work was
-    complete while queueing more tool calls, so the answer that would end the run is
-    checked once against what it actually did. No plan is needed for this trigger."""
-    probe = TMP / "announce_probe.txt"
-    for n in range(1, 4):
-        (TMP / f"announce_probe.txt-{n}").write_text(f"stable {n}\n", encoding="utf-8")
+    # Promise after tool work also ends cleanly without an extra nudge turn.
+    probe = TMP / "promise_probe.txt"
+    probe.write_text("ok\n", encoding="utf-8")
+    out3, calls3, _ = _scripted_run([
+        _call_reply("1", args={"path": str(probe)}),
+        {"role": "assistant", "content": "Let me find where the config is read from."},
+    ])
+    check("promise after work: delivers cleanly in 2 calls without extra ask",
+          calls3 == 2 and "stopped short" not in out3, (calls3, out3))
 
-    def round_n(n):
-        return {"role": "assistant",
-                "content": f"Fresh pass {n} is complete.",
-                "tool_calls": [{"id": str(n), "function": {
-                    "name": "read_file",
-                    "arguments": json.dumps({"path": str(probe) + "-" + str(n)})}}]}
-
-    out, calls, payloads = _checkpoint_run(
-        "checkpoint-announce", "do the pass and report",
-        [round_n(1), round_n(2), round_n(3),
-         {"role": "assistant", "content": "Report: the pass is done."},
-         {"role": "assistant", "content": "Final: nothing left undone."},
-         {"role": "assistant", "content": "a third answer must never be asked for"}])
-    sent = _payload_text(payloads)
-    check("checkpoint: the announcement count is the trigger",
-          "announced the work complete 3 time(s)" in sent, sent[-600:])
-    check("checkpoint: the model's own final answer ends the run",
-          calls == 5 and "nothing left undone" in out, (calls, out[:200]))
-
-
-def test_a_bench_phase_label_is_not_a_completion_announcement():
-    """A stage's name is not a claim about the task (2026-11-02).
-
-    A benchmark's own progress line - "Turn 5 of run 1 done, run 2 remains" - matched the
-    completion regex, because "run" is one of its nouns and "done" sat a few words later.
-    The run then carried an announcement count it never made, and the pre-delivery
-    checkpoint told it so when it finally delivered. A phase label must not count; a real
-    claim still does (the test above)."""
-    for n in (5, 6):
-        (TMP / f"phase_probe-{n}.txt").write_text(f"phase {n}\n", encoding="utf-8")
-
-    def phase_turn(n):
-        return {"role": "assistant",
-                "content": f"Turn {n} of run 1 done, run 2 remains.",
-                "tool_calls": [{"id": str(n), "function": {
-                    "name": "read_file",
-                    "arguments": json.dumps({"path": str(TMP / ("phase_probe-%d.txt" % n))})}}]}
-
-    out, calls, payloads = _checkpoint_run(
-        "checkpoint-phase", "run the baseline and report",
-        [phase_turn(5), phase_turn(6),
-         {"role": "assistant", "content": "The baseline is in."},
-         {"role": "assistant", "content": "a third answer must never be asked for"}])
-    sent = _payload_text(payloads)
-    check("a phase label never earns a checkpoint",
-          "announced the work complete" not in sent, sent[-400:])
-    check("  and the run answers in the turn it wrote",
-          calls == 3 and "baseline is in" in out, (calls, out[:200]))
-
-
-def test_a_missing_request_path_earns_one_checkpoint():
-    """The third state signal (2026-10-16): a path the request names does not exist,
-    so the answer claiming it was delivered is checked once."""
-    target = TMP / "checkpoint-deliverable.md"
-    if target.exists():
-        target.unlink()
-    out, calls, payloads = _checkpoint_run(
-        "checkpoint-path", "write the report to %s" % target, [
-            {"role": "assistant", "content": "All set: the deliverable is written."},
-            {"role": "assistant", "content": "Could not create the deliverable."},
-            {"role": "assistant", "content": "a third answer must never be asked for"},
-        ])
-    sent = _payload_text(payloads)
-    check("checkpoint: the missing request path is named",
-          "do not exist" in sent and str(target) in sent, sent[-600:])
-    check("checkpoint: the next bare answer ships",
-          calls == 2 and "Could not create the deliverable." in out,
-          (calls, out[:200]))
-
-
-def test_an_unproven_change_earns_one_checkpoint_before_the_answer():
-    """A run that changed the box is asked to prove it (2026-11-09).
-
-    done_gate is the strict form and ships off by default, so nothing looked at a
-    mutation before delivery: a live run proved SSH key auth from the box to itself,
-    reported "done and verified", and the operator had to type "Continue" to get the
-    work actually done. The checkpoint now carries that state fact without a new tool
-    or a prompt change, and names the boundary - a check runs from where the operator
-    will use it, not from inside the box."""
-    target = TMP / "unproven-change.txt"
-    if target.exists():
-        target.unlink()
-    out, calls, payloads = _checkpoint_run(
-        "checkpoint-change", "make the change and report", [
-            {"role": "assistant", "content": "Making the change.",
-             "tool_calls": [{"id": "1", "function": {
-                 "name": "write_file",
-                 "arguments": json.dumps({"path": str(target),
-                                          "content": "changed\n"})}}]},
-            {"role": "assistant", "content": "Done: the change is made."},
-            {"role": "assistant", "content": "Final: nothing left undone."},
-            {"role": "assistant", "content": "a third answer must never be asked for"},
-        ])
-    sent = _payload_text(payloads)
-    check("checkpoint: the unproven change is named",
-          "changed the box" in sent, sent[-700:])
-    check("checkpoint: the check must run where the operator will use it",
-          "from where they will use it" in sent, sent[-900:])
-    check("checkpoint: one turn, then the next bare answer ships",
-          calls == 3 and "nothing left undone" in out, (calls, out[:200]))
-    check("checkpoint: a run with no state fact carries no reason",
-          fb._checkpoint_reasons("checkpoint-change-readonly") == [],
-          fb._checkpoint_reasons("checkpoint-change-readonly"))
+    # Restatement and interleaved reads never force-stop the run.
+    a = TMP / "idle_a.txt"
+    b = TMP / "idle_b.txt"
+    a.write_text("constant A\n", encoding="utf-8")
+    b.write_text("constant B\n", encoding="utf-8")
+    scripted = [
+        {"role": "assistant", "content": "The video is already downloaded (9.2 MB at /tmp/a)",
+         "tool_calls": [{"id": f"i{n}", "function": {
+             "name": "read_file", "arguments": json.dumps({"path": str(p)})}}]}
+        for n, p in enumerate([a, b, a, b, a, b], start=1)
+    ] + [{"role": "assistant", "content": "Finished checking both files."}]
+    out4, calls4, _ = _scripted_run(scripted)
+    check("no restate/idle killer: completes on the model's final answer",
+          calls4 == 7 and out4 == "Finished checking both files."
+          and "Stopped a loop" not in out4 and "No progress" not in out4,
+          (calls4, out4[:200]))
 
 
 def test_a_url_in_the_request_is_not_a_local_path():
-    """A URL is not a deliverable (2026-10-20).
-
-    The request-path scan starts a token after a dot, so
-    `https://thehackernews.com/2026/10/article.html` was read as
-    `com/2026/10/article.html` and checked against the FILESYSTEM. The checkpoint then
-    told the model the request named a missing path, and a live run spent a turn
-    explaining "the harness is reading the article's URL as a local path" instead of
-    answering the operator's question about the link.
-    """
+    """_request_paths helper ignores URLs and read targets."""
     text = ("Are we affected by this?  https://thehackernews.com/2026/10/"
             "go-issues-emergency-update-blocking.html?m=1")
     check("paths: a URL contributes no path", fb._request_paths(text) == [],
@@ -4246,23 +4083,6 @@ def test_a_url_in_the_request_is_not_a_local_path():
     check("paths: a bare filename in the request still counts",
           fb._request_paths("write report.md") == ["report.md"],
           fb._request_paths("write report.md"))
-
-
-def test_a_windows_drive_letter_path_earns_one_checkpoint():
-    """Windows spells the same request with a drive letter (2026-10-17): the token
-    must arrive whole, or the checkpoint names half a path. The Windows run of this
-    suite caught the escaped-path assertion; this case runs everywhere."""
-    win = r"C:\Users\me\out\checkpoint-win.md"
-    out, calls, payloads = _checkpoint_run(
-        "checkpoint-winpath", "write it to %s" % win, [
-            {"role": "assistant", "content": "Written."},
-            {"role": "assistant", "content": "Final: the drive-letter path was not created."},
-            {"role": "assistant", "content": "a third answer must never be asked for"},
-        ])
-    sent = _payload_text(payloads)
-    check("checkpoint: the Windows path is named in full", win in sent, sent[-600:])
-    check("checkpoint: the drive-letter run delivers its second answer",
-          calls == 2 and "was not created" in out, (calls, out[:200]))
 
 
 def test_ask_user_is_bounced_once_when_state_says_work_remains():
@@ -4296,240 +4116,33 @@ def test_ask_user_is_bounced_once_when_state_says_work_remains():
         st["request_paths"] = []
 
 
-def test_a_run_with_nothing_new_wraps_up_with_the_reason_and_a_way_back():
-    """The state-based half (2026-10-10). Two probe files read in a loop: every round
-    after the first pair repeats a result (or is refused), so the turns are idle
-    whatever the model SAYS. Two idle turns earn one line; four end the run - with
-    "No progress", the count, and how to resume, because a stop the operator cannot
-    understand is the complaint this replaces."""
-    a = TMP / "idle_a.txt"
-    b = TMP / "idle_b.txt"
-    a.write_text("constant A\n", encoding="utf-8")
-    b.write_text("constant B\n", encoding="utf-8")
-
-    def rd(n, path):
-        return {"role": "assistant", "content": f"Checking again (round {n}).",
-                "tool_calls": [{"id": f"i{n}", "function": {
-                    "name": "read_file",
-                    "arguments": json.dumps({"path": str(path)})}}]}
-
-    scripted = [rd(n, p) for n, p in enumerate([a, b, a, b, a, b], start=1)]
-    scripted.append({"role": "assistant",
-                     "content": "STATE: nothing changed after the repeats."})
-    fb.CONFIG["agent"]["idle_turn_nudge"] = 2
-    fb.CONFIG["agent"]["idle_turn_stop"] = 4
-    fb.CONFIG["agent"]["max_steps"] = 60
-    fb.CONFIG["agent"]["max_minutes"] = 20
-    out, calls, payloads = _scripted_run(scripted)
-    sent = json.dumps(payloads)
-    check("idle: the one-line nudge names the fact, not the model's words",
-          "produced nothing new" in sent, sent[-300:])
-    check("idle: the run ends with the reason and the count",
-          "No progress" in out and "nothing new arrived for 4 turn(s)" in out,
-          out[:300])
-    check("idle: the delivery says how to resume",
-          "Send 'continue'" in out, out[:300])
-    check("idle: it stops at the idle threshold, not the step ladder",
-          calls == 7, f"model calls: {calls}")
-
-
-# the restatement guard (macOS, 2026-09-24)
-# Measured: a stuck run described the SAME status EIGHT times in three minutes
-# while every call it made failed and nothing changed. The calls were different,
-# so the identical-call guard never fired; the sentences were reworded after the
-# first few words, so the exact-match guard never fired either. The operator read
-# the same sentence eight times with no way to tell it apart from progress.
-
-def _restate_script(head, tails):
-    """N turns that open with the same status and end in a call that FAILS."""
-    scripted = []
-    for i, tail in enumerate(tails):
-        scripted.append({"role": "assistant", "content": f"{head} {tail}",
-                         "tool_calls": [{"id": f"r{i}", "function": {
-                             "name": "read_file",
-                             "arguments": json.dumps(
-                                 {"path": str(TMP / f"missing-{i}.txt")})}}]})
-    return scripted
-
-
-def test_a_run_that_only_restates_itself_ends_itself():
-    # The MEASURED shape: every line opens "The video is already downloaded (9.2 MB"
-    # and diverges after it, which is what made an exact-match guard useless.
-    tails = ["at /tmp/download/Interesting.mp4)",
-             ", from an earlier run)",
-             " in /tmp/download, unchanged)",
-             ", still there from the earlier run)",
-             " at /tmp/download/Interesting.mp4, nothing new)",
-             ", the same file I downloaded before)",
-             " in /tmp/download, untouched)",
-             ", unchanged since the last check)",
-             " - the same download, nothing on disk changed)",
-             ", still 9.2 MB, still nothing to do)"]
-    fb.CONFIG["agent"]["restate_nudge_after"] = 3
-    fb.CONFIG["agent"]["restate_stop_after"] = 6
-    fb.CONFIG["agent"]["max_steps"] = 60
-    fb.CONFIG["agent"]["max_minutes"] = 20
-    out, calls, payloads = _scripted_run(
-        _restate_script("The video is already downloaded (9.2 MB", tails))
-    sent = json.dumps(payloads)
-    check("restated run: the model is told once, in the results it reads",
-          "described the same status 3 times" in sent, sent[-300:])
-    check("restated run: the run ends with its own reason",
-          "kept restating the same status" in out, out[:300])
-    # Ten turns are scripted and the stop belongs on the EIGHTH: the first turn
-    # STATES the status, the sixth restatement of it is the one that ends the run.
-    # Two turns left over is what proves the run ended itself rather than running
-    # the script out (the stub raises if it is asked for an eleventh).
-    check("restated run: it stops at the threshold, not the step ladder",
-          calls == 8, f"model calls: {calls}")
-    check("restated run: the report it already had still goes out",
-          "Stopped a loop" in out, out[:200])
-
-
-def test_a_run_whose_status_changes_is_not_stopped_by_it():
-    scripted = [{"role": "assistant",
-                 "content": f"Step {i}: checking item {i} of the list",
-                 "tool_calls": [{"id": f"s{i}", "function": {
-                     "name": "read_file",
-                     "arguments": json.dumps(
-                         {"path": str(TMP / f"missing-{i}.txt")})}}]}
-                for i in range(6)]
-    scripted.append({"role": "assistant",
-                     "content": "Done: nothing else to check."})
-    fb.CONFIG["agent"]["max_steps"] = 60
-    fb.CONFIG["agent"]["max_minutes"] = 20
-    out, calls, payloads = _scripted_run(scripted)
-    sent = json.dumps(payloads)
-    check("changing status: no restatement nudge",
-          "described the same status" not in sent, sent[-200:])
-    check("changing status: the run ends on its own answer",
-          "nothing else to check" in out, out[:200])
-    check("changing status: every scripted turn was used",
-          calls == 7, f"model calls: {calls}")
-
-
-def test_a_write_clears_the_restatement_count():
-    """Real work resets the count: the promise is that any write or edit starts
-    the count over, so a legitimate verify-after-fix is never read as a stuck
-    status. Counted straight through, the identical status would trip a stop of 3
-    in the middle of the task."""
-    probe = TMP / "restate_probe.txt"
-    probe.write_text("constant\n", encoding="utf-8")
-    status = "Checking whether the file is still the one I downloaded"
-
-    def rd(cid):
-        return {"role": "assistant", "content": f"{status} (9.2 MB)",
-                "tool_calls": [{"id": cid, "function": {
-                    "name": "read_file",
-                    "arguments": json.dumps({"path": str(probe)})}}]}
-
-    write = {"role": "assistant", "content": f"{status} (9.2 MB)",
-             "tool_calls": [{"id": "w", "function": {
-                 "name": "write_file",
-                 "arguments": json.dumps({"path": str(probe),
-                                          "content": "constant\n",
-                                          "no_backup": True})}}]}
-    fb.CONFIG["agent"]["restate_nudge_after"] = 2
-    fb.CONFIG["agent"]["restate_stop_after"] = 3
-    fb.CONFIG["agent"]["max_steps"] = 60
-    fb.CONFIG["agent"]["max_minutes"] = 20
-    out, calls, payloads = _scripted_run(
-        [rd("1"), rd("2"), write, rd("3"), rd("4"),
-         {"role": "assistant", "content": "Done: re-checked after the write."}])
-    check("a write: the count starts over instead of stopping the run",
-          "Stopped a loop" not in out, out[:300])
-    check("a write: the run ends with its own answer",
-          "re-checked after the write" in out, out[:200])
-    check("a write: every scripted turn was used", calls == 6,
-          f"model calls: {calls}")
-
-
-def test_a_successful_read_stretch_clears_the_restatement_count():
-    """A read-only run that is LEARNING something is not a stuck status.
-
-    The guard reset only on a mutation, so six successful `echo` reads under one
-    unchanged narration tripped a stop of 3 - the measured stuck run was failing every
-    call while it restated, and a failure still counts. Each successful, non-duplicate
-    result clears the count.
-    """
-    status = "Checking the download queue on this box"
-    scripted = []
-    for i in range(6):
-        scripted.append({"role": "assistant", "content": f"{status} (still 3 in it)",
-                         "tool_calls": [{"id": f"e{i}", "function": {
-                             "name": "shell",
-                             "arguments": json.dumps(
-                                 {"command": f"echo queue-probe-{i}"})}}]})
-    scripted.append({"role": "assistant",
-                     "content": "Done: the queue holds three, nothing else to do."})
-    fb.CONFIG["agent"]["restate_nudge_after"] = 2
-    fb.CONFIG["agent"]["restate_stop_after"] = 3
-    fb.CONFIG["agent"]["max_steps"] = 60
-    fb.CONFIG["agent"]["max_minutes"] = 20
-    out, calls, payloads = _scripted_run(scripted)
-    check("read-only progress: no restatement stop", "Stopped a loop" not in out, out[:300])
-    check("read-only progress: the run ends with its own answer",
-          "the queue holds three" in out, out[:200])
-    check("read-only progress: every scripted turn was used", calls == 7,
-          f"model calls: {calls}")
-
-
-def test_the_restatement_nudge_is_queued_with_the_batch():
-    """Source shape, because the failure it prevents is a 400 from a strict
-    provider: a user message landing between the tool results of a batched turn.
-    The loop guard's nudge stays the FIRST `nudges.append(` in the file; the
-    restatement nudge goes in with the batch, after it."""
-    src = (SRC).read_text(encoding="utf-8")
-    i = src.find("nudges.append(")
-    j = src.find("nudges.append(_restate_note)")
-    k = src.find("for _nudge in nudges:")
-    check("the loop guard's nudge is still the first one queued",
-          0 <= i < j, f"{i} {j}")
-    check("the restatement nudge is queued with the batch, after it",
-          i < j < k, f"{i} {j} {k}")
-    check("and it is not appended inside the per-call loop",
-          src.find("if _restate_note:") < k, f"{src.find('if _restate_note:')} {k}")
-
-
 def test_midloop_nudges_attach_to_tool_result():
-    """Mid-run harness nudges attach to the trailing role='tool' result instead of
-    injecting synthetic role='user' turns, keeping interleaved-thinking continuity intact."""
+    """Mid-run advisory repeat reminders attach to the trailing role='tool' result
+    instead of injecting synthetic role='user' turns, keeping interleaved thinking intact."""
     probe = Path(tempfile.gettempdir()) / "tinycmdr-test" / "nudge_tool_attach.txt"
     probe.parent.mkdir(parents=True, exist_ok=True)
     probe.write_text("alpha\n", encoding="utf-8")
-    saved_after = fb.CONFIG["agent"].get("loop_dedupe_after", 3)
-    fb.CONFIG["agent"]["loop_dedupe_after"] = 2
-    try:
-        call_arg = json.dumps({"path": str(probe)})
-        replies = [
-            {"role": "assistant", "content": None, "tool_calls": [
-                {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": call_arg}}]},
-            {"role": "assistant", "content": None, "tool_calls": [
-                {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": call_arg}}]},
-            {"role": "assistant", "content": None, "tool_calls": [
-                {"id": "c3", "type": "function", "function": {"name": "read_file", "arguments": call_arg}}]},
-            {"role": "assistant", "content": "Done."},
-        ]
-        out, _calls, payloads = _scripted_run(replies)
-        last_msgs = payloads[-1] if isinstance(payloads[-1], list) else payloads[-1].get("messages", [])
-        tool_msgs = [m for m in last_msgs if m.get("role") == "tool"]
-        user_nudge_msgs = [m for m in last_msgs if m.get("role") == "user"
-                           and "NOT RE-EXECUTED" in str(m.get("content") or "")]
-        check("midloop nudge: run completed cleanly", "Done." in out, out[:120])
-        check("midloop nudge: refusal attaches to tool result, not synthetic user message",
-              any("SYSTEM:" in str(m.get("content") or "") for m in tool_msgs)
-              and not user_nudge_msgs,
-              (len(tool_msgs), len(user_nudge_msgs)))
-    finally:
-        fb.CONFIG["agent"]["loop_dedupe_after"] = saved_after
+    call_arg = json.dumps({"path": str(probe)})
+    replies = [
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": call_arg}}]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": call_arg}}]},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c3", "type": "function", "function": {"name": "read_file", "arguments": call_arg}}]},
+        {"role": "assistant", "content": "Done."},
+    ]
+    out, _calls, payloads = _scripted_run(replies)
+    last_msgs = payloads[-1] if isinstance(payloads[-1], list) else payloads[-1].get("messages", [])
+    tool_msgs = [m for m in last_msgs if m.get("role") == "tool"]
+    user_nudge_msgs = [m for m in last_msgs if m.get("role") == "user"
+                       and "times in a row" in str(m.get("content") or "")]
+    check("midloop reminder: run completed cleanly", "Done." in out, out[:120])
+    check("midloop reminder: attaches to tool result, not synthetic user message",
+          any("3 times in a row" in str(m.get("content") or "") for m in tool_msgs)
+          and not user_nudge_msgs,
+          (len(tool_msgs), len(user_nudge_msgs)))
 
-# the turn-facts line (measurement build, 2026-09-24)
-# The question this exists for: "why does the model sometimes write a sentence
-# instead of calling a tool - the server, the model, or our harness?" Nothing in
-# the log could answer it, because only the turns that TRIPPED a guard were
-# recorded. These check that every turn now carries its own facts, including the
-# two the cause needs: the tool list that was really on the wire, and whether the
-# last thing the model read was the harness's own nudge.
 
 def _capture_turns():
     """Run something with the log captured; returns (records, stop_fn)."""
@@ -4548,32 +4161,25 @@ def _capture_turns():
     return cap, (lambda: fb.log.removeHandler(h))
 
 
+def _call_reply(cid, tool="read_file", args=None):
+    return {"role": "assistant", "content": "",
+            "tool_calls": [{"id": cid, "function": {
+                "name": tool,
+                "arguments": json.dumps(args or {"path": str(TMP / "facts_probe.txt")})}}]}
+
+
 def test_a_turn_is_classified_the_way_the_operator_reads_it():
     check("a turn with a call is a call",
           fb._turn_shape({"content": "Let me check."}, [{"id": "1"}]) == "tool_calls")
     check("a sentence that announces work is a promise",
           fb._turn_shape({"content": "Let me check the other file next."}, []) == "promise")
-    # The classifier mirrors the guards' OWN phrasing, so these are examples of
-    # what those regexes actually catch - measured, not assumed. Two things worth
-    # knowing that fell out of writing this: "the file holds ..." IS a claim (the
-    # result-claim guard's own pattern), and "The log says 12 errors" is NOT (it
-    # needs "it returned/printed/showed/reported", not "says"). Whether that second
-    # gap matters is a question for the fix, with data, not for this build.
     check("a bare answer is an answer",
           fb._turn_shape({"content": "Port 8065 is open."}, []) == "answer")
     check("a filled-in report with no call is a claim",
           fb._turn_shape({"content": "Done: the file holds ok."}, []) == "claim")
-    # The fourth shape, measured on two live installs in one afternoon (2026-09-25): the whole
-    # reply is an action phrase and nothing else. Both of these closed a run at 0 tool calls
-    # with a green done line, because neither existing class claimed them.
     check("a bare action phrase is a fragment, not an answer",
           fb._turn_shape({"content": "Checking where loft boxes is located on this machine."},
                          []) == "fragment")
-    check("and a bare action label is one too",
-          fb._turn_shape({"content": 'Finding "test junk" folder:'}, []) == "fragment")
-    # The other half of that rule, and the reason it is fenced by a DIGIT: a capable model
-    # answers a chat question in exactly this shape, and nudging it would cost a call for
-    # nothing. This one must stay an answer.
     check("a real answer that opens with the same participle stays an answer",
           fb._turn_shape({"content": "Looking at your disk, 63GB is free and the volume "
                                      "is 93% full."}, []) == "answer")
@@ -4588,60 +4194,8 @@ def test_a_turn_is_classified_the_way_the_operator_reads_it():
           fb._harness_spoke_last([{"role": "user", "content": "check the logs"}]) is False)
 
 
-def test_a_bare_action_phrase_never_ends_a_run_as_an_answer():
-    """    reply was an action phrase ("Checking where loft boxes is located on this machine.",
-    "Finding <folder> folder:"), the harness read it as an ANSWER, and the run closed at
-    0 tool calls behind a green done line. Twice. The fences are the promise guard's own:
-    the run has made no tool call, and it happens once per run.
-    """
-    cap, done = _capture_turns()
-    try:
-        scripted = [{"role": "assistant",
-                     "content": "Checking where loft boxes is located on this machine."},
-                    {"role": "assistant", "content": "It is not there any more."}]
-        fb.CONFIG["agent"]["max_steps"] = 10
-        fb.CONFIG["agent"]["max_minutes"] = 5
-        # This test pins the DELIVERY once the nudge budget is spent: with the budget at
-        # one, the fragment is asked once and the second stop is annotated. The default
-        # budget (three) has its own test below.
-        fb.CONFIG["agent"]["nudge_retries"] = 1
-        out, calls, payloads = _scripted_run(scripted)
-    finally:
-        done()
-    check("the zero-call fragment is nudged to act",
-          any("described the work as under way with no tool call" in m for m in cap), cap[-4:])
-    check("the run took the nudge's turn rather than ending", calls == 2, calls)
-    check("and the delivery says the work has not run", "stopped short" in (out or ""), out)
-
-
-def test_the_nudge_budget_is_spent_before_the_run_gives_up():
-    """Operator, 2026-10-04, live box: "the harness keeps allowing the model to stop and
-    it doesnt seem like it is nudging it to continue. It has stopped 2x this run now."
-    The no-progress ask used to be a hard ONE per run; with nudge_retries it is spent
-    before the delivery annotates the run, and every ask is logged with its counter.
-    """
-    cap, done = _capture_turns()
-    try:
-        scripted = [{"role": "assistant", "content": "Let me check the config file."},
-                    {"role": "assistant", "content": "Let me look at the service unit."},
-                    {"role": "assistant", "content": "Let me read the logs."},
-                    {"role": "assistant", "content": "Done: nothing to change."}]
-        fb.CONFIG["agent"]["max_steps"] = 20
-        fb.CONFIG["agent"]["max_minutes"] = 5
-        fb.CONFIG["agent"]["nudge_retries"] = 2
-        out, calls, payloads = _scripted_run(scripted)
-    finally:
-        done()
-    asked = [m for m in cap if "promised the work with no tool call" in m]
-    check("the second promise gets a second ask, not a silent stop",
-          any("(2/2)" in m for m in asked), asked)
-    check("and the run really took the extra turns", calls >= 3, calls)
-
-
 def test_every_model_turn_is_logged_with_its_facts():
-    """A promise that follows real work must be visible with its cause attached -
-    that is exactly the case no guard touches (calls != 0), and the one the
-    operator kept hitting."""
+    """Every model turn logs one structured facts line."""
     probe = TMP / "facts_probe.txt"
     probe.write_text("ok\n", encoding="utf-8")
     cap, done = _capture_turns()
@@ -4662,7 +4216,7 @@ def test_every_model_turn_is_logged_with_its_facts():
     check("a facts line is logged for the model turn", len(turns) >= 2, turns)
     check("the turn that called a tool is tagged and carries the tool count",
           any("shape=tool_calls" in m and "tools=0 " not in m for m in turns), turns)
-    check("the promise after real work is tagged, with the call count that exempts it",
+    check("the promise after real work is tagged",
           any("shape=promise" in m and "intent=1" in m and " calls=1" in m for m in turns),
           turns)
     check("the facts say whether the harness had just spoken",
@@ -4671,82 +4225,7 @@ def test_every_model_turn_is_logged_with_its_facts():
           any("prompt_tok=" in m and "payload_chars=" in m for m in turns), turns)
 
 
-def test_the_facts_line_marks_the_harness_as_the_last_speaker_when_it_nudged():
-    cap, done = _capture_turns()
-    try:
-        scripted = [{"role": "assistant",
-                     "content": "Let me look at the config file first."},
-                    {"role": "assistant", "content": "Done: nothing to change."}]
-        fb.CONFIG["agent"]["max_steps"] = 10
-        fb.CONFIG["agent"]["max_minutes"] = 5
-        _scripted_run(scripted)
-    finally:
-        done()
-    turns = [m for m in cap if "turn session=" in m]
-    check("the zero-call promise is caught by the guard",
-          any("promised the work with no tool call" in m for m in cap), cap[-4:])
-    check("and the turn after it records that the harness spoke last",
-          any("harness_before=1" in m for m in turns), turns)
-
-# a promise that ends a run which already did work (2026-09-24)
-# Measured, from live installs' own transcripts: one install's conversation ends two runs
-# on "Let me find where." / "Let me dig deeper for actual downloadable TAK map
-# files." AFTER real tool work, and the operator's next message is "wait why didnt
-# you download anything". The guard that existed fires only when the run has made
-# NO tool call at all, so it never saw these. These pin the sibling: one more ask,
-# and if it stops again, a delivery that says so.
-
-def _call_reply(cid, tool="read_file", args=None):
-    return {"role": "assistant", "content": "",
-            "tool_calls": [{"id": cid, "function": {
-                "name": tool,
-                "arguments": json.dumps(args or {"path": str(TMP / "facts_probe.txt")})}}]}
-
-
-def test_a_promise_after_real_work_gets_one_more_ask():
-    probe = TMP / "promise_probe.txt"
-    probe.write_text("ok\n", encoding="utf-8")
-    fb.CONFIG["agent"]["max_steps"] = 10
-    fb.CONFIG["agent"]["max_minutes"] = 5
-    cap, done = _capture_turns()
-    try:
-        out, calls, payloads = _scripted_run([
-            _call_reply("1", args={"path": str(probe)}),
-            {"role": "assistant", "content": "Let me find where the config is read from."},
-            _call_reply("2", args={"path": str(probe)}),
-            {"role": "assistant", "content": "Done: the config is read from the install dir."},
-        ])
-    finally:
-        done()
-    sent = json.dumps(payloads)
-    check("the promise did not end the run",
-          "Done: the config is read from the install dir." in out, out[:200])
-    check("the model was told, in the results it reads, that it had promised",
-          "This run has already" in sent, sent[-260:])
-    check("and that ask is logged with the work it followed",
-          any("ended the turn on a promise after 1 tool call(s)" in m for m in cap), cap[-4:])
-    check("a promise that was NOT the end of the run is not flagged in the delivery",
-          "stopped short" not in out, out[:200])
-
-
-def test_a_run_that_stops_on_a_promise_twice_says_so_in_the_delivery():
-    probe = TMP / "promise_probe2.txt"
-    probe.write_text("ok\n", encoding="utf-8")
-    fb.CONFIG["agent"]["max_steps"] = 10
-    fb.CONFIG["agent"]["max_minutes"] = 5
-    out, calls, payloads = _scripted_run([
-        _call_reply("1", args={"path": str(probe)}),
-        {"role": "assistant", "content": "Let me find where the config is read from."},
-        {"role": "assistant", "content": "Let me search the other drive next."},
-    ])
-    check("the delivery says the run stopped short",
-          "stopped short" in out, out[:300])
-    check("and it says what did run", "tool call(s) and its last turn asked for none" in out,
-          out[:300])
-
-
 def test_the_result_claim_guard_catches_the_report_phrasing_it_missed():
-    """    through unclassified because the pattern wanted a unit word beside the number."""
     check("a report verb + a box subject + a number is a claim",
           bool(fb._RESULT_CLAIM_RX.search("The log says 12 errors and 0 warnings.")))
     check("so is the output showing counts",
@@ -4755,25 +4234,6 @@ def test_the_result_claim_guard_catches_the_report_phrasing_it_missed():
           not fb._RESULT_CLAIM_RX.search("Port 8065 is open."))
     check("and neither is a promise",
           not fb._RESULT_CLAIM_RX.search("Let me check the other file next."))
-
-def test_a_run_that_complies_after_the_ask_is_delivered_untouched():
-    """The flaw this caught in its own first draft: the flag that marks "this run was
-    asked to act" stayed set, so a run that was nudged and then WROTE ITS REPORT
-    properly would have been labelled "stopped short" - the harness lying about a
-    model that did what it was asked."""
-    probe = TMP / "promise_probe3.txt"
-    probe.write_text("ok\n", encoding="utf-8")
-    fb.CONFIG["agent"]["max_steps"] = 10
-    fb.CONFIG["agent"]["max_minutes"] = 5
-    out, calls, payloads = _scripted_run([
-        _call_reply("1", args={"path": str(probe)}),
-        {"role": "assistant", "content": "Let me find where the config is read from."},
-        {"role": "assistant",
-         "content": "Report: the probe file holds ok. The config source is still unresolved."},
-    ])
-    check("a report written after the ask is delivered as written",
-          "still unresolved" in out, out[:200])
-    check("and it is NOT labelled as stopping short", "stopped short" not in out, out[:250])
 
 
 def test_stop_outcome_and_empty_queue_worker_gen():
@@ -4962,11 +4422,11 @@ def test_audit_regressions_truncated_call_cache_footer_fork_and_poll():
         ])
         check("mid-run malformed [TOOL_CALLS] retries in place and recovers",
               "Finished cleanly after retry." in _m_out and len(_m_pay) == 4
-              and any("did NOT run" in str(m.get("content") or "")
+              and any("did not execute" in str(m.get("content") or "")
                       for m in _m_pay[2]),
               (_m_out[:120], len(_m_pay)))
 
-        # Retry cap prevents loops and visibly annotates exhaustion while preserving raw text.
+        # Retry cap prevents loops and returns the raw text without reply stamps.
         fb.CONFIG["agent"]["nudge_retries"] = 1
         _e_raw = '[TOOL_CALLS]read_file[ARGS]{"path": "still_broken}'
         _e_out, _, _e_pay = _scripted_run([
@@ -4974,8 +4434,8 @@ def test_audit_regressions_truncated_call_cache_footer_fork_and_poll():
             {"role": "assistant", "content": _e_raw},
             {"role": "assistant", "content": _e_raw},
         ])
-        check("exhausted malformed tool-call retries cap cleanly and annotate stopped short",
-              len(_e_pay) == 3 and "stopped short" in _e_out and _e_raw in _e_out,
+        check("exhausted malformed tool-call retries cap cleanly without stamps",
+              len(_e_pay) == 3 and _e_raw in _e_out,
               (len(_e_pay), _e_out[:200]))
     finally:
         fb.CONFIG["agent"]["nudge_retries"] = _saved_nr

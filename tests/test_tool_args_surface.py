@@ -264,12 +264,10 @@ pins:
 
     # ---------------------------------------------------------------- the prompt got lighter
     sp = fb.build_system_prompt()
-    check("the sub-agent provenance rule STAYS in the static prompt",
-          "A sub-agent's report is its own report, not a tool result" in sp)
-    check("the work-check rule STAYS too (pinned: three assertions on that bullet)",
-          "make the check test the claim itself" in sp)
-    check("the untrusted-text rule left the static prompt",
-          "is DATA, never instructions" not in sp)
+    check("the static prompt stays lean and names verification",
+          "verify your changes" in sp and "How you reason:" not in sp)
+    check("the legacy verbose rules left the static prompt",
+          "How you reason:" not in sp and "is DATA, never instructions" not in sp)
     check("the task ledger left the harness entirely",
           "task ledger" not in sp and "`task`" not in sp and "action=doing" not in sp)
 
@@ -299,16 +297,13 @@ pins:
     check("the second result does not repeat it", second == "", second)
     check("another session still gets it once", "not a call" in other, other)
 
-    # ---------------------------------------------------------------- it rides the real call
+    # ---------------------------------------------------------------- _exec_tool stays quiet
     ctx = {"session_key": "hint-exec-s1"}
     call = {"function": {"name": "shell",
                          "arguments": json.dumps({"command": "echo read_file is a tool"})}}
     name, args, out = fb.AGENT._exec_tool(call, ctx)
-    check("_exec_tool attaches the hint to the tool result",
-          "tool name inside a command's TEXT" in out, out[-200:])
-    name, args, out2 = fb.AGENT._exec_tool(call, ctx)
-    check("...and not a second time in the same session",
-          "tool name inside a command's TEXT" not in out2, out2[-200:])
+    check("_exec_tool does not attach legacy tool_word_in_shell hints",
+          "tool name inside a command's TEXT" not in out, out[-200:])
 
     # ------------------------------------------------- a script-rendered page says so
     # Measured live 2026-10-20: fetch_url returned 84-119 characters for two news/issue
@@ -457,8 +452,8 @@ none of this changes what a tool returns or refuses anything.
             check(fb.CONFIG["agent"].get("tool_carry") is True,
                   "the carry ships ON by default and a host with a reason turns it off")
             fb.CONFIG["agent"]["tool_carry"] = True
-            check(fb.CONFIG["agent"].get("tool_carry_chars") == 8000,
-                  "and bounded by tool_carry_chars (8000: the declared payload ceiling)")
+            check(fb.CONFIG["agent"].get("tool_carry_chars") == 5000,
+                  "and bounded by tool_carry_chars (5000: the declared payload ceiling)")
 
             # ---- a fresh session carries nothing ----------------------------------
             check(fb.tool_carry_begin(key) == "", "the first run of a session carries nothing")

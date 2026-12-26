@@ -1253,6 +1253,9 @@ it without a model call.
     remember_dismiss_order = getattr(fb, "remember_dismiss_order", lambda *a, **k: "")
     offer_after_run = getattr(fb, "offer_after_run", lambda *a, **k: "")
 
+    # remember_offer and mint_offer default off now; turn them on here to test the opt-in lever.
+    fb.CONFIG["agent"]["remember_offer"] = True
+    fb.CONFIG["agent"]["mint_offer"] = True
     # ---- the offer is EVENT-driven ---------------------------------------------------------
     _rep = _Rep()
     _seed("mp-1", SHAPE)
@@ -1274,7 +1277,7 @@ it without a model call.
     check("...but a small run that ANSWERED a lookup still is (the old trigger kept)",
           "save it" in remember_offer("mp-5", None, source="main"))
     check("the offer is a config lever",
-          fb.DEFAULT_CONFIG["agent"].get("remember_offer") is True
+          fb.DEFAULT_CONFIG["agent"].get("remember_offer") is False
           and int(fb.DEFAULT_CONFIG["agent"].get("remember_offer_steps")) == 4)
 
     # ---- the dismissal sticks -------------------------------------------------------------

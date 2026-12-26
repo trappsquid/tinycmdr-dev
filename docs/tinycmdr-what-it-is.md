@@ -14,14 +14,14 @@ projects is labelled with where it came from.
 Short version: tinycmdr is a single-file, single-process agent that lives on each machine and is
 driven from its built-in browser page, CLI, Mattermost, or Telegram — against frontier cloud
 reasoning APIs or self-hosted local models. It is an operator's agent, not a coding agent. Its distinguishing work is
-the runtime around the model call: budgets, a stall watchdog, a loop guard, check-ins,
+the runtime around the model call: budgets, a stall watchdog, an advisory repeat reminder, check-ins,
 mid-run steering, truthful stop and restart semantics, and prose runbooks it reads on demand.
 
 ## 1. Measured surface
 
 <!-- measured:surface:start -->
 ```
-code                58,358 lines / 2.77 MB in ONE file, no package, no framework
+code                57,704 lines / 2.72 MB in ONE file, no package, no framework
 dependencies        3 required (requests, mmpy_bot, mattermostautodriver); 3 optional
                     (croniter for `schedule`; rich + prompt_toolkit for the console)
                     - 6 lines in requirements.txt, none of them a framework
@@ -37,10 +37,10 @@ custom tools        4 example tools ship in ./tools/ (native .py, register-style
                     folder, and the agent writes its own with create_tool
 chat commands       25 CLI verbs, 16 chat verbs (section 3.1)
 prose skills        1 runbook folder(s) ship in ./skills/ (SKILL.md, read on demand)
-tests               68 suites / 62,615 lines / 6,735 checks that need no model, plus a graded
+tests               68 suites / 61,996 lines / 6,657 checks that need no model, plus a graded
                     set of 22 tasks against a real endpoint (9 support scripts;
                     run_all.py is the gate)
-config              config.json, 7 blocks: llm 33, telegram 4, mattermost 6, web 6, search 3, agent 144, computer_use 9
+config              config.json, 7 blocks: llm 33, telegram 4, mattermost 6, web 6, search 3, agent 145, computer_use 9
                     (all of section 3 is configurable)
 state on disk       sessions/*.json (per channel), memory/ (OKF knowledge),
                     notes.md (legacy, still read), jobs.json (cron), uploads/, logs
@@ -179,9 +179,9 @@ memory caps: index / per-concept / max_concepts (OKF); notes_max_chars legacy
 ### 3.3 Failure handling (the part most harnesses do not have)
 
 ```
-loop guard          an identical (tool, args) call is refused after 2, the run stops after 6;
-                    any real mutation (write/edit/create_tool or fix-shaped shell commands) clears the
-                    memory, and live `process` status/output polls bypass the dedupe cache so polling works
+repeat reminder     consecutive identical (tool, args) calls emit an advisory notice at
+                    configured thresholds [3, 5, 8] on the trailing tool result without blocking
+                    execution or aborting the run; ask_user and live process polls reset the chain
 stall watchdog      warn at 8 minutes without progress, abandon the run at 20 and say so
 check-ins           every 5 minutes (or N steps) one status line, tool lines merged, colour-coded:
                     green = model narration, amber = tool ran, red ONLY on failure
@@ -315,8 +315,8 @@ required plan/submit_done calls.
 
 ```
 no framework        the framework it replaced cost 16K+ tokens before the first tool call; this one
-                    measures ~4.5K est tokens AS SENT on a clean unpack with `tool_disclosure`
-                    on by default (`~5.8K` with all 21 core schemas loaded; section 4.1 has both
+                    measures ~2.6K est tokens AS SENT on a clean unpack with `tool_disclosure`
+                    on by default (`~4.0K` with all 21 core schemas loaded; section 4.1 has both
                     the current build and historical numbers). Each prose runbook costs one
                     index line - name plus description - and each custom tool costs its NAME on
                     its shelf's line (5.7 chars per tool measured at 80 tools), with its schema
@@ -351,27 +351,28 @@ python maintenance/measure-prompt.py --tokenize ""    # no endpoint: est_tokens 
             own staging directory - no skills, no drop-in tools, no context files, i.e.
             what a fresh unpack's first request pays
 
-Measured on clean unpack of **v1.2.6** with `est_tokens` (content-aware, the tree's own)
-with `tool_disclosure` back on by default and trimmed core schemas (`~4.5K` default, `~5.8K` with
-all 21 core schemas loaded), alongside the earlier baselines for provenance:
+Measured on clean unpack of **v1.2.14** with `est_tokens` (content-aware, the tree's own)
+with `tool_disclosure` on by default, a trimmed minimalist system prompt, and lean core schemas
+(`~2.6K` default, `~4.0K` with all 21 core schemas loaded), alongside earlier baselines for provenance:
 
 ```
-                       est_tokens                          endpoint tokenizer
-clean unpack (v1.2.6)  4,530  (2,463 + 2,067, 13 schemas)  ? (5,803 with all 21 schemas)
-clean unpack (v1.2.5)  7,004  (2,316 + 4,688, 21 schemas)  ? (tool_disclosure=false baseline)
-clean unpack (10-22)   4,622  (2,594 + 2,028, 11 schemas)  — (tool_disclosure=true baseline)
-clean unpack (10-05)   4,116  (2,358 + 1,758, 11 schemas)  —
-earlier trees          1.0.16 -> 5,333 est   1.0.30 -> 4,802 est   1.0.31 -> 4,301 est
-                       1.0.34 -> 4,145 est / 3,462 real (clean unpack, 2026-09-27)
+                        est_tokens                          endpoint tokenizer
+clean unpack (v1.2.14)  2,612  (476 + 2,136, 13 schemas)    ? (3,997 with all 21 schemas)
+clean unpack (v1.2.6)   4,530  (2,463 + 2,067, 13 schemas)  ? (5,803 with all 21 schemas)
+clean unpack (v1.2.5)   7,004  (2,316 + 4,688, 21 schemas)  ? (tool_disclosure=false baseline)
+clean unpack (10-22)    4,622  (2,594 + 2,028, 11 schemas)  — (tool_disclosure=true baseline)
+clean unpack (10-05)    4,116  (2,358 + 1,758, 11 schemas)  —
+earlier trees           1.0.16 -> 5,333 est   1.0.30 -> 4,802 est   1.0.31 -> 4,301 est
+                        1.0.34 -> 4,145 est / 3,462 real (clean unpack, 2026-09-27)
 ```
 
-With `tool_disclosure` on by default and tightened schema prose across all 21 core tools, clean
-unpack stays ~4.5K est tokens (~4.0K real tokens) with the remaining 8 core tools plus drop-in
-tools revealed on demand via `find_tools` or direct call (or set `tool_disclosure: false` for all
-21 schemas at ~5.8K est tokens). Four CI ratchets track every layer of the static prompt on every
-commit so it cannot quietly bloat back toward framework size:
+With `tool_disclosure` on by default and a lean system prompt, clean unpack stays ~2.6K est tokens
+with the remaining 8 core tools plus drop-in tools revealed on demand via `find_tools` or direct
+call (or set `tool_disclosure: false` for all 21 schemas at ~4.0K est tokens). Four CI ratchets
+track every layer of the static prompt on every commit so it cannot quietly bloat back toward
+framework size:
 
-- **Clean system-prompt prose (`<= 2,600 est`, currently ~2,463)**, **clean default fixed prompt (`<= 5,000 est`, currently ~4,530 with 13 core schemas)**, and **clean all-21 total (`<= 6,300 est`, currently ~5,803)** plus README headline agreement (`±0.4K`) in `tests/test_contracts.py`;
+- **Clean system-prompt prose (`<= 2,600 est`, currently ~476)**, **clean default fixed prompt (`<= 5,000 est`, currently ~2,612 with 13 core schemas)**, and **clean all-21 total (`<= 6,300 est`, currently ~3,997)** plus README headline agreement (`±0.4K`) in `tests/test_contracts.py`;
 - **Staged 32K default (`<= 5,500 est`)**, **small-window 16K disclosing (`<= 5,500 est`)**, and **staged full-registry (`<= 6,600 est`)** in `tests/test_envelope.py`;
 - **Always-on core schema block (`<= 7,600 chars`, measured 7,031)**, **all 21 core schemas (`<= 12,200 chars`, measured 11,163)**, and **single core schema cap (`<= 1,000 chars`, fattest `delegate_task` 894)** in `tests/test_safety_surface.py`, plus `5.7 chars per tool at 80 tools` in `tests/tool_index_scale.py` / `tests/test_measured_doc.py`.
 
@@ -520,7 +521,7 @@ means read out of this repo.
 ```
                               tinycmdr (observed)        OpenHands              Claude Code            Aider
 -----------------------------------------------------------------------------------------------
-shape                         one 58,358-line file,       full platform:         closed-source CLI      CLI pair
+shape                         one 57,704-line file,       full platform:         closed-source CLI      CLI pair
                               one process, no daemon      agent server + SDK     + IDE + web
 execution                     directly on the host,       per-session Docker     local machine with     local machine
                               as the login user           sandbox runtime        permission prompts
@@ -532,7 +533,7 @@ provider coverage             OpenAI-compatible           multi-LLM routing     
                               profiles & fallbacks
 extensions                    .py tools hot-loaded,       MCP, SDK, custom       MCP, subagents,        config + models
                               prose skills                tools, microagents     hooks, plugins
-guardrails                    budgets, loop guard,        security analyzer,     permission model,      git diff before
+guardrails                    budgets, repeat reminder,   security analyzer,     permission model,      git diff before
                               stall watchdog,             action confirmation    hooks, sandbox        apply, git commits
                               check-ins, confirm gate
 sessions/memory               per-channel JSON,           conversation store,    session files,         chat history per
@@ -565,7 +566,7 @@ surface, no ops runtime. Comparing tinycmdr to them mostly measures "library ver
 fixed prompt overhead     measured by hand in section 4.1 - est_tokens as sent on
                           a clean unpack, plus the endpoint's own count when it
                           answers /tokenize; the command and both legs are there
-readability               58,358 lines, one file, no dependency tree to audit
+readability               57,704 lines, one file, no dependency tree to audit
 ops runtime               stall watchdog, periodic check-ins, live steering, and a
                           /tinycmdr stop that reports the truth about three different states
 self-extension            a new tool is a .py file the agent writes itself, live on the next call
@@ -588,9 +589,9 @@ The definition that survives comparison:
 > tinycmdr is a single-file agent harness embedded on each machine, driven from its built-in
 > web page, CLI, Mattermost, or Telegram. It is not a coding agent and it does not try to be one. It is an operations agent:
 > it runs commands, reads logs, edits configs, schedules checks, and reports in chat, under a runtime
-> built around budgets, a stall watchdog, a loop guard, and honest stop and restart
+> built around budgets, a stall watchdog, an advisory repeat reminder, and honest stop and restart
 > semantics. Where a team-maintained harness gives you a sandbox, an ecosystem, and a permission model,
-> this gives you a 58,358-line file, three dependencies, and a runtime that assumes things will go
+> this gives you a 57,704-line file, three dependencies, and a runtime that assumes things will go
 > wrong on a box you cannot see.
 
 The honest limitation, which is what makes the claim credible:

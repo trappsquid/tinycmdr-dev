@@ -379,7 +379,7 @@ Run:  python tests/test_authority_surface.py
     # broken build).
     _prompt_out = fb.build_system_prompt()
     check("the system prompt names memory (action=add), not a remember tool",
-          "with memory (action=add)" in _prompt_out and "with remember:" not in _prompt_out,
+          "memory" in _prompt_out and "action=add" in _prompt_out and "with remember:" not in _prompt_out,
           [l for l in _prompt_out.splitlines() if "durable machine facts" in l][:1])
     # The prompt is read on every call, so a rule carries the rule and nothing else: the
     # audit found six "(measured: ...)" postmortem asides in it, each retelling an

@@ -412,14 +412,12 @@ def main():
 
         seen = install_stub(fb, script)
         answer = fb.AGENT.run("s-no-done-gate", "build the thing")
-        # With the gate off there is no submit_done to demand, but a changed box is
-        # still asked to show a check once (2026-11-09): the checkpoint carries that
-        # fact, so the run pays one turn and the answer still ships as written.
-        check(len(seen) == 3
+        # With done_gate off, the harness trusts the model and delivers its answer
+        # directly without an extra pre-delivery checkpoint turn.
+        check(len(seen) == 2
               and not any("completion check" in payload_text(p) for p in seen)
-              and any("changed the box" in payload_text(p) for p in seen)
               and "Done, no gate." in answer,
-              "with done_gate off a changed box earns one checkpoint turn, then ships",
+              "with done_gate off a changed box ships directly without a checkpoint turn",
               f"{len(seen)} call(s): {answer[:120]}")
     finally:
         shutil.rmtree(wd, ignore_errors=True)

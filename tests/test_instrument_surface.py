@@ -526,6 +526,7 @@ in behaviour is a change in the regexes, not in the mood of a model.
             lib = hermetic.field_notes_fixture()
             (workdir / "field-notes.md").write_text(lib.read_text(encoding="utf-8"),
                                                     encoding="utf-8")
+            fb.CONFIG["agent"]["field_notes_enabled"] = True
             fb._FIELD_NOTES_CACHE["mtime"] = None
             entries = fb.field_notes()
             check(len(entries) >= 10, f"the notes library parses ({len(entries)} entries)")

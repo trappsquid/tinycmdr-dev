@@ -119,8 +119,10 @@ ends up in the REQUEST BODY, and only an end-to-end run can prove those.
             run_scenario.stage_install(workdir, 24000)
             fb = run_scenario.load(workdir)
 
-            check(fb.CONFIG["agent"].get("plan_drift_after") == 8,
-                  "plan_drift_after is configured")
+            check(fb.CONFIG["agent"].get("plan_drift_after") == 0,
+                  "plan_drift_after defaults to 0 (passive plan tool)")
+            check(fb.CONFIG["agent"].get("plan_from_request") is False,
+                  "plan_from_request defaults to False (no harness-derived checklists)")
             # The plan tool is CORE now: a model does not write a plan it would have to
             # discover first, and the harness parses a numbered request into one. It
             # joined at a measured 194-229 est tokens of schema, which is why the
@@ -226,6 +228,8 @@ ends up in the REQUEST BODY, and only an end-to-end run can prove those.
                   "a request without a list yields no plan")
             check(fb.derive_plan_from_text("1. only one item") == [],
                   "one item is not a plan")
+            fb.CONFIG["agent"]["plan_from_request"] = True
+            fb.CONFIG["agent"]["plan_drift_after"] = 8
             fb.run_state("s3", create=True)
             seen3 = []
             install_stub(fb, seen3, lambda i, p: text_reply("ok"))
@@ -318,10 +322,9 @@ ends up in the REQUEST BODY, and only an end-to-end run can prove those.
             install_stub(fb, seen2, cap_script)
             fb.AGENT.run("s1", "another multi-step thing")
             final = payload_blob(seen2[-1])
-            check("budget is exhausted" in final, "the forced wrap-up still happens")
-            check("Open plan steps at the cap" in final,
-                  "the wrap-up names the plan steps that are still open")
-            check("step one" in final, "and it names them by text, not just by count")
+            check("budget reached" in final.lower(), "the budget wrap-up still happens")
+            check("Do not call any more tools" in final,
+                  "the wrap-up forbids further tool calls")
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 
