@@ -5,6 +5,12 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.14] - 2026-12-26
+
+### Changed
+- **Leaner system prompt and direct loop exit:** I trimmed legacy prompt guidance from `build_system_prompt()` (cutting clean default fixed prompt overhead from 4,353 to 2,612 est tokens, with system prose dropping from 2,217 to 476 est tokens, and all-21 schemas dropping from 5,655 to 3,997 est tokens) and simplified `Agent.run()` so replies without tool calls complete directly without mid-run promise/claim nudges, pre-delivery checkpoints, restatement or idle-turn stops, forced wrap-up templates, or reply warning stamps (tests/test_stall.py, tests/test_checkin.py, tests/test_contracts.py, tests/test_measured_doc.py).
+- **Advisory repeat reminder and quieter tool defaults:** I replaced hard cross-turn duplicate refusals (`loop_dedupe_after`) and loop stops (`loop_stop_repeats`) with an advisory consecutive-repeat reminder (`agent.repeat_reminder_thresholds`, default `[3, 5, 8]`) attached to the trailing tool result without blocking execution or aborting runs, made `verify_after_write` silent on passing checks while still reporting failures, tightened default `tool_carry_chars` to 5,000, and defaulted `atlas_enabled`, `plan_from_request`, `plan_drift_after`, `field_notes_enabled`, `mint_hint`, `mint_offer`, and `remember_offer` off while removing per-tool shell-route, repeat-read, and last-good-call hints (tests/test_stall.py, tests/test_harness_surface.py, tests/test_host_surface.py, tests/test_plan_surface.py, tests/test_route_surface.py, tests/test_tool_args_surface.py).
+
 ## [1.2.13] - 2026-12-21
 
 ### Added

@@ -5397,6 +5397,17 @@
       },
       "detail": "I trimmed weak-model prompt narration (dropping clean default prompt overhead from 4,599 to 4,353 est tokens), attached mid-loop nudges to the trailing tool result for interleaved-thinking continuity, capped atlas_reask to once per run, relaxed loop_dedupe_after and restate defaults, and added declarative lifecycle hooks, structured compaction handoffs, SQLite FTS5 session and compacted transcript search, per-turn file checkpoints with /rewind, git-worktree isolated sub-agents, Streamable HTTP MCP transport, adaptive reasoning escalation, voice/audio transcription, and the Web UI Memory drawer.",
       "gate": "tests/test_harness_surface.py, tests/test_memory_surface.py, tests/test_context_surface.py, tests/test_delegation.py, tests/test_protocol_surface.py, tests/test_webui.py, tests/test_telegram.py, tests/test_stall.py, tests/test_measured_doc.py, tests/test_config_example.py and tests/test_envelope.py grade these features."
+    },
+    {
+      "id": "lean-prompt-and-direct-loop-cleanup",
+      "title": "leaner system prompt, direct loop exit, advisory repeat reminder, and quieter tool defaults",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "05343f8",
+        "expect": "untagged"
+      },
+      "detail": "I trimmed legacy system prompt guidance (reducing clean default fixed prompt overhead from 4,353 to 2,612 est tokens and prompt prose from 2,217 to 476 est tokens), simplified Agent.run() to deliver text-only replies directly without promise/claim nudges, pre-delivery checkpoints, restatement or idle-turn stops, or reply warning stamps, replaced hard loop refusals with an advisory consecutive-repeat reminder (agent.repeat_reminder_thresholds = [3, 5, 8]), made verify_after_write silent on pass, lowered tool_carry_chars to 5,000, and defaulted atlas, derived plans, field notes, and mint/remember offers off.",
+      "gate": "tests/test_stall.py, tests/test_checkin.py, tests/test_harness_surface.py, tests/test_host_surface.py, tests/test_plan_surface.py, tests/test_route_surface.py, tests/test_tool_args_surface.py, tests/test_contracts.py and tests/test_measured_doc.py grade these changes."
     }
   ]
 }
