@@ -37,7 +37,7 @@ custom tools        4 example tools ship in ./tools/ (native .py, register-style
                     folder, and the agent writes its own with create_tool
 chat commands       25 CLI verbs, 16 chat verbs (section 3.1)
 prose skills        1 runbook folder(s) ship in ./skills/ (SKILL.md, read on demand)
-tests               68 suites / 62,197 lines / 6,670 checks that need no model, plus a graded
+tests               68 suites / 62,198 lines / 6,670 checks that need no model, plus a graded
                     set of 22 tasks against a real endpoint (9 support scripts;
                     run_all.py is the gate)
 config              config.json, 7 blocks: llm 33, telegram 4, mattermost 6, web 6, search 3, agent 150, computer_use 9

@@ -307,7 +307,8 @@ looks at what the request body actually carried.
                 visible = fb.select_tool_schemas(None)
                 registry_n = len(fb.REGISTRY.openai_schemas())
                 hidden_n = registry_n - len(visible)
-                static = fb.est_tokens(fb.build_system_prompt() + json.dumps(visible))
+                static = (fb.est_tokens(fb.build_system_prompt())
+                          + fb.est_tokens(json.dumps(visible)))
                 check("%d tool schemas" % len(visible) in text,
                       f"the banner counts the VISIBLE schemas ({len(visible)}), not the "
                       f"registry's {registry_n}")
