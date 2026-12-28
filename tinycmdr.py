@@ -704,7 +704,7 @@ DEFAULT_CONFIG = {
         # and labelled as local conventions. Part of the cached prefix, so the cost is one
         # prefill per session, not per call.
         "context_files": True,
-        "context_files_max_chars": 4000,
+        "context_files_max_chars": 16000,
         # The operator's persona (soul.md), read at the head of every system prompt.
         # Bounded like its siblings: a cut carries a visible marker naming this cap
         # (measured 2026-10-12: it was the one assembly input with no ceiling at all).
@@ -770,6 +770,11 @@ DEFAULT_CONFIG = {
         "hooks": {},               # declarative lifecycle hooks: pre_tool_use, post_tool_use, on_stop, on_compact
         "hooks_timeout": 15,       # seconds before a lifecycle hook command is killed
         "compaction_summary": True, # generate structured handoff block when compaction evicts exchanges
+        "compaction_model": "",     # optional model/alias (e.g. aux) for LLM compaction checkpoints
+        "persist_tool_history": True, # keep completed turns' tool calls and results in session history
+        "tool_prune_threshold": 8192, # Stage-1 soft-prune trigger (chars) before evicting old turns
+        "tool_prune_head": 4096,    # head chars kept by Stage-1 middle-pruning
+        "tool_prune_tail": 1024,    # tail chars kept by Stage-1 middle-pruning
         "fts_session_search": True, # maintain stdlib SQLite FTS5 index over persisted sessions/transcripts
         "checkpoints_enabled": True, # snapshot modified files per turn for /rewind
         "checkpoints_keep": 20,     # max turn checkpoints retained per session
@@ -1514,7 +1519,7 @@ _KNOWN_CONFIG_KEYS = {
         "checkin_stream_notes", "checkin_stream_seconds", "checkin_tool_max_lines",
         "checkin_tool_merge_seconds", "checkin_tool_min_seconds", "checkin_tool_preview_chars",
         "checkpoints_enabled", "checkpoints_keep",
-        "color", "color_coded", "command_cost_guard", "compaction_summary",
+        "color", "color_coded", "command_cost_guard", "compaction_model", "compaction_summary",
         "confirm_content_patterns", "confirm_content_patterns_extra", "confirm_deletes",
         "confirm_patterns", "confirm_patterns_extra", "confirm_without_door",
         "context_files", "context_files_max_chars", "core_tools",
@@ -1530,7 +1535,7 @@ _KNOWN_CONFIG_KEYS = {
         "mcp_timeout", "memory_concept_max_chars", "memory_dup_overlap",
         "memory_index_max_chars", "memory_max_concepts", "mint_hint",
         "mint_hint_after", "mint_offer", "mint_offer_steps",
-        "notes_max_chars", "nudge_retries", "order_repeat_overlap",
+        "notes_max_chars", "nudge_retries", "order_repeat_overlap", "persist_tool_history",
         "plan_drift_after", "plan_enabled", "plan_from_request",
         "plan_max_steps", "plan_requires_approval", "profile_max_chars",
         "progress_updates",
@@ -1549,7 +1554,7 @@ _KNOWN_CONFIG_KEYS = {
         "max_subagents", "theme",
         "tool_carry", "tool_carry_chars", "tool_disclosure",
         "tool_index_max_categories", "tool_index_max_names_per_line", "tool_output_max_chars",
-        "tool_policy", "transcription_api_key_env", "transcription_model",
+        "tool_policy", "tool_prune_head", "tool_prune_tail", "tool_prune_threshold", "transcription_api_key_env", "transcription_model",
         "transcription_url", "ui_payload_max_chars", "unicode",
         "update_url", "uploads_keep_days", "verify_after_write",
         "verify_max_bytes", "vision", "windows_task_name",
@@ -4205,26 +4210,17 @@ def _messages_for_wire(messages, url):
     """
     replay = _replay_reasoning_ok(url)
     replay_done = _replay_completed_ok(url)
-    cfg_replay = str(CONFIG["llm"].get("replay_reasoning", True)).strip().lower()
-    replay_loop = bool(
-        replay and (cfg_replay == "always"
-                    or str((_endpoint_facts(url) or {}).get("reasoning") or "") == "on"))
+    # Keep interleaved reasoning_content across every assistant step of the active
+    # tool loop (`i > last_user`) whenever this endpoint accepts reasoning replay
+    # (local and remote alike), so thinking models retain their chain of thought
+    # across multi-step tool loops and keep the server's KV prefix aligned. Prior
+    # completed exchanges (`i < last_user`) still drop reasoning unless
+    # `_replay_completed_ok(url)` is true (`complete_message` or replay="always").
+    replay_loop = bool(replay)
     last_user = -1
     for i, m in enumerate(messages):
         if _operator_user(m):
             last_user = i
-    # Local templates replay only the newest in-flight assistant turn (`active`) so a
-    # 25-call loop does not compound its own thinking; remote thinking endpoints that
-    # require or preserve interleaved reasoning (`reasoning == "on"`) keep every assistant
-    # turn of the active tool loop (`i > last_user`) whole while dropping prior completed
-    # exchanges (`i < last_user`) unless `complete_message` is true.
-    active = -1
-    if not replay_loop:
-        for i, m in enumerate(messages):
-            if (i > last_user and isinstance(m, dict)
-                    and m.get("role") == "assistant"
-                    and m.get("reasoning_content")):
-                active = i
     out = []
     changed = False
     for i, m in enumerate(messages):
@@ -4245,7 +4241,7 @@ def _messages_for_wire(messages, url):
                 else:
                     m = {k: v for k, v in m.items() if k != "reasoning_content"}
                     changed = True
-            elif not replay_loop and i != active:
+            elif not replay_loop:
                 m = {k: v for k, v in m.items() if k != "reasoning_content"}
                 changed = True
         if (isinstance(m, dict) and m.get("role") == "user" and out
@@ -4427,6 +4423,47 @@ def _history_assistant(reply, text):
     if isinstance(rc, str) and rc:
         msg["reasoning_content"] = scrub(rc)
     return msg
+
+
+def _extract_turn_tool_trace(messages, start_idx):
+    """Extract clean, paired assistant(tool_calls) + tool messages from one completed run.
+
+    Persisting the real tool trace in session history lets follow-up turns see exact prior
+    calls and results without synthesizing flat text blocks, while keeping the prefix
+    append-only for server KV caches. Ephemeral harness nudges, private `_` metadata keys,
+    and trailing volatile state footers are stripped before persistence.
+    """
+    if not isinstance(messages, list) or start_idx < 0 or start_idx >= len(messages):
+        return []
+    raw = []
+    for m in messages[start_idx:]:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "assistant" and m.get("tool_calls"):
+            entry = {
+                "role": "assistant",
+                "content": scrub(str(m.get("content") or "")),
+                "tool_calls": copy.deepcopy(m["tool_calls"]),
+            }
+            rc = m.get("reasoning_content")
+            if isinstance(rc, str) and rc:
+                entry["reasoning_content"] = scrub(rc)
+            raw.append(entry)
+        elif role == "tool" and m.get("tool_call_id"):
+            body = str(m.get("content") or "")
+            if _STATE_PREFIX in body:
+                body = body.split("\n\n" + _STATE_PREFIX)[0]
+                if body.startswith(_STATE_PREFIX):
+                    body = ""
+            raw.append({
+                "role": "tool",
+                "tool_call_id": str(m.get("tool_call_id") or ""),
+                "content": scrub(body),
+            })
+    if not raw:
+        return []
+    return _repair_tool_pairing(raw)
 
 
 def _one_json_object(text):
@@ -6669,6 +6706,30 @@ def _trim_tool_for_budget(text, head_chars, label="trimmed"):
             % (keep, label, len(text) - head_chars, pointer))
 
 
+def _prune_tool_middle(text, head_chars=4096, tail_chars=1024, threshold=8192,
+                       label="tool result middle pruned"):
+    """Middle-prune an oversized old tool result while keeping both ends and any spill path.
+
+    Stage-1 context reclamation: preserves the opening structure/headers and the trailing
+    errors or exit status instead of chopping the output down to a 200-char stub.
+    """
+    text = str(text or "")
+    head_chars = max(128, int(head_chars or 4096))
+    tail_chars = max(64, int(tail_chars or 1024))
+    limit = max(int(threshold or 0), head_chars + tail_chars + 64)
+    if len(text) <= limit:
+        return text
+    head = text[:head_chars]
+    tail = text[-tail_chars:]
+    omitted = len(text) - head_chars - tail_chars
+    pointer = ""
+    m = _SPILL_POINTER_RX.search(text)
+    if m and m.group(0) not in head and m.group(0) not in tail:
+        pointer = (" Full result stored at: %s." % m.group(0))
+    return ("%s\n\n[... %s: %d chars omitted ...%s]\n\n%s"
+            % (head, label, omitted, pointer, tail))
+
+
 _SPILLS = []
 # Paths removed ON PURPOSE (a /new reset). The save merges the disk rows back in, so a
 # deliberate removal must be excluded from that merge or it resurrects - the suite caught
@@ -6933,8 +6994,8 @@ def cap_output(name, text, label="output", limit=None, session=None):
         return truncate_middle(text, cap, label)
     rel = f"spill/{path.name}"
     _spill_record(name, rel, text, session)
-    head = int(cap * 0.35)
-    tail = int(cap * 0.35)
+    head = int(cap * 0.40)
+    tail = int(cap * 0.40)
     log.info("[cap] %s: %d chars over the %d cap -> spilled to %s", name, len(text), cap, rel)
     return (text[:head]
             + f"\n... [{label}: {len(text)} chars / {text.count(chr(10)) + 1} lines - the FULL "
@@ -6943,7 +7004,7 @@ def cap_output(name, text, label="output", limit=None, session=None):
               f"with `search_files {{\"pattern\": \"...\", \"path\": \"{rel}\"}}` "
               f"(find_tools reveals it first if it is not in your tool list). Do NOT "
               f"re-run the command to see the middle.] ...{capped_note}\n"
-            + _spill_signal(text, head, len(text) - tail, max(200, cap // 4))
+            + _spill_signal(text, head, len(text) - tail, max(200, int(cap * 0.14)))
             + text[-tail:])
 
 
@@ -7113,7 +7174,7 @@ _TOOL_TIERS = {
     # very tools its task needs; they read pages and indexes, they do not change
     # this machine.
     "fetch_url": "read", "web_search": "read",
-    "write_file": "write", "edit_file": "write", "create_tool": "exec",
+    "write_file": "write", "edit_file": "write", "apply_patch": "write", "create_tool": "exec",
     "memory": "write", "experiment": "write", "render_ui": "read",
     "send_file": "write",
     "shell": "exec", "execute_code": "exec", "schedule": "exec",
@@ -11776,7 +11837,7 @@ def _autobg_reap_at(child, at, jid, limit):
         log.debug("background deadline for %s failed", jid, exc_info=True)
 
 
-def _shell_autobg(command, ctx, threshold, limit=None):
+def _shell_autobg(command, ctx, threshold, limit=None, cwd=None):
     """Background this shell command if it outlives `threshold` seconds; else None.
 
     Fast commands keep their blocking result AND leave nothing behind: the command is
@@ -11809,13 +11870,12 @@ def _shell_autobg(command, ctx, threshold, limit=None):
     shell = make_argv is None
     try:
         try:
-            child, state = spawn(argv, shell, env=_child_env())
+            child, state = spawn(argv, shell, env=_child_env(), cwd=cwd)
         except TypeError:
-            # A host that still carries the pre-2026-12 tools/process.py (an install
-            # update never overwrites tools/): run it the old way rather than losing
-            # auto-background, and say nothing - the missing env scrub is the stale
-            # copy's known gap.
-            child, state = spawn(argv, shell)
+            try:
+                child, state = spawn(argv, shell, env=_child_env())
+            except TypeError:
+                child, state = spawn(argv, shell)
     except OSError as e:
         log.debug("auto-background spawn failed (%s); blocking instead", e)
         return None
@@ -11878,6 +11938,41 @@ def _shell_autobg(command, ctx, threshold, limit=None):
             % (jid, child.pid, log_path, int(threshold),
                " - it will be killed at its %ds ceiling" % int(limit) if kill_at else "",
                jid, jid))
+
+
+def _shell_run_bg(command, ctx, limit=None, cwd=None):
+    """Immediately launch a shell command in the background process table."""
+    proc = REGISTRY.get("process")
+    if not proc:
+        return "ERROR: background execution requires the `process` tool in tools/."
+    mod = getattr(proc["fn"], "__globals__", {})
+    spawn, promote, nxt = (mod.get("spawn_probe"), mod.get("promote_probe"),
+                           mod.get("next_jid"))
+    if not all((spawn, promote, nxt)):
+        return "ERROR: installed tools/process.py does not support background probes."
+    make_argv = (ctx or {}).get("shell_argv")
+    argv = make_argv(command) if make_argv else command
+    shell = make_argv is None
+    try:
+        try:
+            child, state = spawn(argv, shell, env=_child_env(), cwd=cwd)
+        except TypeError:
+            try:
+                child, state = spawn(argv, shell, env=_child_env())
+            except TypeError:
+                child, state = spawn(argv, shell)
+    except OSError as e:
+        return f"ERROR launching background command: {e}"
+    jid = nxt()
+    log_path, _spool = promote(jid, child, state, command)
+    kill_at = (time.time() + float(limit)) if limit else None
+    if kill_at is not None:
+        threading.Thread(target=_autobg_reap_at, args=(child, kill_at, jid, limit),
+                         daemon=True, name="bg-deadline-%s" % jid).start()
+    return ("started %s (pid %s)\nlog: %s\nPoll with process "
+            "{\"action\": \"status\", \"id\": \"%s\"} or "
+            "{\"action\": \"output\", \"id\": \"%s\"}."
+            % (jid, child.pid, log_path, jid, jid))
 
 
 def _windows_pwsh_body(command):
@@ -11966,12 +12061,22 @@ def tool_shell(args, ctx):
     blocked = is_blocked(command)
     if blocked:
         return _blocked_answer(blocked)
+    _cwd = None
+    _raw_cwd = args.get("workdir") or args.get("cwd")
+    if _raw_cwd:
+        _cwd_p = _tool_path(str(_raw_cwd))
+        if not _cwd_p.is_dir():
+            return f"ERROR: workdir {_cwd_p} is not a directory."
+        _cwd = str(_cwd_p)
+    if args.get("run_in_background"):
+        return _shell_run_bg(command, ctx, limit=timeout, cwd=_cwd)
     _ab = int(CONFIG["agent"].get("auto_background_seconds") or 0)
     if _ab and not args.get("wait"):
         # Past the window, the blocking result would hold the turn hostage; the process
         # table takes over and the settled-jobs block closes the loop.
         ab_t0 = time.time()
-        ab = _shell_autobg(command, ctx, _ab, timeout)
+        ab = (_shell_autobg(command, ctx, _ab, timeout, cwd=_cwd) if _cwd
+              else _shell_autobg(command, ctx, _ab, timeout))
         if ab:
             # Charge what the command DID walk before the hand-off: this return skips the
             # charge after run_capture, so without it the slowest walks - the ones that
@@ -11983,12 +12088,6 @@ def tool_shell(args, ctx):
     # One builder for both launch paths (this blocking one, and _shell_autobg via
     # ctx["shell_argv"]): the Windows UTF-8 lever and shell_strict_mode live in it.
     shell_argv = _shell_argv(command)
-    _cwd = None
-    if args.get("cwd"):
-        _cwd_p = _tool_path(str(args["cwd"]))
-        if not _cwd_p.is_dir():
-            return f"ERROR: cwd {_cwd_p} is not a directory."
-        _cwd = str(_cwd_p)
     try:
         scan_t0 = time.time()
         _cwd_kw = {"cwd": _cwd} if _cwd else {}
@@ -14439,6 +14538,302 @@ def tool_edit_file(args, ctx):
             f"--- diff ---\n{diff}" + _v + stale)
 
 
+def _parse_apply_patch(text):
+    """Parse a `*** Begin Patch` ... `*** End Patch` multi-file patch into operations.
+
+    Supports `*** Add File:`, `*** Update File:` (with optional `*** Move to:` and `@@`
+    hunks), and `*** Delete File:`. Returns `(ops, error_str)`.
+    """
+    raw = str(text or "").replace("\r\n", "\n")
+    lines = raw.split("\n")
+    start = next((i for i, ln in enumerate(lines) if ln.strip() == "*** Begin Patch"), -1)
+    if start < 0:
+        return None, "ERROR: patch must start with `*** Begin Patch`."
+    end = next((i for i in range(len(lines) - 1, start, -1)
+                if lines[i].strip() == "*** End Patch"), -1)
+    if end < 0:
+        return None, "ERROR: patch must end with `*** End Patch`."
+    body = lines[start + 1:end]
+    ops = []
+    i = 0
+    while i < len(body):
+        ln = body[i]
+        if not ln.strip():
+            i += 1
+            continue
+        if ln.startswith("*** Add File:"):
+            target = ln[len("*** Add File:"):].strip()
+            if not target:
+                return None, "ERROR: `*** Add File:` is missing a path."
+            i += 1
+            added = []
+            while i < len(body) and not body[i].startswith("*** "):
+                if not body[i].startswith("+"):
+                    return None, (f"ERROR: Add File `{target}` expects `+` lines "
+                                  f"(got {body[i][:40]!r}).")
+                added.append(body[i][1:])
+                i += 1
+            ops.append({"kind": "add", "path": target, "lines": added})
+        elif ln.startswith("*** Delete File:"):
+            target = ln[len("*** Delete File:"):].strip()
+            if not target:
+                return None, "ERROR: `*** Delete File:` is missing a path."
+            i += 1
+            ops.append({"kind": "delete", "path": target})
+        elif ln.startswith("*** Update File:"):
+            target = ln[len("*** Update File:"):].strip()
+            if not target:
+                return None, "ERROR: `*** Update File:` is missing a path."
+            i += 1
+            move_to = None
+            if i < len(body) and body[i].startswith("*** Move to:"):
+                move_to = body[i][len("*** Move to:"):].strip()
+                if not move_to:
+                    return None, f"ERROR: `*** Move to:` under `{target}` is missing a path."
+                i += 1
+            hunks = []
+            cur = None
+            while i < len(body) and not body[i].startswith("*** "):
+                hline = body[i]
+                if hline.startswith("@@"):
+                    if cur is not None:
+                        hunks.append(cur)
+                    cur = []
+                elif hline == "*** End of File":
+                    pass
+                else:
+                    if cur is None:
+                        cur = []
+                    if hline and hline[0] in (" ", "-", "+"):
+                        cur.append((hline[0], hline[1:]))
+                    elif hline == "":
+                        cur.append((" ", ""))
+                    else:
+                        return None, (f"ERROR: Update File `{target}` hunk line must start "
+                                      f"with space, `-`, or `+` (got {hline[:40]!r}).")
+                i += 1
+            if cur is not None:
+                hunks.append(cur)
+            if not hunks and not move_to:
+                return None, f"ERROR: Update File `{target}` has no hunks or Move to."
+            ops.append({"kind": "update", "path": target, "move_to": move_to, "hunks": hunks})
+        else:
+            return None, f"ERROR: unexpected patch directive {ln[:60]!r}."
+    if not ops:
+        return None, "ERROR: patch contains no file operations."
+    return ops, ""
+
+
+def _apply_patch_hunks(lf_text, hunks, label):
+    """Apply parsed `@@` hunks sequentially to `lf_text`. Returns `(new_text, error)`."""
+    lines = lf_text.split("\n")
+    has_trailing_nl = lf_text.endswith("\n")
+    if has_trailing_nl and lines and lines[-1] == "":
+        lines = lines[:-1]
+    for hi, hunk in enumerate(hunks, 1):
+        old_lines = [txt for tag, txt in hunk if tag in (" ", "-")]
+        new_lines = [txt for tag, txt in hunk if tag in (" ", "+")]
+        if not old_lines:
+            lines.extend(new_lines)
+            continue
+        n = len(old_lines)
+        exact = [pos for pos in range(len(lines) - n + 1)
+                 if lines[pos:pos + n] == old_lines]
+        hits = exact
+        if not hits:
+            want_strip = [s.strip() for s in old_lines]
+            hits = [pos for pos in range(len(lines) - n + 1)
+                    if [s.strip() for s in lines[pos:pos + n]] == want_strip]
+        if not hits:
+            return None, (f"ERROR: {label} hunk {hi} did not match any lines. "
+                          f"Re-read the file and include exact surrounding context.")
+        if len(hits) > 1:
+            return None, (f"ERROR: {label} hunk {hi} matched {len(hits)} places. "
+                          f"Include more surrounding context lines to make it unique.")
+        pos = hits[0]
+        lines = lines[:pos] + new_lines + lines[pos + n:]
+    result = "\n".join(lines)
+    if has_trailing_nl or (result and not lf_text):
+        result += "\n"
+    return result, ""
+
+
+def tool_apply_patch(args, ctx):
+    """Apply a multi-file patch (`*** Begin Patch` / `*** End Patch`) atomically.
+
+    Pre-validates every file path, safety gate, and hunk in memory before writing any
+    file, so a rejected patch leaves disk untouched.
+    """
+    patch_text = args.get("input") or args.get("patch") or ""
+    if not isinstance(patch_text, str) or not patch_text.strip():
+        return "ERROR: `input` must be patch text starting with `*** Begin Patch`."
+    ops, err = _parse_apply_patch(patch_text)
+    if err:
+        return err
+    # Phase 1: pre-validate every operation and compute final content in memory.
+    plan = []
+    for op in ops:
+        kind = op["kind"]
+        path = _tool_path(op["path"])
+        if _secret_path(path):
+            return ("REFUSED: %s is a credential file. The model may not edit secrets."
+                    % path)
+        for gate_fn in (_surface_write_gate, _tools_dir_write_gate, _protected_write_gate):
+            refusal = (gate_fn(path, ctx) if gate_fn is _tools_dir_write_gate
+                       else gate_fn(path, "apply_patch", ctx))
+            if refusal:
+                return refusal
+        if kind == "add":
+            if path.exists():
+                return f"ERROR: Add File target already exists: {path}. Use Update File."
+            body = "\n".join(op["lines"]) + ("\n" if op["lines"] else "")
+            for fn in (confirm_gate, lambda t, s, c: _script_write_gate(path, t, s, c)):
+                refusal = fn(body, "apply_patch %s" % path, ctx)
+                if refusal:
+                    return refusal
+            plan.append({"kind": "add", "path": path, "body": body, "enc": "utf-8",
+                         "raw": b"", "before": ""})
+        elif kind == "delete":
+            if not path.is_file():
+                return f"ERROR: Delete File target does not exist: {path}."
+            if CONFIG["agent"].get("confirm_deletes", True):
+                refusal = endpoint_gate("apply_patch delete: %s" % path,
+                                        "delete file", (ctx or {}).get("confirm_cb"))
+                if refusal:
+                    return refusal
+            raw_bytes = path.read_bytes()
+            plan.append({"kind": "delete", "path": path, "raw": raw_bytes})
+        else:
+            if not path.is_file():
+                return f"ERROR: Update File target does not exist: {path}."
+            dest = _tool_path(op["move_to"]) if op.get("move_to") else path
+            if dest != path:
+                if _secret_path(dest):
+                    return ("REFUSED: %s is a credential file. The model may not edit secrets."
+                            % dest)
+                for gate_fn in (_surface_write_gate, _tools_dir_write_gate, _protected_write_gate):
+                    refusal = (gate_fn(dest, ctx) if gate_fn is _tools_dir_write_gate
+                               else gate_fn(dest, "apply_patch", ctx))
+                    if refusal:
+                        return refusal
+            try:
+                if path.stat().st_size > 8 * 1024 * 1024:
+                    return f"ERROR: {path} is over 8 MiB."
+                raw_bytes = path.read_bytes()
+                text, enc = _decode_file_text(raw_bytes)
+            except OSError as e:
+                return f"ERROR reading {path}: {e}"
+            nl = "\r\n" if text.count("\r\n") > text.count("\n") / 2 else "\n"
+            lf_text = text.replace("\r\n", "\n")
+            new_lf, herr = _apply_patch_hunks(lf_text, op["hunks"], str(path))
+            if herr:
+                return herr
+            if new_lf == lf_text and dest == path:
+                return f"ERROR: patch leaves {path} unchanged. No files were written."
+            for fn in (confirm_gate, lambda t, s, c: _script_write_gate(dest, t, s, c)):
+                refusal = fn(new_lf, "apply_patch %s" % dest, ctx)
+                if refusal:
+                    return refusal
+            out_text = new_lf.replace("\n", nl) if nl != "\n" else new_lf
+            plan.append({"kind": "update", "path": path, "dest": dest, "body": out_text,
+                         "lf_before": lf_text, "lf_after": new_lf, "enc": enc,
+                         "raw": raw_bytes})
+    # Phase 2: apply validated operations.
+    reports = []
+    for item in plan:
+        kind = item["kind"]
+        path = item["path"]
+        try:
+            if kind == "add":
+                _note_written(path, ctx)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(path, item["body"], encoding=item["enc"])
+                _changes_capture(path, "apply_patch", ctx, None, existed=False)
+                _receipt_record(path, item["body"], ctx)
+                reports.append(f"A {path}" + verify_note(path))
+            elif kind == "delete":
+                _keep_backup(path, item["raw"])
+                path.unlink()
+                _changes_capture(path, "apply_patch", ctx, item["raw"], existed=True)
+                reports.append(f"D {path}")
+            else:
+                dest = item["dest"]
+                _note_written(dest, ctx)
+                _keep_backup(path, item["raw"])
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(dest, item["body"], encoding=item["enc"])
+                if dest != path and path.exists():
+                    path.unlink()
+                _changes_capture(dest, "apply_patch", ctx,
+                                 item["raw"] if dest == path else None,
+                                 existed=(dest == path))
+                _receipt_record(dest, item["lf_after"], ctx)
+                diff = _edit_diff(item["lf_before"], item["lf_after"], dest)
+                tag = f"R {path} -> {dest}" if dest != path else f"M {dest}"
+                reports.append(f"{tag}\n{diff}" + verify_note(dest))
+        except Exception as e:
+            return (f"ERROR applying patch to {path}: {e}\nApplied before failure:\n"
+                    + "\n".join(reports))
+    return f"OK: applied patch ({len(reports)} file(s))\n" + "\n".join(reports)
+
+
+def _search_files_rg(root, pat, asked_content, max_results, per_file_cap):
+    """Fast ripgrep-backed directory grep when `rg` is installed; returns None on fallback."""
+    rg_bin = shutil.which("rg")
+    if not rg_bin or not asked_content:
+        return None
+    ignores = (".git", "node_modules", "__pycache__", ".venv", "venv", "dist",
+               "build", "target", ".next", ".ssh", ".aws", ".gnupg")
+    argv = [rg_bin, "--no-heading", "--line-number", "--color", "never",
+            "--no-messages", "--max-filesize", "2M", "--sort", "path"]
+    for d in ignores:
+        argv.extend(["-g", f"!{d}/**"])
+    if pat and pat != "*":
+        argv.extend(["-g", pat])
+    argv.extend(["--", str(asked_content), str(root)])
+    try:
+        proc = subprocess.run(
+            argv, capture_output=True, text=True, errors="replace",
+            timeout=30, env=_child_env(), **hidden_proc_kwargs())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode not in (0, 1):
+        # Exit 2 = invalid/unsupported regex syntax for rg; let Python re handle it.
+        return None
+    hits, per_file, capped_files, cap_reached = [], {}, [], False
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) < 3 or not parts[1].isdigit():
+            continue
+        fpath = Path(parts[0])
+        if _secret_path(fpath):
+            continue
+        key = str(fpath)
+        cnt = per_file.get(key, 0)
+        if cnt >= per_file_cap:
+            if key not in capped_files:
+                capped_files.append(key)
+            continue
+        per_file[key] = cnt + 1
+        hits.append(f"{key}:{parts[1]}: {parts[2].strip()[:160]}")
+        if len(hits) >= max_results:
+            cap_reached = True
+            break
+    note = ""
+    if capped_files:
+        _cshown = ", ".join(Path(p).name for p in capped_files[:3])
+        note += ("\n[HARNESS: %d file(s) hit the per-file cap of %d (%s%s); "
+                 "name one directly or raise max_count_per_file to see more.]"
+                 % (len(capped_files), per_file_cap, _cshown,
+                    ", ..." if len(capped_files) > 3 else ""))
+    if cap_reached:
+        note += ("\n[HARNESS: stopped at the max_results cap of %d; the rest of the "
+                 "tree was NOT searched. Narrow path/pattern or raise max_results.]"
+                 % max_results)
+    body = "\n".join(hits) if hits else "No matches."
+    return body + note
+
+
 def tool_search_files(args, ctx):
     """Find files by name glob and/or content regex (the predecessor harness's search_files).
 
@@ -14526,6 +14921,12 @@ def tool_search_files(args, ctx):
     hits, content_hits, skipped_big = [], [], []
     skipped_special = []
     capped_files, cap_reached = [], False
+    # Fast ripgrep path when grepping a directory with an explicit `content` regex and no
+    # large/special files need custom Python walk notes. Fall back cleanly on any mismatch.
+    if asked_content and content_re is not None:
+        _rg_fast = _search_files_rg(root, pat, asked_content, max_results, per_file_cap)
+        if _rg_fast is not None and _rg_fast != "No matches.":
+            return _rg_fast
     try:
         for dirpath, dirnames, filenames in os.walk(root):
             # Deterministic order: the same search must return the same page on every
@@ -19445,7 +19846,7 @@ def tool_experiment(args, ctx):
 #   * the last file write was never read back or re-checked.
 # It stays silent when it cannot tell (see _is_mutation): a warning that cries
 # wolf is worse than no warning at all.
-MUTATING_TOOLS = {"write_file", "edit_file", "create_tool"}
+MUTATING_TOOLS = {"write_file", "edit_file", "apply_patch", "create_tool"}
 
 # Tool results that say the call did NOT RUN: the authority gates (plan mode, a
 # tool_policy deny, the scan budget), the confirmation gate's refusal, the dedupe refusal
@@ -20449,14 +20850,17 @@ def _git_worktree_diff_and_cleanup(repo_root, wt_dir):
     return summary
 
 
-def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read", worktree=False):
+def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read",
+                      worktree=False, fork=False):
     """One child run, always returning a parseable result. Never raises (except /stop).
 
     The child gets the SUBAGENT prompt, a wall-clock cap of its own, its own model when
     asked, and anything it leaves behind (typed result + cost) is returned to the parent.
     `capabilities` is the ceiling the child runs under; read is the default because a
     hallucinating child with shell is the likelier incident, and the parent can ask for
-    write or full when the task genuinely needs it.
+    write or full when the task genuinely needs it. `fork=True` inherits the parent's exact
+    system prompt, model, and conversation prefix up to the last completed step so the
+    server reuses the warm KV cache.
     """
     key = "sub-%d-%d" % (int(time.time()), next(_SUB_KEYS))
     # Snapshot the parent's window BEFORE the child runs on this thread and overwrites
@@ -20466,11 +20870,18 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read", w
     # sent names only what it may call (see select_tool_schemas). The exec-time refusal
     # stays underneath: a model can still spell a name that is not in the list.
     _SUB_CAPS[key] = str(capabilities or "read").strip().lower()
-    inherited = model or CONFIG["agent"].get("subagent_model") or ctx.get("model")
+    _parent_sk = str((ctx or {}).get("session_key") or "")
+    with _FORK_SNAPSHOTS_LOCK:
+        _fork_snap = copy.deepcopy(_FORK_SNAPSHOTS.get(_parent_sk)) if (fork and _parent_sk) else None
+    if _fork_snap:
+        # Pin the parent's exact model so the forked prefix hits the same KV cache.
+        inherited = _fork_snap.get("model") or ctx.get("model")
+    else:
+        inherited = model or CONFIG["agent"].get("subagent_model") or ctx.get("model")
     if inherited:
         AGENT.model_overrides[key] = inherited
     child_url = _routed_endpoint_url(inherited)
-    sub_src = "sub:" + " ".join(str(task).split())[:24]
+    sub_src = ("fork:" if _fork_snap else "sub:") + " ".join(str(task).split())[:24]
     body = task + _SUBAGENT_RESULT_CONTRACT
     if context:
         body = ("[shared context for every task in this batch]\n%s\n\n%s"
@@ -20516,14 +20927,18 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read", w
         if _stop is not None and _stop.is_set():
             answer = "🛑 Stopped before this sub-agent began."
         else:
+            _child_sp = (_fork_snap["system_prompt"] if _fork_snap
+                         else build_system_prompt(
+                             subagent=True,
+                             compact=AGENT._prompt_profile(probe=False)))
+            _child_init = _fork_snap["messages"] if _fork_snap else None
             with _delegate_gate(child_url, _stop):
                 answer = AGENT.run(key, body,
                                    depth=ctx.get("depth", 0) + 1,
                                    source=sub_src,
                                    cancel_event=_stop,
-                                   system_prompt=build_system_prompt(
-                                       subagent=True,
-                                       compact=AGENT._prompt_profile(probe=False)),
+                                   system_prompt=_child_sp,
+                                   initial_messages=_child_init,
                                    max_seconds=(cap or None),
                                    capabilities=capabilities,
                                    **_relay_callbacks(ctx, sub_src))
@@ -20555,7 +20970,7 @@ def _run_delegate_one(task, context, model, timeout, ctx, capabilities="read", w
     return out
 
 
-def _run_delegate_batch(items, context, ctx, capabilities="read", worktree=False):
+def _run_delegate_batch(items, context, ctx, capabilities="read", worktree=False, fork=False):
     """Run a slice batch in parallel, sized to the endpoint's own slots, ordered out.
 
     This pool is per CALL; every child also passes the process-wide `_delegate_gate`,
@@ -20590,7 +21005,8 @@ def _run_delegate_batch(items, context, ctx, capabilities="read", worktree=False
         futs = {pool.submit(_run_delegate_one, str(it.get("task")), context,
                             it.get("model"), it.get("timeout_seconds"), ctx,
                             capabilities,
-                            bool(it.get("worktree") if "worktree" in it else worktree)): i
+                            bool(it.get("worktree") if "worktree" in it else worktree),
+                            bool(it.get("fork") if "fork" in it else fork)): i
                 for i, it in enumerate(clean)}
         try:
             for fut in as_completed(futs, timeout=_batch_to):
@@ -20643,15 +21059,18 @@ def tool_delegate_task(args, ctx):
                 % capabilities)
     context = str(args.get("context") or "").strip()
     worktree = bool(args.get("worktree"))
+    fork = bool(args.get("fork"))
     items = args.get("tasks")
     if isinstance(items, list) and items:
-        return _run_delegate_batch(items, context, ctx, capabilities, worktree=worktree)
+        return _run_delegate_batch(items, context, ctx, capabilities,
+                                   worktree=worktree, fork=fork)
     task = str(args.get("task") or "").strip()
     if not task:
         return ("ERROR: give `task` (one self-contained instruction) or `tasks` "
                 "(a batch sharing the top-level `context`).")
     return _run_delegate_one(task, context, args.get("model"),
-                             args.get("timeout_seconds"), ctx, capabilities, worktree=worktree)
+                             args.get("timeout_seconds"), ctx, capabilities,
+                             worktree=worktree, fork=fork)
 
 
 # Background learning curator — asynchronous post-turn and pre-compaction memory/skill
@@ -21107,6 +21526,43 @@ def _build_compaction_handoff(evicted, key=None, max_chars=1200):
     if len(block) > max_chars:
         block = block[:max_chars].rstrip() + "..."
     return block
+
+
+def _llm_compaction_summary(evicted, key=None, max_chars=2400):
+    """Optional LLM-generated `<compaction>` checkpoint using `agent.compaction_model`.
+
+    Runs only when `agent.compaction_model` is explicitly configured (e.g. an auxiliary
+    local model) and falls back cleanly to `_build_compaction_handoff` on any failure.
+    """
+    if not evicted or not CONFIG["agent"].get("compaction_summary", True):
+        return ""
+    model = str(CONFIG["agent"].get("compaction_model") or "").strip()
+    if not model:
+        return ""
+    excerpt = _curator_format_slice(evicted, max_chars=12000)
+    if not excerpt:
+        return ""
+    prompt_msgs = [
+        {"role": "system", "content": (
+            "Summarize the evicted conversation turns into a concise, factual compaction "
+            "checkpoint. Cover: user goals, verified facts and file paths, edits or commands "
+            "completed, errors or blockers, and open next steps. Plain bullets only; never "
+            "invent details not present in the transcript.")},
+        {"role": "user", "content": excerpt},
+    ]
+    try:
+        reply = AGENT._chat(prompt_msgs, model=model, use_tools=False,
+                            max_tokens=1024, session_key=None)
+        summary = scrub(str((reply or {}).get("content") or "").strip())
+        if not summary:
+            return ""
+        if len(summary) > max_chars:
+            summary = summary[:max_chars].rstrip() + "..."
+        return "<compaction>\n" + summary + "\n</compaction>"
+    except Exception:
+        log.debug("[%s] LLM compaction summary failed; using deterministic handoff",
+                  key, exc_info=True)
+        return ""
 
 
 def schedule_curator(session_key, user_text="", hist=None, compact_slice=None,
@@ -23623,15 +24079,13 @@ CORE_TOOLS = {
     "shell": {
         "fn": tool_shell,
         "schema": _schema(
-            "Run a shell command on this machine (bash on POSIX, PowerShell on "
-            "Windows). Fresh shell per call; use absolute paths or cd.",
-            {"command": {"type": "string", "description": "Shell command to run"},
-             "timeout": {"type": "integer",
-                         "description": "Timeout seconds (default: config)"},
-             "wait": {"type": "boolean",
-                      "description": "Block past auto_background_seconds"},
-             "raw": {"type": "boolean",
-                     "description": "Return undigested output"}},
+            "Run shell command (bash/PowerShell). Fresh shell; pass workdir.",
+            {"command": {"type": "string", "description": "Command"},
+             "workdir": {"type": "string", "description": "Working dir"},
+             "timeout": {"type": "integer", "description": "Timeout s"},
+             "run_in_background": {"type": "boolean", "description": "Detach, return job id"},
+             "wait": {"type": "boolean", "description": "Block past auto_bg"},
+             "raw": {"type": "boolean", "description": "Undigested output"}},
             ["command"]),
     },
     "execute_code": {
@@ -23660,6 +24114,13 @@ CORE_TOOLS = {
                                                 "replace_all": {"type": "boolean"}},
                                  "required": ["old_string", "new_string"]}}},
             ["path"]),
+    },
+    "apply_patch": {
+        "fn": tool_apply_patch,
+        "schema": _schema(
+            "Multi-file patch (*** Begin Patch / *** End Patch): Add/Update/Delete File, @@ hunks; pre-validates before writing.",
+            {"input": {"type": "string", "description": "Patch text"}},
+            ["input"]),
     },
     "search_files": {
         "fn": tool_search_files,
@@ -23807,25 +24268,19 @@ CORE_TOOLS = {
     "delegate_task": {
         "fn": tool_delegate_task,
         "schema": _schema(
-            "Spawn a sub-agent for a self-contained subtask; returns a TYPED "
-            "verdict (status, summary, evidence, blockers, followups). Pass "
-            "`task` for one job or `tasks` + shared `context` in parallel. No "
-            "nested sub-agents.",
-            {"task": {"type": "string",
-                      "description": "Task: target, change, acceptance"},
-             "context": {"type": "string",
-                         "description": "Shared goal/contract for `tasks`"},
+            "Spawn sub-agent; returns TYPED verdict (status, summary, evidence, "
+            "blockers, followups). Pass `task` or `tasks` + `context`. No nesting.",
+            {"task": {"type": "string", "description": "Target, change, acceptance"},
+             "context": {"type": "string", "description": "Shared context for `tasks`"},
              "tasks": {"type": "array",
                        "description": "Batch of {task, name?, model?, timeout_seconds?}",
                        "items": {"type": "object"}},
-             "model": {"type": "string",
-                       "description": "Child model override"},
-             "timeout_seconds": {"type": "integer",
-                                 "description": "Child timeout seconds"},
+             "model": {"type": "string", "description": "Model override"},
+             "timeout_seconds": {"type": "integer", "description": "Timeout s"},
              "capabilities": {"type": "string", "enum": ["read", "write", "full"],
                               "description": "read (default), write, or full"},
-             "worktree": {"type": "boolean",
-                          "description": "Isolate edits in a temp git worktree"}},
+             "worktree": {"type": "boolean", "description": "Temp git worktree"},
+             "fork": {"type": "boolean", "description": "Inherit parent prefix (KV cache)"}},
             []),
     },
     "memory": {
@@ -23888,15 +24343,12 @@ CORE_TOOLS = {
     "ask_user": {
         "fn": tool_ask_user,
         "schema": _schema(
-            "Ask the operator one question and WAIT (unanswered stops the run). "
-            "Only for operator decisions or true ambiguity, never for "
-            "tool-checkable facts or whether to finish the job.",
-            {"question": {"type": "string",
-                          "description": "Plain question with context"},
+            "Ask operator one question and WAIT (unanswered stops run). "
+            "Only for operator decisions or real ambiguity.",
+            {"question": {"type": "string", "description": "Question with context"},
              "options": {"type": "array", "items": {"type": "string"},
-                         "description": "Short numbered choices, best first (max 8)"},
-             "timeout": {"type": "string",
-                         "description": "e.g. '5m'; omit for default"}},
+                         "description": "Choices, best first (max 8)"},
+             "timeout": {"type": "string", "description": "e.g. '5m'"}},
             ["question"]),
     },
     "skill": {
@@ -25487,7 +25939,7 @@ def annotate_repeat_read(name, args, out, ctx):
 # tokens of schema - which is why the gate's static ceiling moved from 5,400 to 5,600 on
 # 2026-12-07 (5,566 measured; the operator's call).
 _DEFAULT_CORE = ("shell", "execute_code", "read_file", "search_files",
-                 "write_file", "edit_file", "plan",
+                 "write_file", "edit_file", "apply_patch", "plan",
                  "skill", "memory", "web_search",
                  "fetch_url", "find_tools", "ask_user")
 
@@ -25540,14 +25992,18 @@ def _skill_granted(skill, session_key):
 def disclosure_on():
     """Whether the payload hides non-core tools behind find_tools.
 
-    ON by default so the fixed prompt carries the 13 core schemas while the rest reveal
-    on demand (find_tools or direct call). Even when configured False, windows <=
-    COMPACT_PROMPT_WINDOW still disclose so static schemas do not crowd small contexts.
-    A thread with no envelope marker reads CONFIG["agent"]["tool_disclosure"].
+    ON by default so the fixed prompt carries the core schemas while the rest reveal
+    on demand (find_tools or direct call). Set `tool_disclosure: "auto"` to disclose
+    on windows <= 32,768 tokens and send a cache-stable full registry on larger
+    windows. Even when configured False, windows <= COMPACT_PROMPT_WINDOW still
+    disclose so static schemas do not crowd small contexts.
     """
-    if bool(CONFIG["agent"].get("tool_disclosure")):
-        return True
+    raw = CONFIG["agent"].get("tool_disclosure")
     win = int(_active_env()[0] or 0)
+    if isinstance(raw, str) and raw.strip().lower() == "auto":
+        return not (win and win > 32768)
+    if bool(raw):
+        return True
     return bool(win and win <= COMPACT_PROMPT_WINDOW)
 
 
@@ -25680,6 +26136,8 @@ def visible_tool_names(session_key=None, disclose=None):
 # "read" | "write" | "full"). See select_tool_schemas.
 _SUB_CAPS = {}
 _SUB_TOOL_ALLOWLIST = {}
+_FORK_SNAPSHOTS = {}
+_FORK_SNAPSHOTS_LOCK = threading.Lock()
 
 
 # Operator-facing doors a delegated sub-agent cannot use (no operator is attached to
@@ -26827,7 +27285,7 @@ def context_files_block(cwd=None):
     rows = _context_files(cwd)
     if not rows:
         return ""
-    limit = int(CONFIG["agent"].get("context_files_max_chars") or 4000)
+    limit = int(CONFIG["agent"].get("context_files_max_chars") or 16000)
     budget = limit
     parts = []
     for p, text in rows:
@@ -27646,7 +28104,7 @@ _TOUCHED = {}                     # session key -> {realpath: "R"|"W"|"RW"}
 _TOUCHED_LOCK = threading.Lock()
 _TOUCHED_MAX = 20
 _READ_TOOLS = ("read_file", "search_files", "skill", "list_tools", "find_tools")
-_WRITE_TOOLS = ("write_file", "edit_file", "create_tool")
+_WRITE_TOOLS = ("write_file", "edit_file", "apply_patch", "create_tool")
 
 
 def _touch_files(key, name, args):
@@ -29313,18 +29771,18 @@ class Agent:
         tokens, ~77 s at 23k, growing with the session). Trimming by one
         exchange at a time pays that cost on every single message; cutting back
         to half once the limit is passed pays it once per ~10 exchanges.
+        Counts user exchanges rather than raw message pairs so multi-tool turns
+        persisted in history are never cut mid-session prematurely.
         """
         hist = self._history(key)
-        keep = max(4, mem_limit_exchanges("history_exchanges", 20) * 2)
-        if len(hist) <= keep:
+        max_exchanges = max(2, mem_limit_exchanges("history_exchanges", 20))
+        user_idxs = [i for i, m in enumerate(hist)
+                     if isinstance(m, dict) and m.get("role") == "user"]
+        if len(user_idxs) <= max_exchanges:
             return
-        target = max(4, keep // 2)
         before = len(hist)
-        cut = max(0, before - target)
-        # Never cut inside a tool round or leave an orphan assistant/tool turn at index 0:
-        # advance to the next user boundary when one exists ahead of the tail exchange.
-        while cut < before - 1 and hist[cut].get("role") != "user":
-            cut += 1
+        drop_users = max(1, len(user_idxs) - max(2, max_exchanges // 2))
+        cut = user_idxs[min(drop_users, len(user_idxs) - 1)]
         if cut <= 0:
             return
         dropped = list(hist[:cut])
@@ -30180,28 +30638,33 @@ class Agent:
         # The transcript copy is written per dropped block, inside _drop_oldest_block,
         # Where the cut's span is known (this used to write the whole
         # live conversation before the shrink, whether or not anything was dropped).
-        if key:
-            _st = run_state(key, create=True)
-            _st["compactions"] = int(_st.get("compactions") or 0) + 1
-        low = _cut_target(budget, 0.6)
-        # 1) shrink old tool outputs. The cut stays RECOVERABLE: the original goes to
-        # the transcript, a cut spill keeps its pointer, and the call is registered
-        # elided so a re-run is served once instead of refused as "nothing has changed".
-        # It used to overwrite the message in place with no record at all.
+        # 1) Stage-1 soft middle-prune of oversized old tool results before evicting any
+        # conversation turns. Keeps head + tail + spill pointer so the model retains
+        # structure and error tails instead of losing old tool results to 200-char stubs.
+        _p_thresh = max(512, int(CONFIG["agent"].get("tool_prune_threshold") or 8192))
+        _p_head = max(256, int(CONFIG["agent"].get("tool_prune_head") or 4096))
+        _p_tail = max(128, int(CONFIG["agent"].get("tool_prune_tail") or 1024))
+        if budget < 6000:
+            _p_thresh = min(_p_thresh, 1024)
+            _p_head = min(_p_head, 400)
+            _p_tail = min(_p_tail, 160)
         for m in messages[1:-6]:
-            if m.get("role") == "tool" and len(m.get("content") or "") > 500:
+            if m.get("role") == "tool" and len(m.get("content") or "") > _p_thresh:
                 _orig = str(m.get("content") or "")
                 if key:
                     self._save_transcript(key, [{"role": "tool", "content": _orig}],
                                           "trim")
                     _remember_elided_tool(key, messages, m)
-                m["content"] = _trim_tool_for_budget(_orig, 200, "trimmed")
-        # 2) drop oldest blocks, stopping before the next user message.
-        # Drop until under LOW water, not merely to 8 messages: stopping
-        # early leaves the payload over budget, so the next turn compacts
-        # again and re-prefills the whole conversation (the cost this whole
-        # design exists to avoid). `_drop_oldest_block` refuses once only
-        # the newest exchange is left.
+                m["content"] = _prune_tool_middle(_orig, _p_head, _p_tail, _p_thresh)
+        if self._conversation_token_est(messages) <= budget:
+            return messages
+        # 2) Stage-2 deep compaction: drop oldest blocks down to LOW water so one prefix
+        # reset buys many turns of headroom. `_drop_oldest_block` refuses once only the
+        # newest exchange is left.
+        if key:
+            _st = run_state(key, create=True)
+            _st["compactions"] = int(_st.get("compactions") or 0) + 1
+        low = _cut_target(budget, 0.6)
         total = self._conversation_token_est(messages)
         _evicted = []
         while total > low:
@@ -30211,16 +30674,28 @@ class Agent:
             if removed is None:
                 break
             total -= removed
+        # 3) Last-resort trim if a single giant exchange still exceeds budget after eviction.
+        if self._conversation_token_est(messages) > budget:
+            for m in messages[1:-6]:
+                if m.get("role") == "tool" and len(m.get("content") or "") > 500:
+                    _orig = str(m.get("content") or "")
+                    if key:
+                        self._save_transcript(key, [{"role": "tool", "content": _orig}],
+                                              "trim")
+                        _remember_elided_tool(key, messages, m)
+                    m["content"] = _trim_tool_for_budget(_orig, 200, "trimmed")
         if _evicted and key:
-            # Attach a concise structured handoff block to the elision marker so the
-            # model retains goals, prior conclusions, and open work without re-reading
-            # the full transcript.
-            handoff = _build_compaction_handoff(_evicted, key=key)
+            # Attach a concise structured checkpoint (optional LLM summary via
+            # agent.compaction_model, falling back to deterministic handoff) to the
+            # elision marker so the model retains goals, conclusions, and open work.
+            handoff = (_llm_compaction_summary(_evicted, key=key)
+                       or _build_compaction_handoff(_evicted, key=key))
             if (handoff and len(messages) > 1 and isinstance(messages[1], dict)
                     and str(messages[1].get("content") or "").startswith(ELISION_MARKERS)):
                 cur_note = str(messages[1].get("content") or "")
-                if "[compaction handoff]" in cur_note:
-                    cur_note = cur_note.split("[compaction handoff]")[0].rstrip()
+                for _tag in ("[compaction handoff]", "<compaction>"):
+                    if _tag in cur_note:
+                        cur_note = cur_note.split(_tag)[0].rstrip()
                 updated_note = cur_note + "\n" + handoff
                 messages[1]["content"] = updated_note
                 _hist = (self.histories or {}).get(key)
@@ -31510,7 +31985,8 @@ class Agent:
             reasoning_cb=None,
             ask_door=None, source="main", send_file_cb=None, render_ui_cb=None,
             lane=None,
-            system_prompt=None, max_seconds=None, max_steps=None, max_turns=None,
+            system_prompt=None, initial_messages=None,
+            max_seconds=None, max_steps=None, max_turns=None,
             capabilities="full"):
         """Run the agent until a final answer or max_turns. Returns the answer.
         rich_content: optional OpenAI-style content list (text + images) that
@@ -31614,14 +32090,23 @@ class Agent:
             messages = [{"role": "system",
                          "content": system_prompt or self._session_system_prompt(
                              session_key, compact=self._prompt_profile())}]
-            messages += hist
-            if messages and messages[-1].get("role") == "user":
-                messages[-1] = {**messages[-1], "_operator": True}
+            if initial_messages:
+                messages.extend(copy.deepcopy(initial_messages))
+                messages.append({"role": "user", "content": user_text,
+                                 "_operator": True})
+            else:
+                messages += hist
+                if messages and messages[-1].get("role") == "user":
+                    messages[-1] = {**messages[-1], "_operator": True}
             # Carried tool results ride immediately before the CURRENT operator
-            # request, not at index 1: at index 1 they changed the whole conversation
-            # prefix on every run, and the endpoint re-read all of it. Here the older
-            # history stays byte-identical and only the new tail is prefilled.
-            _carried = tool_carry_begin(session_key)
+            # request when the session does not already carry persisted tool turns in
+            # `hist`. When `persist_tool_history` is on and real tool turns are present,
+            # skip injecting a duplicate synthetic carry block so the prefix stays
+            # append-only and KV-cache friendly across turns.
+            _has_persisted_tools = bool(
+                CONFIG["agent"].get("persist_tool_history", True)
+                and any(isinstance(m, dict) and m.get("role") == "tool" for m in hist))
+            _carried = "" if _has_persisted_tools else tool_carry_begin(session_key)
             if _carried:
                 _at = next((i for i in range(len(messages) - 1, 0, -1)
                             if _operator_user(messages[i])), len(messages))
@@ -31630,6 +32115,7 @@ class Agent:
             if rich_content is not None:
                 messages[-1] = {"role": "user", "content": rich_content,
                                 "_operator": True}
+            _turn_msg_start = len(messages)
             ctx = {"shell": lambda c, **kw: tool_shell({"command": c, **kw}, ctx),
                    # A drop-in tool that starts its OWN process needs two things the shell
                    # tool already had: the box's real shell (measured 2026-09-25: `process`
@@ -32318,6 +32804,12 @@ class Agent:
                             answer = _annotate_done_unverified(answer, _done_reasons)
                         if _dropped_answers:
                             answer = "\n\n".join(_dropped_answers + [answer])
+                        if depth == 0 and CONFIG["agent"].get("persist_tool_history", True):
+                            _last_op = max(
+                                (idx for idx, msg in enumerate(messages)
+                                 if _operator_user(msg)),
+                                default=_turn_msg_start - 1)
+                            hist.extend(_extract_turn_tool_trace(messages, _last_op + 1))
                         hist.append(_history_assistant(reply, scrub(answer)))
                         return scrub(answer)
 
@@ -32368,6 +32860,16 @@ class Agent:
                         messages[-1] = turn
                     else:
                         messages.append(turn)
+                    # Snapshot the completed prefix BEFORE this tool batch so a forked
+                    # sub-agent (`delegate_task` with `fork=True`) can inherit the exact
+                    # system prompt, model, and history prefix for server KV-cache reuse.
+                    if session_key:
+                        with _FORK_SNAPSHOTS_LOCK:
+                            _FORK_SNAPSHOTS[str(session_key)] = {
+                                "system_prompt": messages[0].get("content", "") if messages else "",
+                                "model": model,
+                                "messages": copy.deepcopy(messages[1:-1]) if len(messages) > 2 else [],
+                            }
 
                     if cancel_event and cancel_event.is_set():
                         # The stop landed while the model was replying. Executing its tool
@@ -32708,6 +33210,12 @@ class Agent:
                             status = ("infra" if isinstance(e, InfraError)
                                       else "error")
                         status = status if status != "ok" else "budget"
+                        if depth == 0 and CONFIG["agent"].get("persist_tool_history", True):
+                            _last_op = max(
+                                (idx for idx, msg in enumerate(messages)
+                                 if _operator_user(msg)),
+                                default=_turn_msg_start - 1)
+                            hist.extend(_extract_turn_tool_trace(messages, _last_op + 1))
                         hist.append(_history_assistant(reply, scrub(answer)))
                         _back = ("" if depth else
                                  "\n\nSend 'continue' and I'll carry on from here.")
@@ -32741,6 +33249,9 @@ class Agent:
                 usage["compactions"] = int((run_state(session_key) or {}).get("compactions") or 0)
                 self.last_usage[session_key] = usage
                 self.live_usage.pop(session_key, None)
+                if session_key:
+                    with _FORK_SNAPSHOTS_LOCK:
+                        _FORK_SNAPSHOTS.pop(str(session_key), None)
                 if source == "main":
                     checkpoint_commit_turn(session_key, user_text=user_text)
                 self._save(session_key)
@@ -32835,11 +33346,11 @@ class Agent:
                 pass
 
     def undo(self, session_key, n=1):
-        """Remove the last N user turns (and their answers) from history."""
+        """Remove the last N user turns (and their tool/assistant replies) from history."""
         hist = self._history(session_key)
         removed = 0
         for _ in range(n):
-            while hist and hist[-1].get("role") == "assistant":
+            while hist and hist[-1].get("role") in ("assistant", "tool"):
                 hist.pop()
             if hist and hist[-1].get("role") == "user":
                 hist.pop()
@@ -32895,7 +33406,7 @@ class Agent:
     def pop_last_user(self, session_key):
         """Remove and return the last user message (for /retry)."""
         hist = self._history(session_key)
-        while hist and hist[-1].get("role") == "assistant":
+        while hist and hist[-1].get("role") in ("assistant", "tool"):
             hist.pop()
         if hist and hist[-1].get("role") == "user":
             text = hist.pop()["content"]

@@ -516,11 +516,11 @@ See tests/test_endpoint_surface.py for the learning rules themselves.
                                                    "arguments": "{}"}}]},
                      {"role": "tool", "tool_call_id": "b", "content": "r2"}]
             _wire = _wf([{**m} for m in _loop], "")
-            check(_wire[1].get("reasoning_content") is None,
-                  "an older in-flight call's reasoning is dropped, so the loop cannot "
-                  "compound its own thinking", _wire[1].get("reasoning_content"))
+            check(_wire[1].get("reasoning_content") == "OLD" * 200,
+                  "an older in-flight call's reasoning stays whole across the active loop",
+                  _wire[1].get("reasoning_content"))
             check(_wire[3].get("reasoning_content") == "NEW" * 200,
-                  "...while the newest in-flight call is replayed whole",
+                  "...and the newest in-flight call is replayed whole",
                   len(_wire[3].get("reasoning_content") or ""))
             fb.CONFIG["llm"]["replay_reasoning"] = "always"
             _aged = _wf([{**m} for m in _both], "")

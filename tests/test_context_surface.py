@@ -630,6 +630,91 @@ is small, otherwise at the idle flush when the cache is cold.
             check(any("synthetic nudge" in str(m.get("content"))
                       for m in nudged),
                   "the nudge stays too; only its preceding step is dropped", nudged)
+
+            # ---- Stage-1 middle-pruning and persisted tool history ----------------
+            big_res = "HEAD-" + ("a" * 6000) + " spill/abc12345.txt " + ("z" * 4000) + "-TAIL"
+            pruned = fb._prune_tool_middle(big_res, head_chars=500, tail_chars=200,
+                                           threshold=1000)
+            check(pruned.startswith("HEAD-") and pruned.endswith("-TAIL")
+                  and "tool result middle pruned" in pruned
+                  and "spill/abc12345.txt" in pruned,
+                  "_prune_tool_middle keeps head, tail, marker, and spill pointer",
+                  pruned[:120])
+
+            # Stage-1 pruning alone avoids evicting turns when it brings payload under budget
+            stage1 = [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": "", "tool_calls": [_tc("p1")]},
+                {"role": "tool", "tool_call_id": "p1", "content": "BEGIN-" + ("x" * 14000) + "-END"},
+                {"role": "assistant", "content": "done 1"},
+                {"role": "user", "content": "turn 2"},
+                {"role": "assistant", "content": "done 2"},
+                {"role": "user", "content": "turn 3"},
+                {"role": "assistant", "content": "done 3"},
+                {"role": "user", "content": "turn 4"},
+            ]
+            A._context_budget = lambda _k=None, _ep=None: 2200
+            A._compact(stage1, "stage1-key")
+            check(len(stage1) == 10 and "tool result middle pruned" in stage1[3]["content"]
+                  and stage1[3]["content"].startswith("BEGIN-")
+                  and stage1[3]["content"].endswith("-END"),
+                  "Stage-1 soft middle-prune brings payload under budget without evicting turns",
+                  (len(stage1), stage1[3]["content"][:80]))
+
+            # _extract_turn_tool_trace strips volatile state footers and keeps paired tool turns
+            raw_turn = [
+                {"role": "user", "content": "do x", "_operator": True},
+                {"role": "assistant", "content": "", "tool_calls": [_tc("t1")]},
+                {"role": "tool", "tool_call_id": "t1",
+                 "content": "clean output\n\n" + fb._STATE_PREFIX + " ephemeral"},
+                {"role": "assistant", "content": "final answer"},
+            ]
+            trace = fb._extract_turn_tool_trace(raw_turn, 1)
+            check(len(trace) == 2 and trace[0]["role"] == "assistant"
+                  and trace[1]["role"] == "tool"
+                  and trace[1]["content"] == "clean output",
+                  "_extract_turn_tool_trace preserves paired tool turns without state footers",
+                  trace)
+
+            # undo() and pop_last_user() unwind cleanly across persisted tool turns
+            A.histories["u-tools"] = [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "user", "content": "second"},
+                {"role": "assistant", "content": "", "tool_calls": [_tc("u1")]},
+                {"role": "tool", "tool_call_id": "u1", "content": "out"},
+                {"role": "assistant", "content": "a2"},
+            ]
+            check(A.undo("u-tools", 1) == 1 and len(A.histories["u-tools"]) == 2,
+                  "undo() removes persisted assistant+tool turns cleanly back to user turn",
+                  A.histories["u-tools"])
+            A.histories["p-tools"] = [
+                {"role": "user", "content": "retry me"},
+                {"role": "assistant", "content": "", "tool_calls": [_tc("u2")]},
+                {"role": "tool", "tool_call_id": "u2", "content": "out"},
+                {"role": "assistant", "content": "a"},
+            ]
+            check(A.pop_last_user("p-tools") == "retry me" and A.histories["p-tools"] == [],
+                  "pop_last_user() unwinds persisted tool turns cleanly",
+                  A.histories["p-tools"])
+
+            # Optional LLM compaction summary via agent.compaction_model
+            _saved_cm = fb.CONFIG["agent"].get("compaction_model")
+            _saved_chat = fb.AGENT._chat
+            try:
+                fb.CONFIG["agent"]["compaction_model"] = "aux"
+                fb.AGENT._chat = lambda msgs, **kw: {"role": "assistant",
+                                                     "content": "- Goal: test\n- Done: ok"}
+                llm_sum = fb._llm_compaction_summary(
+                    [{"role": "user", "content": "fix bug"},
+                     {"role": "assistant", "content": "fixed"}], key="ck")
+                check(llm_sum.startswith("<compaction>") and "- Goal: test" in llm_sum,
+                      "_llm_compaction_summary wraps compaction_model summary in <compaction>",
+                      llm_sum)
+            finally:
+                fb.CONFIG["agent"]["compaction_model"] = _saved_cm
+                fb.AGENT._chat = _saved_chat
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 

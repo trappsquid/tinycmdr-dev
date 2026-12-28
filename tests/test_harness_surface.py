@@ -520,6 +520,63 @@ produces on a real box.
                   and "fix the REGION" in out,
                   "a broken edit shows the region and the pre-image", out[-300:])
 
+            # ---------------------------------------------------------- apply_patch
+            ap_a = workdir / "ap_a.txt"
+            ap_b = workdir / "ap_b.txt"
+            ap_a.write_text("line1\nline2\nline3\n", encoding="utf-8")
+            good_patch = (
+                "*** Begin Patch\n"
+                f"*** Update File: {ap_a}\n"
+                "@@\n"
+                " line1\n"
+                "-line2\n"
+                "+LINE_TWO\n"
+                " line3\n"
+                f"*** Add File: {ap_b}\n"
+                "+created by patch\n"
+                "*** End Patch\n"
+            )
+            ap_out = fb.tool_apply_patch({"input": good_patch}, dict(ctx))
+            check(ap_out.startswith("OK: applied patch (2 file(s))")
+                  and ap_a.read_text(encoding="utf-8") == "line1\nLINE_TWO\nline3\n"
+                  and ap_b.read_text(encoding="utf-8") == "created by patch\n",
+                  "apply_patch updates and adds multiple files atomically", ap_out[:200])
+
+            # Pre-validation: a failing hunk in file 2 must leave file 1 untouched
+            bad_patch = (
+                "*** Begin Patch\n"
+                f"*** Update File: {ap_a}\n"
+                "@@\n"
+                "-LINE_TWO\n"
+                "+SHOULD_NOT_WRITE\n"
+                f"*** Update File: {ap_b}\n"
+                "@@\n"
+                "-NONEXISTENT LINE\n"
+                "+boom\n"
+                "*** End Patch\n"
+            )
+            bad_out = fb.tool_apply_patch({"input": bad_patch}, dict(ctx))
+            check(bad_out.startswith("ERROR:")
+                  and ap_a.read_text(encoding="utf-8") == "line1\nLINE_TWO\nline3\n",
+                  "apply_patch pre-validates all hunks and leaves disk untouched on failure",
+                  bad_out[:180])
+
+            # ---------------------------------------------------------- shell workdir
+            sub_dir = workdir / "sub_wd"
+            sub_dir.mkdir()
+            wd_cmd = "pwd" if not fb.IS_WINDOWS else "(Get-Location).Path"
+            wd_out = fb.tool_shell({"command": wd_cmd, "workdir": str(sub_dir)}, dict(ctx))
+            check("sub_wd" in wd_out, "shell honors workdir parameter", wd_out[:160])
+
+            # ---------------------------------------------------------- rg search_files
+            rg_dir = workdir / "rg_test"
+            rg_dir.mkdir()
+            (rg_dir / "hit.py").write_text("alpha = 1\nneedle_token = 42\n", encoding="utf-8")
+            rg_out = fb.tool_search_files({"path": str(rg_dir), "pattern": "*.py",
+                                           "content": "needle_token"}, dict(ctx))
+            check("hit.py:2:" in rg_out and "needle_token = 42" in rg_out,
+                  "search_files content grep returns path:line hits cleanly", rg_out[:160])
+
             # ---- A-2026-10-08-96: an edit round-trips the file's own encoding
             # The write was always UTF-8, so every cp1252/Latin-1/Shift-JIS byte in the file
             # became U+FFFD on the first edit, with a clean diff.

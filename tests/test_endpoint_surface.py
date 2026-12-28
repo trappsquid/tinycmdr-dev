@@ -770,17 +770,10 @@ if a host names it in a 400, and never goes to a local endpoint.
             check("an accepting endpoint gets the history list itself (byte-identical)",
                   fb._messages_for_wire(msgs, host) is msgs)
 
-            # --- inside a tool loop, only the turn the server just generated is whole -
-            # The completed turns are stale context: replaying each one made a local
-            # model read its own earlier thoughts and think longer (measured 2026-10-20:
-            # 23.8k chars in one call, 115k over 25). The newest assistant turn after
-            # the last OPERATOR message stays byte-identical, because the server's chat
-            # template rebuilds its <think> block from it and a cut there is a full
-            # re-prefill from that point. A/B on this box's endpoint (2026-12-06, three
-            # pairs): newest-only prefilled 24.3 new tokens on the follow-up call against
-            # 47.0 with the field off, and the model thought 61 chars against 159 - so
-            # the shipped policy wins on both counts and `off` stays an escape hatch,
-            # not a third mode.
+            # --- inside a tool loop, local endpoints preserve interleaved thinking ---
+            # DeepSeek and other thinking models rely on interleaved reasoning across
+            # multi-step tool calls within the active turn while dropping prior completed
+            # exchanges so completed turns never bloat the revolving token budget.
             local = "http://127.0.0.1:8081/v1"
             loop = [{"role": "user", "content": "go"},
                     {"role": "assistant", "content": "", "reasoning_content": "R1",
@@ -792,13 +785,37 @@ if a host names it in a 400, and never goes to a local endpoint.
                                      "function": {"name": "f", "arguments": "{}"}}]},
                     {"role": "tool", "tool_call_id": "b", "content": "ok"}]
             wire = fb._messages_for_wire(loop, local)
-            check("the newest in-flight turn keeps its reasoning whole (a cut costs the "
-                  "cache)", wire[3].get("reasoning_content") == "R2", wire[3])
-            check("...while an older turn of the same loop is dropped as stale context",
-                  "reasoning_content" not in wire[1], wire[1])
+            check("local active tool loop keeps reasoning_content on every step of the turn",
+                  wire[1].get("reasoning_content") == "R1"
+                  and wire[3].get("reasoning_content") == "R2", wire)
+            local_done = [{"role": "user", "content": "q1"},
+                          {"role": "assistant", "content": "a1", "reasoning_content": "old_r"},
+                          {"role": "user", "content": "q2"}]
+            wire_local_done = fb._messages_for_wire(local_done, local)
+            check("...while prior completed turns on local endpoints still drop reasoning",
+                  "reasoning_content" not in wire_local_done[1], wire_local_done)
             check("...and the stored history keeps both (a later 'required' is servable)",
                   loop[1].get("reasoning_content") == "R1"
-                  and loop[3].get("reasoning_content") == "R2")
+                  and loop[3].get("reasoning_content") == "R2"
+                  and local_done[1].get("reasoning_content") == "old_r")
+
+            # --- tool_disclosure: "auto" discloses <= 32K, stays immutable > 32K ----
+            _saved_td = fb.CONFIG["agent"].get("tool_disclosure")
+            _had_ec = hasattr(fb.AGENT, "_envelope_cache")
+            _saved_ec = getattr(fb.AGENT, "_envelope_cache", None)
+            try:
+                fb.CONFIG["agent"]["tool_disclosure"] = "auto"
+                fb.AGENT._envelope_cache = {"window": 32768, "source": "server"}
+                check("tool_disclosure 'auto' discloses at 32K", fb.disclosure_on() is True)
+                fb.AGENT._envelope_cache = {"window": 65536, "source": "server"}
+                check("tool_disclosure 'auto' sends full immutable registry above 32K",
+                      fb.disclosure_on() is False)
+            finally:
+                fb.CONFIG["agent"]["tool_disclosure"] = _saved_td
+                if _had_ec:
+                    fb.AGENT._envelope_cache = _saved_ec
+                elif hasattr(fb.AGENT, "_envelope_cache"):
+                    delattr(fb.AGENT, "_envelope_cache")
 
             # --- the sticky-routing key -------------------------------------------
             key = fb._session_cache_key("cli")

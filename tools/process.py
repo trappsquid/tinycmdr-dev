@@ -412,7 +412,7 @@ def read_job_log(log_path, strip_marker=True):
 _PROBE_MAX_BYTES = 8 * 1024 * 1024
 
 
-def spawn_probe(argv, shell, env=None):
+def spawn_probe(argv, shell, env=None, cwd=None):
     """Start a wrapped job with its output held IN MEMORY; nothing touches the tree.
 
     Returns (proc, state). The shell tool probes every command with this: one that
@@ -445,7 +445,7 @@ def spawn_probe(argv, shell, env=None):
         [_console_python(), "-c", _WRAPPER, json.dumps(argv), "1" if shell else "0",
          state["spool"] or "", _HIDE_CHILD],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL, cwd=str(BASE), env=child_env, **_hidden())
+        stdin=subprocess.DEVNULL, cwd=(str(cwd) if cwd else str(BASE)), env=child_env, **_hidden())
 
     def drain():
         sink = None

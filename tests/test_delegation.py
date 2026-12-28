@@ -366,6 +366,48 @@ def main():
             check((_repo / "app.txt").read_text(encoding="utf-8") == "base\n",
                   "...leaving the parent working tree untouched",
                   (_repo / "app.txt").read_text(encoding="utf-8"))
+
+        # ---- v1.2.15: KV-cache-sharing forked sub-agent ---------------------------
+        _seen_fork = {}
+        _saved_run_fk = fb.AGENT.run
+        _saved_sub_m = fb.CONFIG["agent"].get("subagent_model")
+
+        def _fork_child_run(k, prompt, *a, **kw):
+            _seen_fork["system_prompt"] = kw.get("system_prompt")
+            _seen_fork["initial_messages"] = kw.get("initial_messages")
+            _seen_fork["model"] = fb.AGENT.model_overrides.get(k)
+            return "forked analysis complete"
+
+        fb.CONFIG["agent"]["subagent_model"] = "aux-other"
+        fb.AGENT.run = _fork_child_run
+        with fb._FORK_SNAPSHOTS_LOCK:
+            fb._FORK_SNAPSHOTS["p-fork"] = {
+                "system_prompt": "FROZEN PARENT SYSTEM PROMPT",
+                "model": "main-parent",
+                "messages": [
+                    {"role": "user", "content": "inspect repo"},
+                    {"role": "assistant", "content": "checked files"},
+                ],
+            }
+        try:
+            _parent_ctx = {
+                "session_key": "p-fork",
+                "model": "main-parent",
+            }
+            fk_out = fb._run_delegate_one("review findings", "", "ignored-override", 30,
+                                          _parent_ctx, "read", fork=True)
+        finally:
+            with fb._FORK_SNAPSHOTS_LOCK:
+                fb._FORK_SNAPSHOTS.pop("p-fork", None)
+            fb.AGENT.run = _saved_run_fk
+            fb.CONFIG["agent"]["subagent_model"] = _saved_sub_m
+
+        check("forked analysis complete" in fk_out
+              and _seen_fork.get("system_prompt") == "FROZEN PARENT SYSTEM PROMPT"
+              and _seen_fork.get("model") == "main-parent"
+              and len(_seen_fork.get("initial_messages") or []) == 2,
+              "fork=True inherits parent system_prompt, model, and history prefix for KV cache",
+              _seen_fork)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
