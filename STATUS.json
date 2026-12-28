@@ -5412,10 +5412,10 @@
     {
       "id": "interleaved-reasoning-tool-history-and-apply-patch",
       "title": "local interleaved active-turn reasoning, persisted tool history with two-stage compaction, apply_patch, shell workdir/backgrounding, ripgrep search, and KV-cache sub-agent fork",
-      "state": "unreleased",
+      "state": "shipped",
       "anchor": {
         "commit": "d7e8fea",
-        "expect": "untagged"
+        "expect": "tagged"
       },
       "detail": "I kept interleaved reasoning across active tool loops on local endpoints, persisted cross-turn tool history with two-stage compaction, and added apply_patch plus shell workdir/backgrounding, ripgrep search, and KV-cache sub-agent forking.",
       "gate": "tests/test_endpoint_surface.py, tests/test_retry_surface.py, tests/test_context_surface.py, tests/test_harness_surface.py, tests/test_delegation.py, tests/test_safety_surface.py, tests/test_authority_surface.py, tests/test_search_surface.py, tests/test_stall.py, tests/test_config_example.py and tests/test_measured_doc.py grade these changes."
