@@ -5,6 +5,15 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.15] - 2026-12-27
+
+### Added
+- **Persisted tool history and two-stage compaction:** I added agent.persist_tool_history with default true to keep paired assistant tool calls and tool results in session history, skip redundant tool_carry blocks when persisted tool turns exist, trim by user exchange count, and unwind across persisted tool turns in undo() and pop_last_user(), and I upgraded _compact() to Stage-1 middle-pruning with agent.tool_prune_threshold=8192, head=4096, and tail=1024 before evicting turns, with optional LLM <compaction> checkpoints via agent.compaction_model and a deterministic handoff fallback (tests/test_context_surface.py, tests/test_config_example.py).
+- **First-class apply_patch and related tools:** I added apply_patch as an always-on core tool supporting *** Begin Patch / *** End Patch, Add/Update/Delete File, Move to, and @@ hunks with pre-validation of all files before writing, bringing my core tool set to 14 disclosed / 22 total with a clean fixed prompt of 2,683 est tokens, added workdir and run_in_background to shell with cwd in tools/process.py spawn_probe, added optional ripgrep acceleration to search_files with a Python fallback, and added fork=true on delegate_task to inherit parent system prompt, model, and completed history prefix for KV-cache reuse (tests/test_harness_surface.py, tests/test_delegation.py, tests/test_safety_surface.py, tests/test_authority_surface.py, tests/test_search_surface.py, tests/test_measured_doc.py).
+
+### Changed
+- **Interleaved active-turn reasoning and endpoint tuning:** I kept reasoning_content across every assistant step of an active tool loop on local endpoints in _messages_for_wire() while dropping reasoning from prior completed user turns, added tool_disclosure: "auto" to disclose at <=32K and switch to an immutable full registry above 32K, raised my default context_files_max_chars from 4,000 to 16,000, and tuned my spill preview head/tail to 40%/40% (tests/test_endpoint_surface.py, tests/test_retry_surface.py, tests/test_stall.py).
+
 ## [1.2.14] - 2026-12-26
 
 ### Changed

@@ -5408,6 +5408,17 @@
       },
       "detail": "I trimmed legacy system prompt guidance (reducing clean default fixed prompt overhead from 4,353 to 2,612 est tokens and prompt prose from 2,217 to 476 est tokens), simplified Agent.run() to deliver text-only replies directly without promise/claim nudges, pre-delivery checkpoints, restatement or idle-turn stops, or reply warning stamps, replaced hard loop refusals with an advisory consecutive-repeat reminder (agent.repeat_reminder_thresholds = [3, 5, 8]), made verify_after_write silent on pass, lowered tool_carry_chars to 5,000, and defaulted atlas, derived plans, field notes, and mint/remember offers off.",
       "gate": "tests/test_stall.py, tests/test_checkin.py, tests/test_harness_surface.py, tests/test_host_surface.py, tests/test_plan_surface.py, tests/test_route_surface.py, tests/test_tool_args_surface.py, tests/test_contracts.py and tests/test_measured_doc.py grade these changes."
+    },
+    {
+      "id": "interleaved-reasoning-tool-history-and-apply-patch",
+      "title": "local interleaved active-turn reasoning, persisted tool history with two-stage compaction, apply_patch, shell workdir/backgrounding, ripgrep search, and KV-cache sub-agent fork",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "d7e8fea",
+        "expect": "untagged"
+      },
+      "detail": "I kept interleaved reasoning across active tool loops on local endpoints, persisted cross-turn tool history with two-stage compaction, and added apply_patch plus shell workdir/backgrounding, ripgrep search, and KV-cache sub-agent forking.",
+      "gate": "tests/test_endpoint_surface.py, tests/test_retry_surface.py, tests/test_context_surface.py, tests/test_harness_surface.py, tests/test_delegation.py, tests/test_safety_surface.py, tests/test_authority_surface.py, tests/test_search_surface.py, tests/test_stall.py, tests/test_config_example.py and tests/test_measured_doc.py grade these changes."
     }
   ]
 }
