@@ -5,6 +5,12 @@ All notable changes to tinycmdr are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.16] - 2026-12-28
+
+### Added
+- **Multi-query parallel web_search and search.mode steering:** I upgraded `web_search` to run 1-5 queries concurrently with URL deduplication and HTTP status checking on AnySearch, added `search.mode` (`off`, `manual`, `proactive`, `strict`) plus `TINYCMDR_SEARCH_MODE` with search-first prompt and schema cues, ephemeral trailing-tool failure and edit-drift nudges, and strict pre-mutation and pre-answer research gates (tests/test_search_surface.py, tests/test_config_example.py, tests/test_host_surface.py).
+- **Per-conversation `/websearch` toggle and chat `search` verb:** I added `/websearch [on|off|manual|proactive|strict|default] [--global]` across Mattermost, Web UI, Telegram, and CLI with persistent per-session overrides (`search_mode_overrides`) inherited by sub-agents, where `/websearch off` hard-blocks `web_search` with zero network requests and disables all search prompts, nudges, and gates, and I exposed `search` (`mode`, `allow`, `list`, `test`, `add`, `remove`) as a chat management verb (tests/test_search_surface.py, tests/test_webui.py, tests/test_measured_doc.py).
+
 ## [1.2.15] - 2026-12-27
 
 ### Added

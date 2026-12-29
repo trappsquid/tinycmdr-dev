@@ -5419,6 +5419,17 @@
       },
       "detail": "I kept interleaved reasoning across active tool loops on local endpoints, persisted cross-turn tool history with two-stage compaction, and added apply_patch plus shell workdir/backgrounding, ripgrep search, and KV-cache sub-agent forking.",
       "gate": "tests/test_endpoint_surface.py, tests/test_retry_surface.py, tests/test_context_surface.py, tests/test_harness_surface.py, tests/test_delegation.py, tests/test_safety_surface.py, tests/test_authority_surface.py, tests/test_search_surface.py, tests/test_stall.py, tests/test_config_example.py and tests/test_measured_doc.py grade these changes."
+    },
+    {
+      "id": "multi-query-search-steering-and-websearch-toggle",
+      "title": "multi-query parallel web_search, search.mode posture/nudges/gates, and per-conversation /websearch toggle",
+      "state": "unreleased",
+      "anchor": {
+        "commit": "a47238a",
+        "expect": "untagged"
+      },
+      "detail": "I upgraded web_search to run 1-5 queries in parallel with URL deduplication, added search.mode (off, manual, proactive, strict) with search-first prompt/schema cues, failure and edit-drift nudges, and strict research-first gates, and added per-conversation /websearch toggles where off hard-blocks web_search with zero network requests.",
+      "gate": "tests/test_search_surface.py, tests/test_config_example.py, tests/test_host_surface.py, tests/test_webui.py and tests/test_measured_doc.py grade these features."
     }
   ]
 }
