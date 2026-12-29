@@ -866,15 +866,21 @@ def _suite_test_search_steering():
         sp_pro = fb.build_system_prompt()
         fb.CONFIG["search"]["mode"] = "strict"
         sp_strict = fb.build_system_prompt()
+        fb.CONFIG["search"]["mode"] = "manual"
+        sp_man = fb.build_system_prompt()
         fb.CONFIG["search"]["mode"] = "off"
         sp_off = fb.build_system_prompt()
         check("proactive mode puts search-first guidance in system prompt",
               "Use `web_search` freely and early" in sp_pro, sp_pro[:400])
         check("strict mode puts research-first guidance in system prompt",
               "Research first: call `web_search`" in sp_strict, sp_strict[:400])
-        check("off mode omits proactive search guidance from system prompt",
-              "Use `web_search` freely" not in sp_off
-              and "Research first:" not in sp_off, sp_off[:400])
+        check("manual mode omits proactive search guidance from system prompt",
+              "Use `web_search` freely" not in sp_man
+              and "Research first:" not in sp_man
+              and "Web search is OFF" not in sp_man, sp_man[:400])
+        check("off mode explicitly disables web search in system prompt",
+              "Web search is OFF" in sp_off
+              and "Use `web_search` freely" not in sp_off, sp_off[:400])
 
         # ---- 3. mid-run nudges (failure + edit drift + cooldown + off) --------------
         fb.CONFIG["search"]["mode"] = "proactive"
@@ -974,15 +980,32 @@ def _suite_test_search_steering():
             fb._post_watchdog = saved_pw_mod
             fb.CONFIG["llm"]["stream"] = saved_stream
 
-        # ---- 6. /websearch chat toggle + Mattermost dispatch + CLI search mode ------
+        # ---- 6. /websearch chat toggle + hard block + Mattermost dispatch + CLI ----
         fb.CONFIG["search"]["mode"] = "proactive"
         r_off = fb.websearch_command("mm-chan1", "off")
         check("/websearch off sets per-session override to off",
               "OFF" in r_off and fb._search_mode("mm-chan1") == "off", r_off)
         check("other sessions keep config default",
               fb._search_mode("mm-chan2") == "proactive", fb._search_mode("mm-chan2"))
-        check("off override removes proactive line from that session's prompt",
-              "Use `web_search` freely" not in fb.build_system_prompt(session_key="mm-chan1"))
+        check("off override tells that session web search is OFF in prompt",
+              "Web search is OFF" in fb.build_system_prompt(session_key="mm-chan1"))
+        _MultiStub.queries.clear()
+        blk_off = fb.tool_web_search({"query": "should not leave"}, {"session_key": "mm-chan1"})
+        check("/websearch off hard-blocks tool_web_search with zero HTTP calls",
+              blk_off.startswith("BLOCKED:") and _MultiStub.queries == [],
+              (blk_off[:140], _MultiStub.queries))
+        ok_other = fb.tool_web_search({"query": "other session ok"}, {"session_key": "mm-chan2"})
+        check("other sessions can still search while mm-chan1 is off",
+              not ok_other.startswith("BLOCKED:") and len(_MultiStub.queries) == 1,
+              (ok_other[:120], _MultiStub.queries))
+        r_man = fb.websearch_command("mm-chan1", "manual")
+        check("/websearch manual disables steering while allowing manual web_search",
+              "MANUAL" in r_man and fb._search_mode("mm-chan1") == "manual", r_man)
+        _MultiStub.queries.clear()
+        ok_man = fb.tool_web_search({"query": "manual ok"}, {"session_key": "mm-chan1"})
+        check("manual mode allows tool_web_search to execute",
+              not ok_man.startswith("BLOCKED:") and len(_MultiStub.queries) == 1,
+              (ok_man[:120], _MultiStub.queries))
         r_strict = fb.websearch_command("mm-chan1", "strict")
         check("/websearch strict activates strict mode for that session",
               "STRICT" in r_strict and fb._search_mode("mm-chan1") == "strict", r_strict)
@@ -1018,7 +1041,7 @@ def _suite_test_search_steering():
         with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
             rc_bad = fb._verb_config(["set", "search.mode", "banana"])
         check("config set rejects invalid search.mode values",
-              rc_bad == 2 and "off, proactive, strict" in buf.getvalue(),
+              rc_bad == 2 and "off, manual, proactive, strict" in buf.getvalue(),
               (rc_bad, buf.getvalue()))
         os.environ["TINYCMDR_SEARCH_MODE"] = "off"
         try:
