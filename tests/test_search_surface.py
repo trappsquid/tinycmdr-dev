@@ -759,9 +759,291 @@ failure to answer.
     print("web search: the configured chain, and the consent that gates it")
 
 
+def _suite_test_search_steering():
+    """Multi-query web_search, search.mode posture/nudges/gates, and /websearch chat toggle."""
+    import contextlib
+    import importlib.util
+    import io
+    import json
+    import os
+    import shutil
+    import sys
+    import tempfile
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from pathlib import Path
+
+    BASE = Path(__file__).resolve().parent.parent
+    SRC = BASE / os.environ.get("TINYCMDR_SRC", "tinycmdr.py")
+    STAGE = Path(tempfile.gettempdir()) / "tinycmdr-test-stage-search-steering"
+    if STAGE.exists():
+        shutil.rmtree(STAGE, ignore_errors=True)
+    STAGE.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(SRC, STAGE / "tinycmdr.py")
+    shutil.copy2(Path(__file__).resolve().parent / "fixture-config.json",
+                 STAGE / "config.json")
+    spec = importlib.util.spec_from_file_location("tinycmdr_search_steering",
+                                                  STAGE / "tinycmdr.py")
+    fb = importlib.util.module_from_spec(spec)
+    sys.modules["tinycmdr_search_steering"] = fb
+    spec.loader.exec_module(fb)
+
+    FAILURES = []
+
+    def check(name, cond, detail=""):
+        if cond:
+            print("ok   %s" % name)
+        else:
+            FAILURES.append(name)
+            print("FAIL %s: %s" % (name, detail))
+
+    class _MultiStub(BaseHTTPRequestHandler):
+        queries = []
+
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(n) or b"{}")
+            q = str(payload.get("query") or "")
+            _MultiStub.queries.append(q)
+            if "fail-now" in q:
+                body = json.dumps({"code": 1, "message": "upstream boom"}).encode("utf-8")
+                self.send_response(500)
+            else:
+                # Deliberately return one shared URL + one query-specific URL to test dedupe.
+                body = json.dumps({
+                    "code": 0, "message": "success",
+                    "data": {"results": [
+                        {"title": "Shared hit", "url": "https://example.invalid/shared",
+                         "snippet": "shared snippet"},
+                        {"title": "Hit for " + q,
+                         "url": "https://example.invalid/" + q.replace(" ", "-"),
+                         "snippet": "detail for " + q},
+                    ]},
+                }).encode("utf-8")
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), _MultiStub)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base_url = "http://127.0.0.1:%d/v1/search" % srv.server_address[1]
+    fb.CONFIG["search"]["providers"] = [
+        {"kind": "anysearch", "url": base_url, "api_key_env": "", "label": "stub"}]
+    fb.CONFIG["search"]["allow_cloud_egress"] = True
+    fb.CONFIG["search"]["max_results"] = 5
+    fb.CONFIG["search"]["mode"] = "proactive"
+
+    try:
+        # ---- 1. multi-query concurrent web_search + dedupe + cap --------------------
+        _MultiStub.queries.clear()
+        out = fb.tool_web_search(
+            {"query": ["q alpha", "q beta", "q alpha", "q gamma", "q delta", "q eps", "q extra"]},
+            {"session_key": "mq-1"})
+        check("multi-query caps at 5 unique queries",
+              len(_MultiStub.queries) == 5, _MultiStub.queries)
+        check("multi-query returns headings for each query in order",
+              out.index("=== Query: q alpha ===") < out.index("=== Query: q beta ==="),
+              out[:300])
+        check("multi-query deduplicates identical URLs across queries",
+              out.count("https://example.invalid/shared") == 1, out)
+        check("multi-query records web_searches on run_state",
+              (fb.run_state("mq-1") or {}).get("web_searches", 0) >= 1,
+              fb.run_state("mq-1"))
+
+        _MultiStub.queries.clear()
+        out_json = fb.tool_web_search({"query": '["j one", "j two"]'}, {"session_key": "mq-2"})
+        check("JSON-encoded list string is accepted as multi-query",
+              len(_MultiStub.queries) == 2 and "=== Query: j one ===" in out_json,
+              (_MultiStub.queries, out_json[:200]))
+
+        # ---- 2. system prompt posture tracks search.mode ----------------------------
+        fb.CONFIG["search"]["mode"] = "proactive"
+        sp_pro = fb.build_system_prompt()
+        fb.CONFIG["search"]["mode"] = "strict"
+        sp_strict = fb.build_system_prompt()
+        fb.CONFIG["search"]["mode"] = "off"
+        sp_off = fb.build_system_prompt()
+        check("proactive mode puts search-first guidance in system prompt",
+              "Use `web_search` freely and early" in sp_pro, sp_pro[:400])
+        check("strict mode puts research-first guidance in system prompt",
+              "Research first: call `web_search`" in sp_strict, sp_strict[:400])
+        check("off mode omits proactive search guidance from system prompt",
+              "Use `web_search` freely" not in sp_off
+              and "Research first:" not in sp_off, sp_off[:400])
+
+        # ---- 3. mid-run nudges (failure + edit drift + cooldown + off) --------------
+        fb.CONFIG["search"]["mode"] = "proactive"
+        fb.run_start_marks("nudge-s1")
+        n_fail = fb._search_mid_run_nudge("nudge-s1", calls=1, had_failure=True)
+        check("proactive mode emits failure-driven search nudge",
+              "web_search" in n_fail and "failed" in n_fail, n_fail)
+        n_cool = fb._search_mid_run_nudge("nudge-s1", calls=2, had_failure=True)
+        check("search nudge respects cooldown so it does not spam", n_cool == "", n_cool)
+
+        fb.run_start_marks("nudge-s2")
+        st2 = fb.run_state("nudge-s2")
+        st2["code_mutations_since_search"] = 3
+        n_drift = fb._search_mid_run_nudge("nudge-s2", calls=5, had_failure=False)
+        check("proactive mode emits edit-drift nudge after 3 unresearched edits",
+              "implementation edits" in n_drift and "web_search" in n_drift, n_drift)
+
+        fb.CONFIG["search"]["mode"] = "off"
+        fb.run_start_marks("nudge-off")
+        check("off mode suppresses mid-run nudges",
+              fb._search_mid_run_nudge("nudge-off", calls=5, had_failure=True) == "")
+
+        # ---- 4. strict mode pre-mutation gate ---------------------------------------
+        fb.CONFIG["search"]["mode"] = "strict"
+        fb.run_start_marks("strict-mut")
+        ctx_m = {"session_key": "strict-mut"}
+        check("strict gate allows read-only tools before web_search",
+              fb.search_first_refusal("read_file", {"path": "x.py"}, ctx_m) == "")
+        ref = fb.search_first_refusal("write_file", {"path": "x.py", "content": "hi"}, ctx_m)
+        check("strict gate refuses first mutation before web_search",
+              ref.startswith("REFUSED (search-first gate):") and "web_search" in ref, ref)
+        fb.tool_web_search({"query": "docs check"}, ctx_m)
+        check("strict gate lifts once web_search runs",
+              fb.search_first_refusal("write_file", {"path": "x.py", "content": "hi"}, ctx_m) == "")
+
+        # Outage safety valve: a failed web_search still lifts the gate so edits are not deadlocked.
+        fb.run_start_marks("strict-outage")
+        ctx_o = {"session_key": "strict-outage"}
+        err_out = fb.tool_web_search({"query": "fail-now"}, ctx_o)
+        check("outage search returns ERROR", err_out.startswith("ERROR:"), err_out)
+        check("failed web_search attempt still lifts strict gate (no deadlock)",
+              fb.search_first_refusal("write_file", {"path": "x.py", "content": "hi"}, ctx_o) == "")
+
+        # ---- 5. strict mode pre-answer gate (end-to-end scripted Agent.run) ---------
+        fb.CONFIG["search"]["mode"] = "strict"
+        check("trivial ack is not challenged by strict pre-answer gate",
+              fb._search_gate_needed("ga-triv", "thanks!", 0, {}) is False)
+        check("substantive memory-only answer is challenged",
+              fb._search_gate_needed("ga-real", "What is the best Python HTTP library?", 0, {}) is True)
+
+        class _FakeResp:
+            def __init__(self, data):
+                self._data = data
+                self.status_code = 200
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self._data
+
+        seen_payloads = []
+        scripts = [
+            {"choices": [{"message": {"role": "assistant", "content": "Use requests from memory."},
+                          "finish_reason": "stop"}],
+             "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+            {"choices": [{"message": {
+                "role": "assistant", "content": "",
+                "tool_calls": [{"id": "c_ws", "type": "function",
+                                "function": {"name": "web_search",
+                                             "arguments": json.dumps({"query": ["python http client 2026"]})}}]},
+                "finish_reason": "tool_calls"}],
+             "usage": {"prompt_tokens": 20, "completion_tokens": 5}},
+            {"choices": [{"message": {"role": "assistant", "content": "Checked docs: use httpx."},
+                          "finish_reason": "stop"}],
+             "usage": {"prompt_tokens": 30, "completion_tokens": 6}},
+        ]
+        saved_pw_mod = fb._post_watchdog
+        saved_stream = fb.CONFIG["llm"].get("stream")
+        fb.CONFIG["llm"]["stream"] = False
+        try:
+            def _fake_post(url, headers, payload, timeout, grace, cancel_event=None, stream=False):
+                idx = len(seen_payloads)
+                seen_payloads.append(json.loads(json.dumps(payload)))
+                return _FakeResp(scripts[min(idx, len(scripts) - 1)])
+
+            fb._post_watchdog = _fake_post
+            ans = fb.AGENT.run("strict-e2e", "What is the latest best Python HTTP library?")
+            check("strict pre-answer gate challenges once and delivers verified answer",
+                  "Checked docs: use httpx." in ans and len(seen_payloads) == 3,
+                  (ans, len(seen_payloads)))
+            check("the challenge turn named search-first gate",
+                  any("search-first gate" in str(m.get("content") or "")
+                      for m in seen_payloads[1]["messages"]),
+                  seen_payloads[1]["messages"][-2:])
+        finally:
+            fb._post_watchdog = saved_pw_mod
+            fb.CONFIG["llm"]["stream"] = saved_stream
+
+        # ---- 6. /websearch chat toggle + Mattermost dispatch + CLI search mode ------
+        fb.CONFIG["search"]["mode"] = "proactive"
+        r_off = fb.websearch_command("mm-chan1", "off")
+        check("/websearch off sets per-session override to off",
+              "OFF" in r_off and fb._search_mode("mm-chan1") == "off", r_off)
+        check("other sessions keep config default",
+              fb._search_mode("mm-chan2") == "proactive", fb._search_mode("mm-chan2"))
+        check("off override removes proactive line from that session's prompt",
+              "Use `web_search` freely" not in fb.build_system_prompt(session_key="mm-chan1"))
+        r_strict = fb.websearch_command("mm-chan1", "strict")
+        check("/websearch strict activates strict mode for that session",
+              "STRICT" in r_strict and fb._search_mode("mm-chan1") == "strict", r_strict)
+        r_on = fb.websearch_command("mm-chan1", "on")
+        check("/websearch on re-enables proactive mode",
+              "ON" in r_on and fb._search_mode("mm-chan1") == "proactive", r_on)
+        r_def = fb.websearch_command("mm-chan1", "default")
+        check("/websearch default clears per-session override",
+              "config default" in r_def and "mm-chan1" not in fb.AGENT.search_mode_overrides, r_def)
+
+        # Mattermost lane handles both `/websearch off` and `/tinycmdr websearch on` directly.
+        posted = []
+        mm = object.__new__(fb.MattermostDispatcher)
+        mm._post = lambda cid, root, body: posted.append(body)
+        mm._handle("chan42", "u1", "/websearch off", "m1", "m1", True)
+        check("Mattermost /websearch off toggles session off and replies",
+              fb._search_mode("mm-chan42") == "off" and posted and "OFF" in posted[-1],
+              (fb._search_mode("mm-chan42"), posted[-1:] if posted else []))
+        mm._handle("chan42", "u1", "/tinycmdr websearch on", "m2", "m2", True)
+        check("Mattermost /tinycmdr websearch on toggles session back on",
+              fb._search_mode("mm-chan42") == "proactive" and "ON" in posted[-1],
+              (fb._search_mode("mm-chan42"), posted[-1:] if posted else []))
+
+        # CLI `search mode` + env var + config validation
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = fb._verb_search(["mode", "strict"])
+        check("CLI `search mode strict` writes config.json and reloads live",
+              rc == 0 and fb._search_mode() == "strict"
+              and json.loads((STAGE / "config.json").read_text(encoding="utf-8"))["search"]["mode"] == "strict",
+              (rc, buf.getvalue()))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc_bad = fb._verb_config(["set", "search.mode", "banana"])
+        check("config set rejects invalid search.mode values",
+              rc_bad == 2 and "off, proactive, strict" in buf.getvalue(),
+              (rc_bad, buf.getvalue()))
+        os.environ["TINYCMDR_SEARCH_MODE"] = "off"
+        try:
+            loaded = fb.load_config()
+            check("TINYCMDR_SEARCH_MODE overrides search.mode",
+                  loaded["search"]["mode"] == "off", loaded["search"])
+        finally:
+            os.environ.pop("TINYCMDR_SEARCH_MODE", None)
+    finally:
+        srv.shutdown()
+
+    print()
+    if FAILURES:
+        print("%d check(s) failed: %s" % (len(FAILURES), ", ".join(FAILURES)))
+        sys.exit(1)
+    print("all search-steering checks passed")
+
+
 def main():
     rc = 0
-    for name, fn in (("test_search_scope", _suite_test_search_scope), ("test_search_providers", _suite_test_search_providers)):
+    for name, fn in (
+        ("test_search_scope", _suite_test_search_scope),
+        ("test_search_providers", _suite_test_search_providers),
+        ("test_search_steering", _suite_test_search_steering),
+    ):
         rc |= _run(name, fn)
     return 1 if rc else 0
 
